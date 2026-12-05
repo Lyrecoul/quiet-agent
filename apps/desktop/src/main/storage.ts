@@ -1,0 +1,591 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { app, safeStorage } from 'electron';
+import {
+  buildPresetModelsFromModelsDev,
+  buildProviderPresetsFromModelsDev,
+  DEFAULT_BUILTIN_PROVIDERS,
+  DEFAULT_MODEL_CATALOG,
+  DEFAULT_USER_SETTINGS,
+  enrichModelWithModelsDev,
+  type ArtifactDoc,
+  type Conversation,
+  type ConversationItem,
+  type ModelDefinition,
+  type ModelsDevProviderPreset,
+  type ModelsDevSnapshot,
+  type ProviderConfig,
+  type ProviderId,
+  type UserSettings,
+  type WorkspaceProject,
+} from '@quiet-agent/core';
+
+interface WorkspaceSnapshot {
+  schemaVersion?: number;
+  projects: WorkspaceProject[];
+  conversations: Conversation[];
+  itemsByConv: Record<string, ConversationItem[]>;
+  artifactsByConv: Record<string, ArtifactDoc[]>;
+}
+
+interface SecretEnvelope {
+  encrypted: boolean;
+  value: string;
+}
+
+const DEFAULT_PROVIDERS: ProviderConfig[] = [
+  ...DEFAULT_BUILTIN_PROVIDERS,
+  {
+    id: 'fixture',
+    name: '本地回放夹具',
+    protocol: 'fixture',
+    authMode: 'none',
+    enabled: true,
+    hasStoredSecret: true,
+  },
+];
+
+function atomicWriteJson(filePath: string, data: unknown): void {
+  const tmp = `${filePath}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+  renameSync(tmp, filePath);
+}
+
+function readJsonSafe<T>(filePath: string, fallback: T): T {
+  try {
+    if (!existsSync(filePath)) return fallback;
+    return JSON.parse(readFileSync(filePath, 'utf-8')) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Detects current git branch from `.git/HEAD` without spawning a subprocess. */
+export function detectLocalGitBranch(rootPath?: string): string | undefined {
+  if (!rootPath) return undefined;
+  try {
+    const headPath = join(rootPath, '.git', 'HEAD');
+    if (!existsSync(headPath)) return undefined;
+    const raw = readFileSync(headPath, 'utf-8').trim();
+    if (raw.startsWith('ref: refs/heads/')) {
+      return raw.slice('ref: refs/heads/'.length);
+    }
+    return raw.slice(0, 7);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Local-first persistence + OS Keychain encrypted secret store (Electron safeStorage).
+ * Raw API keys NEVER leave the Main process or get serialized into renderer state.
+ */
+export class LocalHarnessStorage {
+  private readonly dir: string;
+  private readonly settingsPath: string;
+  private readonly providersPath: string;
+  private readonly secretsPath: string;
+  private readonly modelsPath: string;
+  private readonly modelsDevPath: string;
+  private readonly workspacePath: string;
+
+  private settings: UserSettings;
+  private providers: ProviderConfig[];
+  private secrets: Record<string, SecretEnvelope>;
+  private models: ModelDefinition[];
+  private modelsDev: ModelsDevSnapshot | null;
+  private workspace: WorkspaceSnapshot;
+
+  constructor() {
+    this.dir = join(app.getPath('userData'), 'quiet-agent-data');
+    mkdirSync(this.dir, { recursive: true });
+
+    this.settingsPath = join(this.dir, 'settings.json');
+    this.providersPath = join(this.dir, 'providers.json');
+    this.secretsPath = join(this.dir, 'secrets.enc.json');
+    this.modelsPath = join(this.dir, 'models.json');
+    this.modelsDevPath = join(this.dir, 'models-dev.json');
+    this.workspacePath = join(this.dir, 'workspace.json');
+
+    this.settings = {
+      ...DEFAULT_USER_SETTINGS,
+      ...readJsonSafe<Partial<UserSettings>>(this.settingsPath, {}),
+    };
+    this.secrets = readJsonSafe<Record<string, SecretEnvelope>>(this.secretsPath, {});
+    const storedProviders = readJsonSafe<ProviderConfig[]>(this.providersPath, DEFAULT_PROVIDERS);
+    const existingProviderIds = new Set(storedProviders.map((p) => p.id));
+    const missingDefaults = DEFAULT_PROVIDERS.filter((p) => !existingProviderIds.has(p.id));
+    const mergedProviders = [...storedProviders, ...missingDefaults];
+
+    this.providers = mergedProviders.map((p) => ({
+      ...p,
+      hasStoredSecret:
+        p.protocol === 'fixture' || p.authMode === 'none'
+          ? true
+          : Boolean(this.secrets[p.id]?.value),
+    }));
+    if (missingDefaults.length > 0) {
+      atomicWriteJson(this.providersPath, this.providers);
+    }
+
+    this.modelsDev = readJsonSafe<ModelsDevSnapshot | null>(this.modelsDevPath, null);
+    this.models = readJsonSafe<ModelDefinition[]>(
+      this.modelsPath,
+      DEFAULT_MODEL_CATALOG.map((m) => ({ ...m, enabled: true, source: 'builtin' as const }))
+    );
+
+    if (missingDefaults.length > 0 && this.modelsDev) {
+      let seededAny = false;
+      for (const p of missingDefaults) {
+        if (p.protocol === 'fixture') continue;
+        if (this.models.some((m) => m.providerId === p.id)) continue;
+        const presets = buildPresetModelsFromModelsDev(p, this.modelsDev, 24);
+        if (presets.length > 0) {
+          this.models.push(...presets.map((m, i) => ({ ...m, enabled: i < 3 })));
+          seededAny = true;
+        }
+      }
+      if (seededAny) {
+        atomicWriteJson(this.modelsPath, this.models);
+      }
+    }
+
+    const now = new Date().toISOString();
+    const emptyWorkspace: WorkspaceSnapshot = {
+      schemaVersion: 2,
+      projects: [
+        {
+          id: 'default',
+          name: '默认工作区',
+          shortName: '默认工作区',
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      conversations: [],
+      itemsByConv: {},
+      artifactsByConv: {},
+    };
+    const loadedWorkspace = readJsonSafe<WorkspaceSnapshot>(this.workspacePath, emptyWorkspace);
+    // Automatically clear legacy v1 mock seed data (`sinan` / `conv-sinan-spec`) on upgrade
+    if ((loadedWorkspace.schemaVersion ?? 1) < 2) {
+      this.workspace = emptyWorkspace;
+      atomicWriteJson(this.workspacePath, this.workspace);
+    } else {
+      this.workspace = loadedWorkspace;
+    }
+  }
+
+  getSettings(): UserSettings {
+    return this.settings;
+  }
+
+  updateSettings(patch: Partial<UserSettings>): UserSettings {
+    this.settings = { ...this.settings, ...patch };
+    atomicWriteJson(this.settingsPath, this.settings);
+    return this.settings;
+  }
+
+  listProviders(): ProviderConfig[] {
+    return this.providers;
+  }
+
+  saveProvider(input: Omit<ProviderConfig, 'hasStoredSecret'> & { apiKey?: string }): ProviderConfig {
+    if (input.apiKey && input.apiKey.trim().length > 0) {
+      this.setSecret(input.id, input.apiKey.trim());
+    }
+
+    const hasStoredSecret =
+      input.protocol === 'fixture' ? true : Boolean(this.secrets[input.id]?.value);
+
+    const nextConfig: ProviderConfig = {
+      id: input.id,
+      name: input.name,
+      protocol: input.protocol,
+      authMode: input.authMode,
+      baseUrl: input.baseUrl,
+      enabled: input.enabled,
+      customHeaders: input.customHeaders,
+      isCustom: input.isCustom,
+      lastSyncedAt: input.lastSyncedAt,
+      lastLatencyMs: input.lastLatencyMs,
+      hasStoredSecret,
+    };
+
+    const idx = this.providers.findIndex((p) => p.id === input.id);
+    const isNewProvider = idx === -1;
+    if (isNewProvider) {
+      this.providers.push(nextConfig);
+    } else {
+      this.providers[idx] = { ...this.providers[idx], ...nextConfig };
+    }
+
+    atomicWriteJson(this.providersPath, this.providers);
+    const saved = this.providers[isNewProvider ? this.providers.length - 1 : idx]!;
+
+    // Seed presets from cached models.dev snapshot immediately for newly added custom providers
+    if (isNewProvider && this.modelsDev && saved.protocol !== 'fixture') {
+      const presets = buildPresetModelsFromModelsDev(saved, this.modelsDev, 24);
+      if (presets.length > 0) {
+        const seeded = presets.map((m, i) => ({ ...m, enabled: i < 3 }));
+        this.models = [...this.models, ...seeded];
+        atomicWriteJson(this.modelsPath, this.models);
+      }
+    }
+
+    return saved;
+  }
+
+  deleteProvider(providerId: ProviderId): void {
+    this.providers = this.providers.filter((p) => p.id !== providerId);
+    delete this.secrets[providerId];
+    this.models = this.models.filter((m) => m.providerId !== providerId);
+    atomicWriteJson(this.providersPath, this.providers);
+    atomicWriteJson(this.secretsPath, this.secrets);
+    atomicWriteJson(this.modelsPath, this.models);
+  }
+
+  listModels(): ModelDefinition[] {
+    return this.models;
+  }
+
+  getModelsDevSnapshot(): ModelsDevSnapshot | null {
+    return this.modelsDev;
+  }
+
+  isModelsDevStale(maxAgeMs = 24 * 60 * 60 * 1000): boolean {
+    if (!this.modelsDev?.fetchedAt) return true;
+    const age = Date.now() - Date.parse(this.modelsDev.fetchedAt);
+    return !Number.isFinite(age) || age > maxAgeMs;
+  }
+
+  listModelsDevPresets(): { fetchedAt?: string; presets: ModelsDevProviderPreset[] } {
+    return {
+      fetchedAt: this.modelsDev?.fetchedAt,
+      presets: buildProviderPresetsFromModelsDev(this.modelsDev),
+    };
+  }
+
+  applyModelsDevSnapshot(snapshot: ModelsDevSnapshot): {
+    models: ModelDefinition[];
+    presets: ModelsDevProviderPreset[];
+  } {
+    this.modelsDev = snapshot;
+    atomicWriteJson(this.modelsDevPath, snapshot);
+
+    const nextModels: ModelDefinition[] = [];
+    const handledProviders = new Set<string>();
+
+    for (const provider of this.providers) {
+      handledProviders.add(provider.id);
+      const existing = this.models.filter((m) => m.providerId === provider.id);
+
+      if (provider.protocol === 'fixture') {
+        nextModels.push(...existing);
+        continue;
+      }
+
+      const hasRemote = existing.some((m) => m.source === 'remote');
+      if (hasRemote) {
+        // Keep user-synced cloud models intact, only enrich metadata from models.dev
+        nextModels.push(...existing.map((m) => enrichModelWithModelsDev(m, provider, snapshot)));
+        continue;
+      }
+
+      const presetList = buildPresetModelsFromModelsDev(provider, snapshot, 24);
+      if (presetList.length === 0) {
+        nextModels.push(...existing);
+        continue;
+      }
+
+      const existingById = new Map(existing.map((m) => [m.id, m]));
+      const manualModels = existing.filter((m) => m.source === 'manual');
+      const hadModelsDevBefore = existing.some((m) => m.source === 'models.dev');
+
+      const shouldSeedDefaultEnabled =
+        !hadModelsDevBefore &&
+        (provider.hasStoredSecret ||
+          ['openai', 'anthropic', 'google', 'deepseek'].includes(provider.id));
+
+      const merged = presetList.map((pm, idx): ModelDefinition => {
+        const prev = existingById.get(pm.id);
+        return {
+          ...pm,
+          enabled: prev ? prev.enabled : shouldSeedDefaultEnabled && idx < 3,
+          pinned: prev?.pinned ?? false,
+          defaultEffort: prev?.defaultEffort !== undefined ? prev.defaultEffort : pm.defaultEffort,
+          source: 'models.dev',
+        };
+      });
+
+      // Only ensure top 3 enabled on initial migration for configured/core providers
+      if (shouldSeedDefaultEnabled && !merged.some((m) => m.enabled)) {
+        for (let i = 0; i < Math.min(3, merged.length); i++) {
+          merged[i] = { ...merged[i]!, enabled: true };
+        }
+      }
+
+      const presetIds = new Set(merged.map((m) => m.id));
+      const keptManual = manualModels.filter((m) => !presetIds.has(m.id));
+      nextModels.push(...keptManual, ...merged);
+    }
+
+    // Preserve models belonging to any unreferenced provider IDs
+    for (const m of this.models) {
+      if (!handledProviders.has(m.providerId)) {
+        nextModels.push(m);
+      }
+    }
+
+    this.models = nextModels;
+    atomicWriteJson(this.modelsPath, this.models);
+    return {
+      models: this.models,
+      presets: buildProviderPresetsFromModelsDev(snapshot),
+    };
+  }
+
+  mergeSyncedProviderModels(
+    providerId: ProviderId,
+    remoteModels: ModelDefinition[],
+    latencyMs: number
+  ): ModelDefinition[] {
+    const provider = this.providers.find((p) => p.id === providerId);
+    const existingForProvider = this.models.filter((m) => m.providerId === providerId);
+    const existingById = new Map(existingForProvider.map((m) => [m.id, m]));
+    const manualModels = existingForProvider.filter((m) => m.source === 'manual');
+    const hadAnyEnabled = existingForProvider.some((m) => m.enabled && m.source === 'remote');
+
+    const mergedRemote = remoteModels.map((rawModel, idx): ModelDefinition => {
+      const rm = provider ? enrichModelWithModelsDev(rawModel, provider, this.modelsDev) : rawModel;
+      const prev = existingById.get(rm.id);
+      return {
+        ...rm,
+        enabled: prev ? prev.enabled : !hadAnyEnabled && idx < 3,
+        pinned: prev?.pinned ?? false,
+        defaultEffort: prev?.defaultEffort !== undefined ? prev.defaultEffort : rm.defaultEffort,
+        source: 'remote',
+      };
+    });
+
+    const remoteIds = new Set(mergedRemote.map((m) => m.id));
+    const keptManual = manualModels.filter((m) => !remoteIds.has(m.id));
+    const others = this.models.filter((m) => m.providerId !== providerId);
+
+    this.models = [...others, ...keptManual, ...mergedRemote];
+    atomicWriteJson(this.modelsPath, this.models);
+
+    this.providers = this.providers.map((p) =>
+      p.id === providerId
+        ? { ...p, lastSyncedAt: new Date().toISOString(), lastLatencyMs: latencyMs }
+        : p
+    );
+    atomicWriteJson(this.providersPath, this.providers);
+    return this.models;
+  }
+
+  setModelEnabled(providerId: ProviderId, modelId: string, enabled: boolean): ModelDefinition[] {
+    this.models = this.models.map((m) =>
+      m.providerId === providerId && m.id === modelId ? { ...m, enabled } : m
+    );
+    atomicWriteJson(this.modelsPath, this.models);
+    return this.models;
+  }
+
+  addManualModel(model: ModelDefinition): ModelDefinition[] {
+    const existsIdx = this.models.findIndex(
+      (m) => m.providerId === model.providerId && m.id === model.id
+    );
+    const entry: ModelDefinition = { ...model, enabled: true, source: 'manual' };
+    if (existsIdx >= 0) {
+      this.models[existsIdx] = entry;
+    } else {
+      this.models = [entry, ...this.models];
+    }
+    atomicWriteJson(this.modelsPath, this.models);
+    return this.models;
+  }
+
+  removeModel(providerId: ProviderId, modelId: string): ModelDefinition[] {
+    this.models = this.models.filter((m) => !(m.providerId === providerId && m.id === modelId));
+    atomicWriteJson(this.modelsPath, this.models);
+    return this.models;
+  }
+
+  deleteSecret(providerId: ProviderId): void {
+    delete this.secrets[providerId];
+    atomicWriteJson(this.secretsPath, this.secrets);
+    this.providers = this.providers.map((p) =>
+      p.id === providerId ? { ...p, hasStoredSecret: false } : p
+    );
+    atomicWriteJson(this.providersPath, this.providers);
+  }
+
+  getDecryptedApiKey(providerId: ProviderId): string | undefined {
+    const entry = this.secrets[providerId];
+    if (!entry?.value) return undefined;
+    if (!entry.encrypted) return entry.value;
+    try {
+      if (safeStorage.isEncryptionAvailable()) {
+        return safeStorage.decryptString(Buffer.from(entry.value, 'base64'));
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  private setSecret(providerId: ProviderId, rawKey: string): void {
+    if (safeStorage.isEncryptionAvailable()) {
+      const cipher = safeStorage.encryptString(rawKey).toString('base64');
+      this.secrets[providerId] = { encrypted: true, value: cipher };
+    } else {
+      // Fallback only when OS keyring is unavailable (e.g. headless CI)
+      this.secrets[providerId] = { encrypted: false, value: rawKey };
+    }
+    atomicWriteJson(this.secretsPath, this.secrets);
+  }
+
+  listProjects(): WorkspaceProject[] {
+    return this.workspace.projects.map((p) => ({
+      ...p,
+      gitBranch: detectLocalGitBranch(p.rootPath) ?? p.gitBranch,
+    }));
+  }
+
+  createProject(input: { name: string; rootPath?: string }): WorkspaceProject {
+    const now = new Date().toISOString();
+    const clean = input.name.trim();
+    const project: WorkspaceProject = {
+      id: `proj_${Date.now()}`,
+      name: clean,
+      shortName: clean.split('·')[0]?.trim() || clean,
+      rootPath: input.rootPath,
+      gitBranch: detectLocalGitBranch(input.rootPath),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.workspace.projects.push(project);
+    atomicWriteJson(this.workspacePath, this.workspace);
+    return project;
+  }
+
+  updateProject(
+    projectId: string,
+    patch: Partial<Pick<WorkspaceProject, 'name' | 'rootPath'>>
+  ): WorkspaceProject {
+    const idx = this.workspace.projects.findIndex((p) => p.id === projectId);
+    if (idx === -1) throw new Error(`Project not found: ${projectId}`);
+    const cur = this.workspace.projects[idx]!;
+    const cleanName = patch.name !== undefined ? patch.name.trim() || cur.name : cur.name;
+    const nextRootPath = patch.rootPath !== undefined ? patch.rootPath : cur.rootPath;
+    const next: WorkspaceProject = {
+      ...cur,
+      name: cleanName,
+      shortName: cleanName.split('·')[0]?.trim() || cleanName,
+      rootPath: nextRootPath,
+      gitBranch: detectLocalGitBranch(nextRootPath),
+      updatedAt: new Date().toISOString(),
+    };
+    this.workspace.projects[idx] = next;
+    atomicWriteJson(this.workspacePath, this.workspace);
+    return next;
+  }
+
+  deleteProject(projectId: string): void {
+    if (this.workspace.projects.length <= 1) return;
+    const remaining = this.workspace.projects.filter((p) => p.id !== projectId);
+    if (remaining.length === 0) return;
+    const fallbackProjectId = remaining[0]!.id;
+    this.workspace.projects = remaining;
+    this.workspace.conversations = this.workspace.conversations.map((c) =>
+      c.projectId === projectId ? { ...c, projectId: fallbackProjectId } : c
+    );
+    atomicWriteJson(this.workspacePath, this.workspace);
+  }
+
+  listConversations(projectId?: string): Conversation[] {
+    const list = this.workspace.conversations;
+    return projectId ? list.filter((c) => c.projectId === projectId) : list;
+  }
+
+  createConversation(input: { projectId: string; title?: string }): Conversation {
+    const now = new Date().toISOString();
+    const conv: Conversation = {
+      id: `conv_${Date.now()}`,
+      projectId: input.projectId,
+      title: input.title?.trim() || '新对话',
+      pinned: false,
+      archived: false,
+      modelId: this.settings.activeModelId,
+      thinkingEffort: this.settings.activeThinkingEffort,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.workspace.conversations.unshift(conv);
+    atomicWriteJson(this.workspacePath, this.workspace);
+    return conv;
+  }
+
+  updateConversation(
+    conversationId: string,
+    patch: Partial<Pick<Conversation, 'title' | 'pinned' | 'archived' | 'projectId'>>
+  ): Conversation {
+    const idx = this.workspace.conversations.findIndex((c) => c.id === conversationId);
+    if (idx === -1) throw new Error(`Conversation ${conversationId} not found`);
+    const updated: Conversation = {
+      ...this.workspace.conversations[idx]!,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    this.workspace.conversations[idx] = updated;
+    atomicWriteJson(this.workspacePath, this.workspace);
+    return updated;
+  }
+
+  deleteConversation(conversationId: string): void {
+    this.workspace.conversations = this.workspace.conversations.filter((c) => c.id !== conversationId);
+    delete this.workspace.itemsByConv[conversationId];
+    delete this.workspace.artifactsByConv[conversationId];
+    atomicWriteJson(this.workspacePath, this.workspace);
+  }
+
+  getConversationItems(conversationId: string): ConversationItem[] {
+    return this.workspace.itemsByConv[conversationId] ?? [];
+  }
+
+  /** Removes the given turn and any subsequent turns from persisted history (for in-place regenerate). */
+  truncateConversationBeforeTurn(conversationId: string, turnId: string): void {
+    const arr = this.workspace.itemsByConv[conversationId];
+    if (!arr || arr.length === 0) return;
+    const idx = arr.findIndex((i) => i.turnId === turnId);
+    if (idx === -1) return;
+    this.workspace.itemsByConv[conversationId] = arr.slice(0, idx);
+    atomicWriteJson(this.workspacePath, this.workspace);
+  }
+
+  appendConversationItem(conversationId: string, item: ConversationItem): void {
+    const arr = this.workspace.itemsByConv[conversationId] ?? [];
+    const existingIdx = arr.findIndex((i) => i.id === item.id);
+    if (existingIdx >= 0) {
+      arr[existingIdx] = item;
+    } else {
+      arr.push(item);
+    }
+    this.workspace.itemsByConv[conversationId] = arr;
+    atomicWriteJson(this.workspacePath, this.workspace);
+  }
+
+  listArtifacts(conversationId: string): ArtifactDoc[] {
+    return this.workspace.artifactsByConv[conversationId] ?? [];
+  }
+
+  upsertArtifact(conversationId: string, artifact: ArtifactDoc): void {
+    const arr = this.workspace.artifactsByConv[conversationId] ?? [];
+    const idx = arr.findIndex((a) => a.id === artifact.id);
+    if (idx >= 0) arr[idx] = artifact;
+    else arr.push(artifact);
+    this.workspace.artifactsByConv[conversationId] = arr;
+    atomicWriteJson(this.workspacePath, this.workspace);
+  }
+}

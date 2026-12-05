@@ -1,0 +1,417 @@
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import {
+  DEFAULT_MODEL_CATALOG,
+  fetchModelsDevCatalog,
+  listWorkspaceFiles,
+  MVP_WORKSPACE_TOOLS,
+  PendingApprovalRegistry,
+  ProviderRegistry,
+  runAgentLoop,
+  type ApprovalDecision,
+  type Conversation,
+  type ConversationItem,
+  type ModelDefinition,
+  type ModelsDevRefreshResult,
+  type ProviderConfig,
+  type ProviderId,
+  type RunEvent,
+  type StartRunInput,
+  type UserSettings,
+  type WorkspaceProject,
+} from '@quiet-agent/core/node';
+import { LocalHarnessStorage } from './storage';
+
+const registry = new ProviderRegistry();
+const approvalGate = new PendingApprovalRegistry();
+const activeRuns = new Map<string, AbortController>();
+const sessionAllowedByConv = new Map<string, Set<string>>();
+let storage: LocalHarnessStorage;
+
+function createWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1360,
+    height: 880,
+    minWidth: 920,
+    minHeight: 620,
+    backgroundColor: '#dce7ed',
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    void win.loadURL(process.env.ELECTRON_RENDERER_URL);
+  } else {
+    void win.loadFile(join(__dirname, '../renderer/index.html'));
+  }
+
+  return win;
+}
+
+function broadcastModelsCatalogUpdated(): void {
+  const { fetchedAt, presets } = storage.listModelsDevPresets();
+  const payload = {
+    fetchedAt,
+    models: storage.listModels(),
+    presets,
+  };
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('models:catalogUpdated', payload);
+    }
+  }
+}
+
+async function refreshModelsDevInMain(): Promise<ModelsDevRefreshResult> {
+  try {
+    const snapshot = await fetchModelsDevCatalog();
+    const { models, presets } = storage.applyModelsDevSnapshot(snapshot);
+    broadcastModelsCatalogUpdated();
+    const providerCount = Object.keys(snapshot.providers).length;
+    return {
+      ok: true,
+      fetchedAt: snapshot.fetchedAt,
+      providerCount,
+      message: `已从 models.dev 同步 ${providerCount} 个供应商目录`,
+      models,
+      presets,
+    };
+  } catch (err) {
+    const { fetchedAt, presets } = storage.listModelsDevPresets();
+    return {
+      ok: false,
+      fetchedAt,
+      providerCount: 0,
+      message: err instanceof Error ? err.message : String(err),
+      models: storage.listModels(),
+      presets,
+    };
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('settings:get', () => storage.getSettings());
+  ipcMain.handle('settings:update', (_e, patch: Partial<UserSettings>) => storage.updateSettings(patch));
+
+  ipcMain.handle('providers:list', () => storage.listProviders());
+  ipcMain.handle(
+    'providers:save',
+    (_e, config: Omit<ProviderConfig, 'hasStoredSecret'> & { apiKey?: string }) => {
+      const beforeCount = storage.listModels().length;
+      const saved = storage.saveProvider(config);
+      if (storage.listModels().length !== beforeCount) {
+        broadcastModelsCatalogUpdated();
+      }
+      return saved;
+    }
+  );
+  ipcMain.handle('providers:delete', (_e, providerId: ProviderId) => {
+    storage.deleteProvider(providerId);
+  });
+  ipcMain.handle('providers:deleteSecret', (_e, providerId: ProviderId) => {
+    storage.deleteSecret(providerId);
+  });
+  ipcMain.handle('providers:test', async (_e, providerId: ProviderId) => {
+    const provider = storage.listProviders().find((p) => p.id === providerId);
+    if (!provider) {
+      return { ok: false, latencyMs: 0, message: `未知提供方：${providerId}` };
+    }
+    const apiKey = storage.getDecryptedApiKey(providerId);
+    const adapter = registry.get(provider.protocol);
+    return adapter.testConnection(provider, { mode: provider.authMode, apiKey });
+  });
+
+  ipcMain.handle('providers:syncModels', async (_e, providerId: ProviderId) => {
+    const provider = storage.listProviders().find((p) => p.id === providerId);
+    if (!provider) {
+      return { ok: false, latencyMs: 0, message: `未知提供方：${providerId}`, models: storage.listModels() };
+    }
+    const apiKey = storage.getDecryptedApiKey(providerId);
+    const adapter = registry.get(provider.protocol);
+    if (!adapter.listModels) {
+      return { ok: false, latencyMs: 0, message: '该协议不支持自动拉取模型列表', models: storage.listModels() };
+    }
+    const start = Date.now();
+    try {
+      const remoteModels = await adapter.listModels(provider, { mode: provider.authMode, apiKey });
+      const latencyMs = Date.now() - start;
+      const merged = storage.mergeSyncedProviderModels(providerId, remoteModels, latencyMs);
+      return {
+        ok: true,
+        latencyMs,
+        message: `已拉取 ${remoteModels.length} 个模型`,
+        models: merged,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        message: err instanceof Error ? err.message : String(err),
+        models: storage.listModels(),
+      };
+    }
+  });
+
+  ipcMain.handle('models:list', () => storage.listModels());
+  ipcMain.handle('models:setEnabled', (_e, providerId: ProviderId, modelId: string, enabled: boolean) =>
+    storage.setModelEnabled(providerId, modelId, enabled)
+  );
+  ipcMain.handle('models:addManual', (_e, model: ModelDefinition) => storage.addManualModel(model));
+  ipcMain.handle('models:remove', (_e, providerId: ProviderId, modelId: string) =>
+    storage.removeModel(providerId, modelId)
+  );
+  ipcMain.handle('modelsDev:presets', () => storage.listModelsDevPresets());
+  ipcMain.handle('modelsDev:refresh', () => refreshModelsDevInMain());
+
+  ipcMain.handle('projects:list', () => storage.listProjects());
+  ipcMain.handle('projects:create', (_e, input: { name: string; rootPath?: string }) =>
+    storage.createProject(input)
+  );
+  ipcMain.handle(
+    'projects:update',
+    (_e, projectId: string, patch: Partial<Pick<WorkspaceProject, 'name' | 'rootPath'>>) =>
+      storage.updateProject(projectId, patch)
+  );
+  ipcMain.handle('projects:delete', (_e, projectId: string) => {
+    storage.deleteProject(projectId);
+  });
+  ipcMain.handle('dialog:pickDirectory', async () => {
+    const res = await dialog.showOpenDialog({ properties: ['openDirectory'] });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+  ipcMain.handle('workspace:listFiles', (_e, projectId: string, query?: string) => {
+    const project = storage.listProjects().find((p) => p.id === projectId);
+    if (!project?.rootPath) return [];
+    return listWorkspaceFiles(project.rootPath, query ?? '', 40);
+  });
+
+  ipcMain.handle('conversations:list', (_e, projectId?: string) => storage.listConversations(projectId));
+  ipcMain.handle('conversations:create', (_e, input: { projectId: string; title?: string }) =>
+    storage.createConversation(input)
+  );
+  ipcMain.handle(
+    'conversations:update',
+    (
+      _e,
+      conversationId: string,
+      patch: Partial<Pick<Conversation, 'title' | 'pinned' | 'archived' | 'projectId'>>
+    ) => storage.updateConversation(conversationId, patch)
+  );
+  ipcMain.handle('conversations:delete', (_e, conversationId: string) => {
+    storage.deleteConversation(conversationId);
+    sessionAllowedByConv.delete(conversationId);
+  });
+  ipcMain.handle('conversations:items', (_e, conversationId: string) =>
+    storage.getConversationItems(conversationId)
+  );
+  ipcMain.handle(
+    'conversations:truncateBeforeTurn',
+    (_e, conversationId: string, turnId: string) => {
+      storage.truncateConversationBeforeTurn(conversationId, turnId);
+    }
+  );
+  ipcMain.handle('artifacts:list', (_e, conversationId: string) => storage.listArtifacts(conversationId));
+
+  ipcMain.handle('context:compact', async (_e, conversationId: string) => {
+    const settings = storage.getSettings();
+    const model =
+      DEFAULT_MODEL_CATALOG.find((m) => m.id === settings.activeModelId) ?? DEFAULT_MODEL_CATALOG[0]!;
+    const provider = storage.listProviders().find((p) => p.id === model.providerId);
+    const items = storage.getConversationItems(conversationId);
+
+    if (provider && provider.protocol === 'openai-responses') {
+      const apiKey = storage.getDecryptedApiKey(provider.id);
+      const adapter = registry.get('openai-responses');
+      if (apiKey && adapter.compact) {
+        const res = await adapter.compact({
+          provider,
+          model,
+          credentials: { mode: provider.authMode, apiKey },
+          items,
+          signal: new AbortController().signal,
+        });
+        storage.appendConversationItem(conversationId, {
+          id: `compact_${Date.now()}`,
+          conversationId,
+          turnId: `compact_${Date.now()}`,
+          createdAt: new Date().toISOString(),
+          type: 'compaction',
+          summaryText: res.summaryText,
+          tokensBefore: res.tokensBefore,
+          tokensAfter: res.tokensAfter,
+          providerOpaque: res.encryptedContent
+            ? {
+                protocol: 'openai-responses',
+                kind: 'compaction_encrypted_content',
+                encryptedContent: res.encryptedContent,
+              }
+            : undefined,
+        });
+        return {
+          modelContextWindow: model.contextWindowTokens,
+          systemAndToolsTokens: 12_000,
+          historyTokens: Math.max(8_000, res.tokensAfter),
+          attachmentsTokens: 0,
+          cacheHitRatio: 0.8,
+        };
+      }
+    }
+
+    return {
+      modelContextWindow: model.contextWindowTokens,
+      systemAndToolsTokens: 14_000,
+      historyTokens: 12_000,
+      attachmentsTokens: 0,
+      cacheHitRatio: 0.82,
+    };
+  });
+
+  ipcMain.handle('run:start', async (event, input: StartRunInput) => {
+    const runId = randomUUID();
+    const turnId = randomUUID();
+    const controller = new AbortController();
+    activeRuns.set(runId, controller);
+
+    const allModels = storage.listModels();
+    const model =
+      allModels.find((m) => m.id === input.modelId) ??
+      DEFAULT_MODEL_CATALOG.find((m) => m.id === input.modelId) ??
+      allModels[0] ??
+      DEFAULT_MODEL_CATALOG[0]!;
+    const provider =
+      storage.listProviders().find((p) => p.id === model.providerId) ??
+      storage.listProviders().find((p) => p.protocol === 'fixture')!;
+
+    const apiKey = provider.protocol === 'fixture' ? undefined : storage.getDecryptedApiKey(provider.id);
+
+    const conv = storage.listConversations().find((c) => c.id === input.conversationId);
+    const project = conv
+      ? storage.listProjects().find((p) => p.id === conv.projectId)
+      : storage.listProjects()[0];
+
+    let sessionAllowed = sessionAllowedByConv.get(input.conversationId);
+    if (!sessionAllowed) {
+      sessionAllowed = new Set<string>();
+      sessionAllowedByConv.set(input.conversationId, sessionAllowed);
+    }
+
+    const emit = (ev: RunEvent) => {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('run:event', ev);
+      }
+    };
+
+    const userItem: ConversationItem = {
+      id: `${turnId}_user`,
+      conversationId: input.conversationId,
+      turnId,
+      createdAt: new Date().toISOString(),
+      type: 'user_message',
+      text: input.prompt,
+      attachmentIds: input.attachmentIds,
+    };
+    storage.appendConversationItem(input.conversationId, userItem);
+
+    void (async () => {
+      try {
+        if (provider.protocol !== 'fixture' && !apiKey) {
+          emit({
+            type: 'run.error',
+            runId,
+            conversationId: input.conversationId,
+            code: 'auth_failed',
+            message: `尚未配置 ${provider.name} 的 API Key。请打开「设置 → 模型提供方」填写密钥，或切换至「本地回放夹具」离线体验。`,
+            retryable: false,
+          });
+          return;
+        }
+
+        const adapter = registry.get(provider.protocol);
+        const initialHistory = storage.getConversationItems(input.conversationId);
+
+        for await (const ev of runAgentLoop({
+          runId,
+          conversationId: input.conversationId,
+          turnId,
+          provider,
+          model,
+          credentials: { mode: provider.authMode, apiKey },
+          adapter,
+          systemPrompt:
+            'You are Quiet Agent, a calm, precise local-first engineering & writing assistant. Use workspace tools carefully and answer in clear Markdown.',
+          initialHistory,
+          thinkingEffort: input.thinkingEffort,
+          permissionPreset: input.permissionPreset,
+          workspaceRoot: project?.rootPath,
+          tools: MVP_WORKSPACE_TOOLS,
+          approvalGate,
+          sessionAllowedTools: sessionAllowed,
+          signal: controller.signal,
+          onPersistItem: (item) => storage.appendConversationItem(input.conversationId, item),
+        })) {
+          if (ev.type === 'artifact.upserted') {
+            storage.upsertArtifact(input.conversationId, ev.artifact);
+          }
+          emit(ev);
+        }
+      } catch (err) {
+        if (controller.signal.aborted) {
+          emit({ type: 'run.cancelled', runId, conversationId: input.conversationId });
+        } else {
+          emit({
+            type: 'run.error',
+            runId,
+            conversationId: input.conversationId,
+            code: 'network',
+            message: err instanceof Error ? err.message : String(err),
+            retryable: true,
+          });
+        }
+      } finally {
+        activeRuns.delete(runId);
+      }
+    })();
+
+    return { runId, turnId };
+  });
+
+  ipcMain.handle('run:cancel', (_e, runId: string) => {
+    activeRuns.get(runId)?.abort();
+  });
+
+  ipcMain.handle(
+    'run:resolveApproval',
+    (_e, _runId: string, approvalId: string, decision: ApprovalDecision) => {
+      approvalGate.resolve(approvalId, decision);
+    }
+  );
+}
+
+app.whenReady().then(() => {
+  storage = new LocalHarnessStorage();
+  registerIpcHandlers();
+  createWindow();
+
+  // Silently hydrate preset model metadata from models.dev in the background if cache is stale
+  if (storage.isModelsDevStale()) {
+    void refreshModelsDevInMain();
+  }
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

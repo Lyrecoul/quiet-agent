@@ -1,0 +1,1530 @@
+import { create } from 'zustand';
+import {
+  CURATED_PROVIDER_PRESETS,
+  DEFAULT_MODEL_CATALOG,
+  DEFAULT_USER_SETTINGS,
+  FixtureProviderAdapter,
+  MVP_WORKSPACE_TOOLS,
+  type AgentMode,
+  type ApprovalDecision,
+  type ArtifactDoc,
+  type AttachmentItem,
+  type ContextUsageSnapshot,
+  type Conversation,
+  type ModelDefinition,
+  type ModelsDevProviderPreset,
+  type OutputMode,
+  type PermissionPresetId,
+  type PlanReviewPolicy,
+  type ProseFontId,
+  type ProviderConfig,
+  type ProviderId,
+  type QueueBehavior,
+  type ReadingMeasureId,
+  type RunEvent,
+  type ThemeId,
+  type ThinkingEffort,
+  type UserSettings,
+  type WorkspaceProject,
+} from '@quiet-agent/core';
+import {
+  conversationItemsToTurns,
+  INITIAL_PROJECTS,
+  INITIAL_PROVIDERS,
+  type ChatTurn,
+} from '../data/seedData';
+
+export type ActivePopover =
+  | null
+  | 'project'
+  | 'model'
+  | 'permission'
+  | 'context'
+  | 'more';
+
+export type SettingsTab = 'appearance' | 'general' | 'providers';
+
+export interface ContextMenuState {
+  open: boolean;
+  x: number;
+  y: number;
+  convId: string | null;
+  projectId: string | null;
+  label: string;
+}
+
+export interface SidebarRenameTarget {
+  kind: 'project' | 'conv';
+  id: string;
+  initialValue: string;
+}
+
+function reconcileModelSelection(
+  models: ModelDefinition[],
+  providers: ProviderConfig[],
+  settings: UserSettings,
+  preferredProviderId?: ProviderId
+): {
+  nextModels: ModelDefinition[];
+  nextSettings: UserSettings;
+  activeContextWindow: number | null;
+  changedActiveModel: boolean;
+} {
+  const pinnedIds = settings.pinnedModelIds;
+  const effortMap = settings.modelEfforts ?? {};
+  const nextModels = models.map((m) => {
+    const supportedEfforts =
+      m.supportedEfforts.length > 0 && !m.supportedEfforts.includes('auto')
+        ? (['auto', ...m.supportedEfforts] as ThinkingEffort[])
+        : m.supportedEfforts;
+    return {
+      ...m,
+      supportedEfforts,
+      enabled: m.enabled !== false,
+      pinned: pinnedIds.includes(m.id),
+      defaultEffort: effortMap[m.id] !== undefined ? effortMap[m.id]! : m.defaultEffort,
+    };
+  });
+
+  const enabledProviderIds = new Set(providers.filter((p) => p.enabled).map((p) => p.id));
+  const usable = nextModels.filter((m) => m.enabled !== false && enabledProviderIds.has(m.providerId));
+
+  const currentStillUsable = usable.find((m) => m.id === settings.activeModelId);
+  if (currentStillUsable) {
+    return {
+      nextModels,
+      nextSettings: settings,
+      activeContextWindow: currentStillUsable.contextWindowTokens,
+      changedActiveModel: false,
+    };
+  }
+
+  const fallback =
+    (preferredProviderId ? usable.find((m) => m.providerId === preferredProviderId) : undefined) ??
+    usable[0] ??
+    null;
+
+  if (!fallback) {
+    return {
+      nextModels,
+      nextSettings: settings,
+      activeContextWindow: null,
+      changedActiveModel: false,
+    };
+  }
+
+  return {
+    nextModels,
+    nextSettings: {
+      ...settings,
+      activeModelId: fallback.id,
+      activeThinkingEffort:
+        effortMap[fallback.id] !== undefined ? effortMap[fallback.id]! : fallback.defaultEffort,
+    },
+    activeContextWindow: fallback.contextWindowTokens,
+    changedActiveModel: fallback.id !== settings.activeModelId,
+  };
+}
+
+const browserFixture = new FixtureProviderAdapter();
+let activeBrowserAbort: AbortController | null = null;
+let activeStreamConvId: string | null = null;
+let activeStreamTurnId: string | null = null;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface AppState {
+  // Preferences & visual settings
+  settings: UserSettings;
+  sidebarCollapsed: boolean;
+  zenMode: boolean;
+  collapsedProjects: Record<string, boolean>;
+
+  // Domain entities
+  projects: WorkspaceProject[];
+  conversations: Conversation[];
+  activeProjectId: string;
+  activeConvId: string | null; // null => Empty State ("+ 新对话")
+  turnsByConv: Record<string, ChatTurn[]>;
+  models: ModelDefinition[];
+  providers: ProviderConfig[];
+  modelsDevPresets: ModelsDevProviderPreset[];
+  modelsDevFetchedAt: string | null;
+  attachments: AttachmentItem[];
+  contextUsage: ContextUsageSnapshot;
+
+  // Artifacts & Split Pane
+  artifacts: Record<string, ArtifactDoc>;
+  openArtifactIds: string[];
+  activeArtifactId: string | null;
+  artifactPaneOpen: boolean;
+  artifactPaneWidthPx: number | null;
+
+  // Overlays & modals
+  activePopover: ActivePopover;
+  modelSideDrilledId: string | null;
+  settingsOpen: boolean;
+  settingsTab: SettingsTab;
+  commandPaletteOpen: boolean;
+  contextMenu: ContextMenuState;
+  sidebarRenameTarget: SidebarRenameTarget | null;
+  toastMessage: string | null;
+
+  // Composer & Running state
+  draft: string;
+  runningId: string | null;
+  runningConvId: string | null;
+
+  // Actions
+  hydrateFromDesktop: () => Promise<void>;
+  setTheme: (theme: ThemeId) => void;
+  setProseFont: (font: ProseFontId) => void;
+  setReadingMeasure: (measure: ReadingMeasureId) => void;
+  setStickyPromptMode: (enabled: boolean) => void;
+  setOutputMode: (mode: OutputMode) => void;
+  setPermissionPreset: (preset: PermissionPresetId) => void;
+  setPlanReviewPolicy: (policy: PlanReviewPolicy) => void;
+  setQueueBehavior: (behavior: QueueBehavior) => void;
+  setShowEnvBar: (show: boolean) => void;
+  setAgentMode: (mode: AgentMode) => void;
+
+  toggleSidebar: () => void;
+  toggleZenMode: () => void;
+  toggleProjectCollapse: (projectId: string) => void;
+
+  selectProject: (projectId: string) => void;
+  createProject: (name: string, rootPath?: string) => void;
+  updateProject: (projectId: string, patch: Partial<Pick<WorkspaceProject, 'name' | 'rootPath'>>) => void;
+  deleteProject: (projectId: string) => void;
+  selectConversation: (convId: string) => void;
+  startNewConversation: () => void;
+  startNewConversationInProject: (projectId: string) => void;
+  renameConversation: (convId: string, newTitle: string) => void;
+  moveConversationToProject: (convId: string, projectId: string) => void;
+  togglePinConversation: (convId: string) => void;
+  archiveConversation: (convId: string) => void;
+  deleteConversation: (convId: string) => void;
+  setSidebarRenameTarget: (target: SidebarRenameTarget | null) => void;
+
+  selectModel: (modelId: string, effort?: ThinkingEffort | null) => void;
+  togglePinModel: (modelId: string) => void;
+  setModelSideDrilledId: (id: string | null) => void;
+  updateProviderDraft: (providerId: ProviderId, patch: Partial<ProviderConfig> & { apiKey?: string }) => void;
+  saveProviderToDesktop: (providerId: ProviderId, apiKey?: string) => Promise<void>;
+  addCustomProvider: (input: {
+    name: string;
+    protocol: ProviderConfig['protocol'];
+    baseUrl: string;
+    apiKey?: string;
+  }) => Promise<ProviderConfig>;
+  deleteProvider: (providerId: ProviderId) => Promise<void>;
+  deleteProviderSecret: (providerId: ProviderId) => Promise<void>;
+  testProviderConnection: (providerId: ProviderId) => Promise<{ ok: boolean; latencyMs: number; message: string }>;
+  syncProviderModels: (providerId: ProviderId) => Promise<{ ok: boolean; latencyMs: number; message: string }>;
+  setModelEnabled: (providerId: ProviderId, modelId: string, enabled: boolean) => Promise<void>;
+  addManualModel: (input: { providerId: ProviderId; modelId: string; displayName?: string; reasoning?: boolean; vision?: boolean }) => Promise<void>;
+  removeModel: (providerId: ProviderId, modelId: string) => Promise<void>;
+  applyModelsCatalogPayload: (payload: {
+    fetchedAt?: string;
+    models: ModelDefinition[];
+    presets: ModelsDevProviderPreset[];
+  }) => void;
+  refreshModelsDevCatalog: () => Promise<{ ok: boolean; message: string; providerCount: number }>;
+
+  setDraft: (text: string) => void;
+  addAttachment: (att: AttachmentItem) => void;
+  removeAttachment: (id: string) => void;
+  compactContext: () => Promise<'ok' | 'limit'>;
+
+  resolveTurnApproval: (convId: string, turnId: string, decision: ApprovalDecision) => void;
+  toggleTurnTrace: (convId: string, turnId: string) => void;
+
+  openArtifact: (artifactId: string) => void;
+  closeArtifact: (artifactId: string) => void;
+  createScratchArtifact: () => void;
+  toggleArtifactPane: (force?: boolean) => void;
+  setArtifactPaneWidth: (widthPx: number | null) => void;
+
+  setActivePopover: (p: ActivePopover) => void;
+  openSettings: (tab?: SettingsTab) => void;
+  closeSettings: () => void;
+  setSettingsTab: (tab: SettingsTab) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  openContextMenu: (x: number, y: number, convId: string | null, label: string, projectId?: string | null) => void;
+  closeContextMenu: () => void;
+  closeAllOverlays: () => void;
+  showToast: (msg: string) => void;
+
+  sendMessage: (overridePrompt?: string) => Promise<void>;
+  regenerateTurn: (convId: string, turnId: string) => Promise<void>;
+  stopGeneration: () => Promise<void>;
+  handleRunEvent: (ev: RunEvent) => void;
+}
+
+export const useAppStore = create<AppState>((set, get) => ({
+  settings: {
+    ...DEFAULT_USER_SETTINGS,
+    activeModelId: 'gemini-4-neon',
+    activeThinkingEffort: 'high',
+  },
+  sidebarCollapsed: false,
+  zenMode: false,
+  collapsedProjects: {},
+
+  projects: INITIAL_PROJECTS,
+  conversations: [],
+  activeProjectId: INITIAL_PROJECTS[0]!.id,
+  activeConvId: null,
+  turnsByConv: {},
+  models: DEFAULT_MODEL_CATALOG,
+  providers: INITIAL_PROVIDERS,
+  modelsDevPresets: CURATED_PROVIDER_PRESETS,
+  modelsDevFetchedAt: null,
+  attachments: [],
+  contextUsage: {
+    modelContextWindow: 1_000_000,
+    systemAndToolsTokens: 0,
+    historyTokens: 0,
+    attachmentsTokens: 0,
+    cacheHitRatio: 0,
+  },
+
+  artifacts: {},
+  openArtifactIds: [],
+  activeArtifactId: null,
+  artifactPaneOpen: false,
+  artifactPaneWidthPx: null,
+
+  activePopover: null,
+  modelSideDrilledId: null,
+  settingsOpen: false,
+  settingsTab: 'appearance',
+  commandPaletteOpen: false,
+  contextMenu: { open: false, x: 0, y: 0, convId: null, projectId: null, label: '' },
+  sidebarRenameTarget: null,
+  toastMessage: null,
+
+  draft: '',
+  runningId: null,
+  runningConvId: null,
+
+  hydrateFromDesktop: async () => {
+    const bridge = window.quietAgent;
+    if (!bridge) return;
+    try {
+      const [settings, providers, remoteModels, presetsPayload, projects, conversations] = await Promise.all([
+        bridge.getSettings?.(),
+        bridge.listProviders?.(),
+        bridge.listModels?.(),
+        bridge.listModelsDevPresets?.(),
+        bridge.listProjects?.(),
+        bridge.listConversations?.(),
+      ]);
+      set((s) => {
+        const baseModels = remoteModels && remoteModels.length > 0 ? remoteModels : s.models;
+        const validModel =
+          settings?.activeModelId && baseModels.some((m) => m.id === settings.activeModelId)
+            ? settings.activeModelId
+            : (baseModels.find((m) => m.enabled !== false)?.id ?? s.settings.activeModelId);
+        const resolvedModel = baseModels.find((m) => m.id === validModel) ?? baseModels[0]!;
+        const mergedSettings = settings
+          ? {
+              ...s.settings,
+              ...settings,
+              activeModelId: validModel,
+              activeThinkingEffort:
+                settings.activeThinkingEffort !== undefined
+                  ? settings.activeThinkingEffort
+                  : resolvedModel.defaultEffort,
+            }
+          : s.settings;
+        const pinnedIds = mergedSettings.pinnedModelIds;
+        const effortMap = mergedSettings.modelEfforts ?? {};
+
+        const nextProjects = projects && projects.length > 0 ? projects : s.projects;
+        const nextConvs = conversations ?? s.conversations;
+        const nextActiveProjectId = nextProjects.some((p) => p.id === s.activeProjectId)
+          ? s.activeProjectId
+          : nextProjects[0]!.id;
+        return {
+          settings: mergedSettings,
+          models: baseModels.map((m) => ({
+            ...m,
+            supportedEfforts:
+              m.supportedEfforts.length > 0 && !m.supportedEfforts.includes('auto')
+                ? (['auto', ...m.supportedEfforts] as ThinkingEffort[])
+                : m.supportedEfforts,
+            enabled: m.enabled !== false,
+            pinned: pinnedIds.includes(m.id),
+            defaultEffort: effortMap[m.id] !== undefined ? effortMap[m.id]! : m.defaultEffort,
+          })),
+          contextUsage: {
+            ...s.contextUsage,
+            modelContextWindow: resolvedModel.contextWindowTokens,
+          },
+          providers:
+            providers && providers.length > 0 ? providers.filter((p) => p.protocol !== 'fixture') : s.providers,
+          modelsDevPresets:
+            presetsPayload?.presets && presetsPayload.presets.length > 0
+              ? presetsPayload.presets
+              : s.modelsDevPresets,
+          modelsDevFetchedAt: presetsPayload?.fetchedAt ?? s.modelsDevFetchedAt,
+          projects: nextProjects,
+          activeProjectId: nextActiveProjectId,
+          conversations: nextConvs,
+        };
+      });
+    } catch {
+      // Keep seed state on any IPC error
+    }
+  },
+
+  setTheme: (theme) => {
+    set((s) => ({ settings: { ...s.settings, theme } }));
+    void window.quietAgent?.updateSettings?.({ theme });
+  },
+  setProseFont: (proseFont) => {
+    set((s) => ({ settings: { ...s.settings, proseFont } }));
+    void window.quietAgent?.updateSettings?.({ proseFont });
+  },
+  setReadingMeasure: (readingMeasure) => {
+    set((s) => ({ settings: { ...s.settings, readingMeasure } }));
+    void window.quietAgent?.updateSettings?.({ readingMeasure });
+  },
+  setStickyPromptMode: (stickyPromptMode) => {
+    set((s) => ({ settings: { ...s.settings, stickyPromptMode } }));
+    void window.quietAgent?.updateSettings?.({ stickyPromptMode });
+  },
+  setOutputMode: (outputMode) => {
+    set((s) => ({ settings: { ...s.settings, outputMode } }));
+    void window.quietAgent?.updateSettings?.({ outputMode });
+  },
+  setPermissionPreset: (permissionPreset) => {
+    set((s) => ({ settings: { ...s.settings, permissionPreset }, activePopover: null }));
+    void window.quietAgent?.updateSettings?.({ permissionPreset });
+  },
+  setPlanReviewPolicy: (planReviewPolicy) => {
+    set((s) => ({ settings: { ...s.settings, planReviewPolicy } }));
+    void window.quietAgent?.updateSettings?.({ planReviewPolicy });
+  },
+  setQueueBehavior: (queueBehavior) => {
+    set((s) => ({ settings: { ...s.settings, queueBehavior } }));
+    void window.quietAgent?.updateSettings?.({ queueBehavior });
+  },
+  setShowEnvBar: (showEnvBar) => {
+    set((s) => ({ settings: { ...s.settings, showEnvBar } }));
+    void window.quietAgent?.updateSettings?.({ showEnvBar });
+  },
+  setAgentMode: (activeAgentMode) => {
+    set((s) => ({ settings: { ...s.settings, activeAgentMode } }));
+    void window.quietAgent?.updateSettings?.({ activeAgentMode });
+  },
+
+  toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+  toggleZenMode: () => set((s) => ({ zenMode: !s.zenMode })),
+  toggleProjectCollapse: (projectId) =>
+    set((s) => ({
+      collapsedProjects: { ...s.collapsedProjects, [projectId]: !s.collapsedProjects[projectId] },
+    })),
+
+  selectProject: (projectId) => {
+    const s = get();
+    const firstConv = s.conversations.find((c) => c.projectId === projectId && !c.archived);
+    set({
+      activeProjectId: projectId,
+      activeConvId: firstConv ? firstConv.id : null,
+      activePopover: null,
+      collapsedProjects: { ...s.collapsedProjects, [projectId]: false },
+    });
+  },
+
+  createProject: (name, rootPath) => {
+    const clean = name.trim();
+    if (!clean) return;
+    if (window.quietAgent?.createProject) {
+      void window.quietAgent.createProject({ name: clean, rootPath }).then((project) => {
+        set((s) => ({
+          projects: [...s.projects, project],
+          activeProjectId: project.id,
+          activeConvId: null,
+          activePopover: null,
+        }));
+      });
+      return;
+    }
+    const id = `proj_${Date.now()}`;
+    const now = new Date().toISOString();
+    const project: WorkspaceProject = {
+      id,
+      name: clean,
+      shortName: clean.split('·')[0]?.trim() || clean,
+      rootPath,
+      gitBranch: rootPath ? 'main' : undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+    set((s) => ({
+      projects: [...s.projects, project],
+      activeProjectId: id,
+      activeConvId: null,
+      activePopover: null,
+    }));
+  },
+
+  updateProject: (projectId, patch) => {
+    const cleanName = patch.name !== undefined ? patch.name.trim() : undefined;
+    if (patch.name !== undefined && !cleanName) return;
+    if (window.quietAgent?.updateProject) {
+      void window.quietAgent.updateProject(projectId, { ...patch, name: cleanName }).then((updated) => {
+        set((s) => ({
+          projects: s.projects.map((p) => (p.id === projectId ? updated : p)),
+        }));
+      });
+      return;
+    }
+    set((s) => ({
+      projects: s.projects.map((p) =>
+        p.id === projectId
+          ? {
+              ...p,
+              ...(cleanName ? { name: cleanName, shortName: cleanName.split('·')[0]?.trim() || cleanName } : {}),
+              ...(patch.rootPath !== undefined ? { rootPath: patch.rootPath } : {}),
+              updatedAt: new Date().toISOString(),
+            }
+          : p
+      ),
+    }));
+  },
+
+  deleteProject: (projectId) => {
+    const curProjects = get().projects;
+    if (curProjects.length <= 1) return;
+    const remaining = curProjects.filter((p) => p.id !== projectId);
+    if (remaining.length === 0) return;
+    const fallbackProjectId = remaining[0]!.id;
+    void window.quietAgent?.deleteProject?.(projectId);
+    set((s) => ({
+      projects: remaining,
+      conversations: s.conversations.map((c) =>
+        c.projectId === projectId ? { ...c, projectId: fallbackProjectId } : c
+      ),
+      activeProjectId: s.activeProjectId === projectId ? fallbackProjectId : s.activeProjectId,
+    }));
+  },
+
+  selectConversation: (convId) => {
+    const conv = get().conversations.find((c) => c.id === convId);
+    if (!conv) return;
+    set((s) => ({
+      activeConvId: conv.id,
+      activeProjectId: conv.projectId,
+      activePopover: null,
+      collapsedProjects: { ...s.collapsedProjects, [conv.projectId]: false },
+    }));
+
+    // Load persisted items & artifacts from Electron Main when switching conversations
+    if (window.quietAgent?.getConversationItems && !get().turnsByConv[convId]) {
+      void window.quietAgent.getConversationItems(convId).then((items) => {
+        if (items.length > 0) {
+          set((s) => ({
+            turnsByConv: {
+              ...s.turnsByConv,
+              [convId]: conversationItemsToTurns(items),
+            },
+          }));
+        }
+      });
+    }
+    if (window.quietAgent?.listArtifacts) {
+      void window.quietAgent.listArtifacts(convId).then((docs) => {
+        if (docs.length > 0) {
+          set((s) => {
+            const nextArtifacts = { ...s.artifacts };
+            for (const doc of docs) nextArtifacts[doc.id] = doc;
+            return { artifacts: nextArtifacts };
+          });
+        }
+      });
+    }
+  },
+
+  startNewConversation: () => set({ activeConvId: null, activePopover: null, artifactPaneOpen: false }),
+
+  startNewConversationInProject: (projectId) =>
+    set((s) => ({
+      activeProjectId: projectId,
+      activeConvId: null,
+      activePopover: null,
+      artifactPaneOpen: false,
+      collapsedProjects: { ...s.collapsedProjects, [projectId]: false },
+    })),
+
+  renameConversation: (convId, newTitle) => {
+    const clean = newTitle.trim();
+    if (!clean) return;
+    void window.quietAgent?.updateConversation?.(convId, { title: clean });
+    set((s) => ({
+      conversations: s.conversations.map((c) =>
+        c.id === convId ? { ...c, title: clean, updatedAt: new Date().toISOString() } : c
+      ),
+    }));
+  },
+
+  moveConversationToProject: (convId, projectId) => {
+    void window.quietAgent?.updateConversation?.(convId, { projectId });
+    set((s) => ({
+      conversations: s.conversations.map((c) =>
+        c.id === convId ? { ...c, projectId } : c
+      ),
+      activeProjectId: s.activeConvId === convId ? projectId : s.activeProjectId,
+      collapsedProjects: { ...s.collapsedProjects, [projectId]: false },
+    }));
+  },
+
+  setSidebarRenameTarget: (sidebarRenameTarget) => set({ sidebarRenameTarget }),
+
+  togglePinConversation: (convId) => {
+    const cur = get().conversations.find((c) => c.id === convId);
+    if (cur) void window.quietAgent?.updateConversation?.(convId, { pinned: !cur.pinned });
+    set((s) => ({
+      conversations: s.conversations.map((c) => (c.id === convId ? { ...c, pinned: !c.pinned } : c)),
+    }));
+  },
+
+  archiveConversation: (convId) => {
+    void window.quietAgent?.updateConversation?.(convId, { archived: true });
+    set((s) => {
+      const next = s.conversations.map((c) => (c.id === convId ? { ...c, archived: true } : c));
+      const nextActive =
+        s.activeConvId === convId
+          ? (next.find((c) => c.projectId === s.activeProjectId && !c.archived)?.id ?? null)
+          : s.activeConvId;
+      return { conversations: next, activeConvId: nextActive };
+    });
+  },
+
+  deleteConversation: (convId) => {
+    void window.quietAgent?.deleteConversation?.(convId);
+    set((s) => {
+      const next = s.conversations.filter((c) => c.id !== convId);
+      const nextActive =
+        s.activeConvId === convId
+          ? (next.find((c) => c.projectId === s.activeProjectId && !c.archived)?.id ?? null)
+          : s.activeConvId;
+      return { conversations: next, activeConvId: nextActive };
+    });
+  },
+
+  selectModel: (modelId, effort) => {
+    const s = get();
+    const model = s.models.find((m) => m.id === modelId);
+    if (!model) return;
+    const savedEffort = s.settings.modelEfforts?.[model.id];
+    const nextEffort =
+      effort !== undefined ? effort : savedEffort !== undefined ? savedEffort : model.defaultEffort;
+    const nextModelEfforts = {
+      ...(s.settings.modelEfforts ?? {}),
+      [model.id]: nextEffort,
+    };
+
+    set((prev) => ({
+      settings: {
+        ...prev.settings,
+        activeModelId: model.id,
+        activeThinkingEffort: nextEffort,
+        modelEfforts: nextModelEfforts,
+      },
+      models: prev.models.map((m) => (m.id === model.id ? { ...m, defaultEffort: nextEffort } : m)),
+      contextUsage: {
+        ...prev.contextUsage,
+        modelContextWindow: model.contextWindowTokens,
+      },
+    }));
+
+    void window.quietAgent?.updateSettings?.({
+      activeModelId: model.id,
+      activeThinkingEffort: nextEffort,
+      modelEfforts: nextModelEfforts,
+    });
+  },
+
+  togglePinModel: (modelId) => {
+    const s = get();
+    const exists = s.settings.pinnedModelIds.includes(modelId);
+    const pinnedModelIds = exists
+      ? s.settings.pinnedModelIds.filter((id) => id !== modelId)
+      : [...s.settings.pinnedModelIds, modelId];
+    set((prev) => ({
+      settings: { ...prev.settings, pinnedModelIds },
+      models: prev.models.map((m) => (m.id === modelId ? { ...m, pinned: !exists } : m)),
+    }));
+    void window.quietAgent?.updateSettings?.({ pinnedModelIds });
+  },
+
+  setModelSideDrilledId: (id) => set({ modelSideDrilledId: id }),
+
+  updateProviderDraft: (providerId, patch) =>
+    set((s) => ({
+      providers: s.providers.map((p) =>
+        p.id === providerId
+          ? {
+              ...p,
+              ...patch,
+              hasStoredSecret: patch.apiKey ? true : p.hasStoredSecret,
+            }
+          : p
+      ),
+    })),
+
+  saveProviderToDesktop: async (providerId, apiKey) => {
+    const provider = get().providers.find((p) => p.id === providerId);
+    if (!provider) return;
+    if (window.quietAgent?.saveProviderConfig) {
+      const saved = await window.quietAgent.saveProviderConfig({
+        id: provider.id,
+        name: provider.name,
+        protocol: provider.protocol,
+        authMode: provider.authMode,
+        baseUrl: provider.baseUrl,
+        enabled: provider.enabled,
+        customHeaders: provider.customHeaders,
+        isCustom: provider.isCustom,
+        lastSyncedAt: provider.lastSyncedAt,
+        lastLatencyMs: provider.lastLatencyMs,
+        apiKey,
+      });
+      let changedPatch: Partial<UserSettings> | null = null;
+      set((s) => {
+        const nextProviders = s.providers.map((p) => (p.id === providerId ? saved : p));
+        const rec = reconcileModelSelection(s.models, nextProviders, s.settings, providerId);
+        if (rec.changedActiveModel) {
+          changedPatch = {
+            activeModelId: rec.nextSettings.activeModelId,
+            activeThinkingEffort: rec.nextSettings.activeThinkingEffort,
+          };
+        }
+        return {
+          providers: nextProviders,
+          models: rec.nextModels,
+          settings: rec.nextSettings,
+          contextUsage: rec.activeContextWindow
+            ? { ...s.contextUsage, modelContextWindow: rec.activeContextWindow }
+            : s.contextUsage,
+        };
+      });
+      if (changedPatch) {
+        void window.quietAgent.updateSettings?.(changedPatch);
+      }
+    } else if (apiKey) {
+      get().updateProviderDraft(providerId, { apiKey });
+    }
+  },
+
+  addCustomProvider: async ({ name, protocol, baseUrl, apiKey }) => {
+    const id = `custom_${Date.now()}`;
+    const trimmedKey = apiKey?.trim() || undefined;
+    const draft: ProviderConfig = {
+      id,
+      name: name.trim() || '自定义供应商',
+      protocol,
+      authMode: 'api_key',
+      baseUrl: baseUrl.trim(),
+      enabled: true,
+      hasStoredSecret: Boolean(trimmedKey),
+      isCustom: true,
+    };
+    if (window.quietAgent?.saveProviderConfig) {
+      const saved = await window.quietAgent.saveProviderConfig({ ...draft, apiKey: trimmedKey });
+      set((s) => ({ providers: [...s.providers, saved] }));
+      return saved;
+    }
+    set((s) => ({ providers: [...s.providers, draft] }));
+    return draft;
+  },
+
+  deleteProvider: async (providerId) => {
+    if (window.quietAgent?.deleteProvider) {
+      await window.quietAgent.deleteProvider(providerId);
+    }
+    let changedPatch: Partial<UserSettings> | null = null;
+    set((s) => {
+      const nextProviders = s.providers.filter((p) => p.id !== providerId);
+      const nextModels = s.models.filter((m) => m.providerId !== providerId);
+      const rec = reconcileModelSelection(nextModels, nextProviders, s.settings);
+      if (rec.changedActiveModel) {
+        changedPatch = {
+          activeModelId: rec.nextSettings.activeModelId,
+          activeThinkingEffort: rec.nextSettings.activeThinkingEffort,
+        };
+      }
+      return {
+        providers: nextProviders,
+        models: rec.nextModels,
+        settings: rec.nextSettings,
+        contextUsage: rec.activeContextWindow
+          ? { ...s.contextUsage, modelContextWindow: rec.activeContextWindow }
+          : s.contextUsage,
+      };
+    });
+    if (changedPatch) {
+      void window.quietAgent?.updateSettings?.(changedPatch);
+    }
+  },
+
+  deleteProviderSecret: async (providerId) => {
+    if (window.quietAgent?.deleteProviderSecret) {
+      await window.quietAgent.deleteProviderSecret(providerId);
+    }
+    set((s) => ({
+      providers: s.providers.map((p) => (p.id === providerId ? { ...p, hasStoredSecret: false } : p)),
+    }));
+  },
+
+  testProviderConnection: async (providerId) => {
+    if (window.quietAgent?.testProviderConnection) {
+      return window.quietAgent.testProviderConnection(providerId);
+    }
+    return {
+      ok: false,
+      latencyMs: 0,
+      message: '请在 Electron 桌面端（pnpm dev）测试真实连通性',
+    };
+  },
+
+  syncProviderModels: async (providerId) => {
+    if (!window.quietAgent?.syncProviderModels) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        message: '请在 Electron 桌面端（pnpm dev）拉取云端模型',
+      };
+    }
+    const res = await window.quietAgent.syncProviderModels(providerId);
+    if (res.ok) {
+      const providers = await window.quietAgent.listProviders?.();
+      let changedPatch: Partial<UserSettings> | null = null;
+      set((s) => {
+        const nextProviders =
+          providers && providers.length > 0 ? providers.filter((p) => p.protocol !== 'fixture') : s.providers;
+        const rec = reconcileModelSelection(res.models, nextProviders, s.settings, providerId);
+        if (rec.changedActiveModel) {
+          changedPatch = {
+            activeModelId: rec.nextSettings.activeModelId,
+            activeThinkingEffort: rec.nextSettings.activeThinkingEffort,
+          };
+        }
+        return {
+          models: rec.nextModels,
+          providers: nextProviders,
+          settings: rec.nextSettings,
+          contextUsage: rec.activeContextWindow
+            ? { ...s.contextUsage, modelContextWindow: rec.activeContextWindow }
+            : s.contextUsage,
+        };
+      });
+      if (changedPatch) {
+        void window.quietAgent.updateSettings?.(changedPatch);
+      }
+    }
+    return { ok: res.ok, latencyMs: res.latencyMs, message: res.message };
+  },
+
+  setModelEnabled: async (providerId, modelId, enabled) => {
+    let changedPatch: Partial<UserSettings> | null = null;
+    set((s) => {
+      const optimistic = s.models.map((m) =>
+        m.providerId === providerId && m.id === modelId ? { ...m, enabled } : m
+      );
+      const rec = reconcileModelSelection(optimistic, s.providers, s.settings, providerId);
+      if (rec.changedActiveModel) {
+        changedPatch = {
+          activeModelId: rec.nextSettings.activeModelId,
+          activeThinkingEffort: rec.nextSettings.activeThinkingEffort,
+        };
+      }
+      return {
+        models: rec.nextModels,
+        settings: rec.nextSettings,
+        contextUsage: rec.activeContextWindow
+          ? { ...s.contextUsage, modelContextWindow: rec.activeContextWindow }
+          : s.contextUsage,
+      };
+    });
+    if (window.quietAgent?.setModelEnabled) {
+      const updated = await window.quietAgent.setModelEnabled(providerId, modelId, enabled);
+      set((s) => {
+        const rec = reconcileModelSelection(updated, s.providers, s.settings, providerId);
+        if (rec.changedActiveModel) {
+          changedPatch = {
+            activeModelId: rec.nextSettings.activeModelId,
+            activeThinkingEffort: rec.nextSettings.activeThinkingEffort,
+          };
+        }
+        return {
+          models: rec.nextModels,
+          settings: rec.nextSettings,
+          contextUsage: rec.activeContextWindow
+            ? { ...s.contextUsage, modelContextWindow: rec.activeContextWindow }
+            : s.contextUsage,
+        };
+      });
+    }
+    if (changedPatch) {
+      void window.quietAgent?.updateSettings?.(changedPatch);
+    }
+  },
+
+  addManualModel: async ({ providerId, modelId, displayName, reasoning = true, vision = false }) => {
+    const provider = get().providers.find((p) => p.id === providerId);
+    if (!provider || !modelId.trim()) return;
+    const cleanId = modelId.trim();
+    const entry: ModelDefinition = {
+      id: cleanId,
+      providerId,
+      protocol: provider.protocol,
+      displayName: displayName?.trim() || cleanId,
+      contextWindowTokens: 128_000,
+      contextLabel: '128K',
+      defaultEffort: reasoning ? 'auto' : null,
+      supportedEfforts: reasoning ? ['auto', 'none', 'low', 'medium', 'high'] : [],
+      capabilitiesSummary: [vision ? '视觉' : null, reasoning ? '思考' : null, '工具']
+        .filter(Boolean)
+        .join(' · '),
+      capabilities: {
+        vision,
+        tools: true,
+        reasoning,
+        promptCaching: true,
+        thinkingStyle: !reasoning
+          ? 'none'
+          : provider.protocol === 'openai-responses'
+            ? 'openai_reasoning_effort'
+            : provider.protocol === 'anthropic-messages'
+              ? 'anthropic_adaptive_effort'
+              : provider.protocol === 'google-gemini'
+                ? 'gemini_thinking_level'
+                : 'deepseek_reasoning_content',
+      },
+      enabled: true,
+      source: 'manual',
+    };
+
+    if (window.quietAgent?.addManualModel) {
+      const updated = await window.quietAgent.addManualModel(entry);
+      const pinnedIds = get().settings.pinnedModelIds;
+      set({ models: updated.map((m) => ({ ...m, pinned: pinnedIds.includes(m.id) })) });
+    } else {
+      set((s) => ({ models: [entry, ...s.models.filter((m) => !(m.providerId === providerId && m.id === cleanId))] }));
+    }
+  },
+
+  removeModel: async (providerId, modelId) => {
+    set((s) => ({
+      models: s.models.filter((m) => !(m.providerId === providerId && m.id === modelId)),
+    }));
+    if (window.quietAgent?.removeModel) {
+      const updated = await window.quietAgent.removeModel(providerId, modelId);
+      const pinnedIds = get().settings.pinnedModelIds;
+      set({ models: updated.map((m) => ({ ...m, pinned: pinnedIds.includes(m.id) })) });
+    }
+  },
+
+  applyModelsCatalogPayload: (payload) => {
+    set((s) => {
+      const pinnedIds = s.settings.pinnedModelIds;
+      const effortMap = s.settings.modelEfforts ?? {};
+      const nextModels = payload.models.map((m) => ({
+        ...m,
+        enabled: m.enabled !== false,
+        pinned: pinnedIds.includes(m.id),
+        defaultEffort: effortMap[m.id] !== undefined ? effortMap[m.id]! : m.defaultEffort,
+      }));
+      const hasCurrent = nextModels.some((m) => m.id === s.settings.activeModelId);
+      const fallback = nextModels.find((m) => m.enabled !== false) ?? nextModels[0];
+      return {
+        models: nextModels.length > 0 ? nextModels : s.models,
+        modelsDevPresets: payload.presets.length > 0 ? payload.presets : s.modelsDevPresets,
+        modelsDevFetchedAt: payload.fetchedAt ?? s.modelsDevFetchedAt,
+        settings:
+          !hasCurrent && fallback
+            ? {
+                ...s.settings,
+                activeModelId: fallback.id,
+                activeThinkingEffort: fallback.defaultEffort,
+              }
+            : s.settings,
+      };
+    });
+  },
+
+  refreshModelsDevCatalog: async () => {
+    if (!window.quietAgent?.refreshModelsDevCatalog) {
+      return { ok: false, message: '请在桌面端使用 models.dev 同步', providerCount: 0 };
+    }
+    const res = await window.quietAgent.refreshModelsDevCatalog();
+    if (res.ok) {
+      get().applyModelsCatalogPayload({
+        fetchedAt: res.fetchedAt,
+        models: res.models,
+        presets: res.presets,
+      });
+    }
+    return { ok: res.ok, message: res.message, providerCount: res.providerCount };
+  },
+
+  setDraft: (draft) => set({ draft }),
+
+  addAttachment: (att) =>
+    set((s) => {
+      const attachments = [...s.attachments, att];
+      const attachmentsTokens = attachments.reduce((sum, a) => sum + a.estimatedTokens, 0);
+      return {
+        attachments,
+        contextUsage: { ...s.contextUsage, attachmentsTokens },
+      };
+    }),
+
+  removeAttachment: (id) =>
+    set((s) => {
+      const attachments = s.attachments.filter((a) => a.id !== id);
+      const attachmentsTokens = attachments.reduce((sum, a) => sum + a.estimatedTokens, 0);
+      return {
+        attachments,
+        contextUsage: { ...s.contextUsage, attachmentsTokens },
+      };
+    }),
+
+  compactContext: async () => {
+    const { contextUsage } = get();
+    await new Promise((r) => setTimeout(r, 750));
+    if (contextUsage.historyTokens <= 14_000) {
+      return 'limit';
+    }
+    set((s) => ({
+      contextUsage: {
+        ...s.contextUsage,
+        historyTokens: Math.max(12_000, Math.round(s.contextUsage.historyTokens * 0.42)),
+      },
+    }));
+    return 'ok';
+  },
+
+  resolveTurnApproval: (convId, turnId, decision) => {
+    const turn = (get().turnsByConv[convId] ?? []).find((t) => t.id === turnId);
+    const approval = turn?.approval;
+    if (approval?.runId && window.quietAgent?.resolveApproval) {
+      void window.quietAgent.resolveApproval(approval.runId, approval.id, decision);
+    }
+    set((s) => ({
+      turnsByConv: {
+        ...s.turnsByConv,
+        [convId]: (s.turnsByConv[convId] ?? []).map((t) =>
+          t.id === turnId && t.approval ? { ...t, approval: { ...t.approval, decision } } : t
+        ),
+      },
+    }));
+  },
+
+  toggleTurnTrace: (convId, turnId) =>
+    set((s) => ({
+      turnsByConv: {
+        ...s.turnsByConv,
+        [convId]: (s.turnsByConv[convId] ?? []).map((t) =>
+          t.id === turnId ? { ...t, traceOpen: !t.traceOpen } : t
+        ),
+      },
+    })),
+
+  openArtifact: (artifactId) =>
+    set((s) => {
+      if (!s.artifacts[artifactId]) return s;
+      const openArtifactIds = s.openArtifactIds.includes(artifactId)
+        ? s.openArtifactIds
+        : [...s.openArtifactIds, artifactId];
+      return {
+        openArtifactIds,
+        activeArtifactId: artifactId,
+        artifactPaneOpen: true,
+      };
+    }),
+
+  closeArtifact: (artifactId) =>
+    set((s) => {
+      const idx = s.openArtifactIds.indexOf(artifactId);
+      if (idx === -1) return s;
+      const nextIds = s.openArtifactIds.filter((id) => id !== artifactId);
+      if (nextIds.length === 0) {
+        return { openArtifactIds: [], activeArtifactId: null, artifactPaneOpen: false };
+      }
+      const nextActive =
+        s.activeArtifactId === artifactId ? (nextIds[Math.min(idx, nextIds.length - 1)] ?? null) : s.activeArtifactId;
+      return { openArtifactIds: nextIds, activeArtifactId: nextActive };
+    }),
+
+  createScratchArtifact: () =>
+    set((s) => {
+      const num = Object.keys(s.artifacts).length + 1;
+      const id = `note_${Date.now()}`;
+      const doc: ArtifactDoc = {
+        id,
+        conversationId: s.activeConvId ?? 'scratch',
+        title: `未命名便签 ${num}.md`,
+        kind: 'markdown',
+        updatedAt: new Date().toISOString(),
+        content: `# 便签 ${num}\n\n在右侧产物分屏中随时记录想法、对比 Diff 或查阅 Agent 生成的文档。`,
+      };
+      return {
+        artifacts: { ...s.artifacts, [id]: doc },
+        openArtifactIds: [...s.openArtifactIds, id],
+        activeArtifactId: id,
+        artifactPaneOpen: true,
+      };
+    }),
+
+  toggleArtifactPane: (force) =>
+    set((s) => {
+      const nextOpen = force !== undefined ? force : !s.artifactPaneOpen;
+      if (nextOpen && s.openArtifactIds.length === 0) {
+        const firstId = Object.keys(s.artifacts)[0] ?? null;
+        return {
+          artifactPaneOpen: true,
+          openArtifactIds: firstId ? [firstId] : [],
+          activeArtifactId: firstId,
+        };
+      }
+      return { artifactPaneOpen: nextOpen };
+    }),
+
+  setArtifactPaneWidth: (artifactPaneWidthPx) => set({ artifactPaneWidthPx }),
+
+  setActivePopover: (activePopover) =>
+    set({
+      activePopover,
+      modelSideDrilledId: activePopover === 'model' ? get().modelSideDrilledId : null,
+    }),
+
+  openSettings: (tab = 'appearance') => set({ settingsOpen: true, settingsTab: tab, activePopover: null }),
+  closeSettings: () => set({ settingsOpen: false }),
+  setSettingsTab: (settingsTab) => set({ settingsTab }),
+  setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen, activePopover: null }),
+
+  openContextMenu: (x, y, convId, label, projectId = null) => {
+    const clampedX = Math.min(x, window.innerWidth - 236);
+    const clampedY = Math.min(y, window.innerHeight - 310);
+    set({
+      activePopover: null,
+      contextMenu: { open: true, x: Math.max(8, clampedX), y: Math.max(8, clampedY), convId, projectId, label },
+    });
+  },
+
+  closeContextMenu: () => set((s) => ({ contextMenu: { ...s.contextMenu, open: false } })),
+
+  closeAllOverlays: () =>
+    set((s) => ({
+      activePopover: null,
+      modelSideDrilledId: null,
+      contextMenu: { ...s.contextMenu, open: false },
+    })),
+
+  showToast: (msg) => {
+    if (toastTimer) clearTimeout(toastTimer);
+    set({ toastMessage: msg });
+    toastTimer = setTimeout(() => set({ toastMessage: null }), 2200);
+  },
+
+  handleRunEvent: (ev) => {
+    const convId = activeStreamConvId;
+    const turnId = activeStreamTurnId;
+    if (!convId || !turnId) return;
+
+    const patchTurn = (updater: (t: ChatTurn) => ChatTurn) => {
+      set((s) => ({
+        turnsByConv: {
+          ...s.turnsByConv,
+          [convId]: (s.turnsByConv[convId] ?? []).map((t) => (t.id === turnId ? updater(t) : t)),
+        },
+      }));
+    };
+
+    switch (ev.type) {
+      case 'reasoning.delta':
+        patchTurn((t) => {
+          const steps = t.traceSteps ? [...t.traceSteps] : [];
+          const existing = steps.find((st) => st.id === ev.itemId);
+          if (existing) {
+            existing.detail = (existing.detail ?? '') + ev.delta;
+          } else {
+            steps.push({ id: ev.itemId, label: '推理过程', detail: ev.delta, status: 'running' });
+          }
+          return { ...t, traceRunning: true, traceOpen: true, traceSummary: '正在思考…', traceSteps: steps };
+        });
+        break;
+      case 'reasoning.completed':
+        patchTurn((t) => ({
+          ...t,
+          traceSteps: (t.traceSteps ?? []).map((st) =>
+            st.id === ev.itemId
+              ? { ...st, status: 'done', durationLabel: `${(ev.durationMs / 1000).toFixed(2)}s` }
+              : st
+          ),
+        }));
+        break;
+      case 'approval.required':
+        patchTurn((t) => ({
+          ...t,
+          traceRunning: true,
+          traceOpen: true,
+          traceSummary: `等待审批：${ev.approval.toolName}`,
+          approval: {
+            id: ev.approval.approvalId,
+            runId: ev.runId,
+            command: ev.approval.commandOrTarget,
+            reason: ev.approval.reason,
+          },
+        }));
+        break;
+      case 'approval.resolved':
+        patchTurn((t) =>
+          t.approval && t.approval.id === ev.approvalId
+            ? { ...t, approval: { ...t.approval, decision: ev.decision } }
+            : t
+        );
+        break;
+      case 'tool_call.started':
+        patchTurn((t) => ({
+          ...t,
+          traceRunning: true,
+          traceOpen: true,
+          traceSummary: ev.summaryLabel,
+          traceSteps: [
+            ...(t.traceSteps ?? []),
+            { id: ev.callId, label: ev.summaryLabel, status: 'running' },
+          ],
+        }));
+        break;
+      case 'tool_call.completed':
+        patchTurn((t) => ({
+          ...t,
+          traceSteps: (t.traceSteps ?? []).map((st) =>
+            st.id === ev.callId
+              ? {
+                  ...st,
+                  status: 'done',
+                  detail: ev.outputPreview,
+                  durationLabel: `${(ev.durationMs / 1000).toFixed(2)}s`,
+                  filePills: ev.artifactId
+                    ? [{ label: get().artifacts[ev.artifactId]?.title ?? ev.artifactId, artifactId: ev.artifactId }]
+                    : st.filePills,
+                }
+              : st
+          ),
+        }));
+        break;
+      case 'tool_call.failed':
+        patchTurn((t) => ({
+          ...t,
+          traceSteps: (t.traceSteps ?? []).map((st) =>
+            st.id === ev.callId
+              ? {
+                  ...st,
+                  status: 'error',
+                  detail: ev.errorMessage,
+                }
+              : st
+          ),
+        }));
+        break;
+      case 'artifact.upserted':
+        set((s) => {
+          const openArtifactIds = s.openArtifactIds.includes(ev.artifact.id)
+            ? s.openArtifactIds
+            : [...s.openArtifactIds, ev.artifact.id];
+          return {
+            artifacts: { ...s.artifacts, [ev.artifact.id]: ev.artifact },
+            openArtifactIds,
+            activeArtifactId: ev.artifact.id,
+            artifactPaneOpen: true,
+          };
+        });
+        break;
+      case 'text.delta':
+        patchTurn((t) => {
+          const nextChunks = [...(t.streamChunks ?? []), ev.delta];
+          const doneCount = (t.traceSteps ?? []).length;
+          return {
+            ...t,
+            // Auto-collapse thinking timeline once prose starts appearing (DESIGN_SPEC Module 5)
+            traceRunning: false,
+            traceOpen: false,
+            traceSummary: `已完成思考 · 调用 ${Math.max(1, doneCount - 1)} 项工具`,
+            streamChunks: nextChunks,
+          };
+        });
+        break;
+      case 'usage.updated':
+        set({ contextUsage: ev.usage });
+        break;
+      case 'run.completed':
+        patchTurn((t) => ({ ...t, status: 'completed', traceRunning: false }));
+        set({ runningId: null, runningConvId: null });
+        activeStreamConvId = null;
+        activeStreamTurnId = null;
+        break;
+      case 'run.cancelled':
+        patchTurn((t) => ({ ...t, status: 'cancelled', traceRunning: false }));
+        set({ runningId: null, runningConvId: null });
+        activeStreamConvId = null;
+        activeStreamTurnId = null;
+        break;
+      case 'run.error':
+        patchTurn((t) => ({
+          ...t,
+          status: 'error',
+          traceRunning: false,
+          errorMessage: ev.message,
+        }));
+        set({ runningId: null, runningConvId: null });
+        activeStreamConvId = null;
+        activeStreamTurnId = null;
+        break;
+      default:
+        break;
+    }
+  },
+
+  sendMessage: async (overridePrompt) => {
+    const s = get();
+    const prompt = (overridePrompt ?? s.draft).trim();
+    if (!prompt || s.runningId) return;
+
+    let convId = s.activeConvId;
+    if (!convId) {
+      const title = prompt.slice(0, 18) + (prompt.length > 18 ? '…' : '');
+      if (window.quietAgent?.createConversation) {
+        const created = await window.quietAgent.createConversation({
+          projectId: s.activeProjectId,
+          title,
+        });
+        convId = created.id;
+        set((prev) => ({
+          conversations: [created, ...prev.conversations],
+          activeConvId: created.id,
+        }));
+      } else {
+        convId = `conv_${Date.now()}`;
+        const now = new Date().toISOString();
+        const newConv: Conversation = {
+          id: convId,
+          projectId: s.activeProjectId,
+          title,
+          pinned: false,
+          archived: false,
+          modelId: s.settings.activeModelId,
+          thinkingEffort: s.settings.activeThinkingEffort,
+          createdAt: now,
+          updatedAt: now,
+        };
+        set((prev) => ({
+          conversations: [newConv, ...prev.conversations],
+          activeConvId: convId,
+        }));
+      }
+    }
+
+    const turnId = `turn_${Date.now()}`;
+    const newTurn: ChatTurn = {
+      id: turnId,
+      userText: prompt,
+      timestamp: '刚刚',
+      traceRunning: true,
+      traceOpen: true,
+      traceSummary: '正在分析请求…',
+      traceSteps: [],
+      streamChunks: [],
+      waterfall: s.settings.outputMode === 'waterfall',
+      status: 'streaming',
+    };
+
+    activeStreamConvId = convId;
+    activeStreamTurnId = turnId;
+
+    set((prev) => ({
+      draft: '',
+      turnsByConv: {
+        ...prev.turnsByConv,
+        [convId]: [...(prev.turnsByConv[convId] ?? []), newTurn],
+      },
+      conversations: prev.conversations.map((c) =>
+        c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
+      ),
+    }));
+
+    if (window.quietAgent?.startRun) {
+      const res = await window.quietAgent.startRun({
+        conversationId: convId,
+        prompt,
+        attachmentIds: s.attachments.map((a) => a.id),
+        modelId: s.settings.activeModelId,
+        thinkingEffort: s.settings.activeThinkingEffort,
+        permissionPreset: s.settings.permissionPreset,
+        agentMode: s.settings.activeAgentMode,
+      });
+      // Align renderer turn ID with persisted backend turnId so rollback/regenerate matches accurately
+      activeStreamTurnId = res.turnId;
+      set((prev) => ({
+        runningId: res.runId,
+        runningConvId: convId,
+        turnsByConv: {
+          ...prev.turnsByConv,
+          [convId]: (prev.turnsByConv[convId] ?? []).map((t) =>
+            t.id === turnId ? { ...t, id: res.turnId } : t
+          ),
+        },
+      }));
+      return;
+    }
+
+    // Browser preview fallback using @quiet-agent/core FixtureProviderAdapter
+    const controller = new AbortController();
+    activeBrowserAbort = controller;
+    set({ runningId: turnId, runningConvId: convId });
+    const model = s.models.find((m) => m.id === s.settings.activeModelId) ?? s.models[0]!;
+    try {
+      for await (const ev of browserFixture.stream({
+        runId: turnId,
+        conversationId: convId,
+        turnId,
+        provider: {
+          id: 'fixture',
+          name: '本地回放夹具',
+          protocol: 'fixture',
+          authMode: 'none',
+          enabled: true,
+          hasStoredSecret: true,
+        },
+        model,
+        credentials: { mode: 'none' },
+        systemPrompt: 'You are Quiet Agent.',
+        items: [],
+        tools: MVP_WORKSPACE_TOOLS,
+        thinkingEffort: s.settings.activeThinkingEffort,
+        signal: controller.signal,
+      })) {
+        get().handleRunEvent(ev);
+      }
+    } catch {
+      get().handleRunEvent({ type: 'run.cancelled', runId: turnId, conversationId: convId });
+    } finally {
+      activeBrowserAbort = null;
+    }
+  },
+
+  regenerateTurn: async (convId, targetTurnId) => {
+    const s = get();
+    if (s.runningId) return;
+    const convTurns = s.turnsByConv[convId] ?? [];
+    const targetIdx = convTurns.findIndex((t) => t.id === targetTurnId);
+    if (targetIdx === -1) return;
+    const targetTurn = convTurns[targetIdx]!;
+
+    // Roll back persisted backend history before this turn (removing its old reply & any later turns)
+    if (window.quietAgent?.truncateConversationBeforeTurn) {
+      await window.quietAgent.truncateConversationBeforeTurn(convId, targetTurnId);
+    }
+
+    const freshLocalId = `turn_${Date.now()}`;
+    const resetTurn: ChatTurn = {
+      id: freshLocalId,
+      userText: targetTurn.userText,
+      timestamp: '刚刚',
+      traceRunning: true,
+      traceOpen: true,
+      traceSummary: '正在重新生成…',
+      traceSteps: [],
+      streamChunks: [],
+      waterfall: s.settings.outputMode === 'waterfall',
+      status: 'streaming',
+    };
+
+    activeStreamConvId = convId;
+    activeStreamTurnId = freshLocalId;
+
+    // Keep turns before targetIdx, replace targetIdx in-place, drop turns after targetIdx
+    set((prev) => ({
+      turnsByConv: {
+        ...prev.turnsByConv,
+        [convId]: [...convTurns.slice(0, targetIdx), resetTurn],
+      },
+      conversations: prev.conversations.map((c) =>
+        c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
+      ),
+    }));
+
+    if (window.quietAgent?.startRun) {
+      const res = await window.quietAgent.startRun({
+        conversationId: convId,
+        prompt: targetTurn.userText,
+        attachmentIds: s.attachments.map((a) => a.id),
+        modelId: s.settings.activeModelId,
+        thinkingEffort: s.settings.activeThinkingEffort,
+        permissionPreset: s.settings.permissionPreset,
+        agentMode: s.settings.activeAgentMode,
+      });
+      activeStreamTurnId = res.turnId;
+      set((prev) => ({
+        runningId: res.runId,
+        runningConvId: convId,
+        turnsByConv: {
+          ...prev.turnsByConv,
+          [convId]: (prev.turnsByConv[convId] ?? []).map((t) =>
+            t.id === freshLocalId ? { ...t, id: res.turnId } : t
+          ),
+        },
+      }));
+      return;
+    }
+
+    // Browser preview fallback
+    const controller = new AbortController();
+    activeBrowserAbort = controller;
+    set({ runningId: freshLocalId, runningConvId: convId });
+    const model = s.models.find((m) => m.id === s.settings.activeModelId) ?? s.models[0]!;
+    try {
+      for await (const ev of browserFixture.stream({
+        runId: freshLocalId,
+        conversationId: convId,
+        turnId: freshLocalId,
+        provider: {
+          id: 'fixture',
+          name: '本地回放夹具',
+          protocol: 'fixture',
+          authMode: 'none',
+          enabled: true,
+          hasStoredSecret: true,
+        },
+        model,
+        credentials: { mode: 'none' },
+        systemPrompt: 'You are Quiet Agent.',
+        items: [],
+        tools: MVP_WORKSPACE_TOOLS,
+        thinkingEffort: s.settings.activeThinkingEffort,
+        signal: controller.signal,
+      })) {
+        get().handleRunEvent(ev);
+      }
+    } catch {
+      get().handleRunEvent({ type: 'run.cancelled', runId: freshLocalId, conversationId: convId });
+    } finally {
+      activeBrowserAbort = null;
+    }
+  },
+
+  stopGeneration: async () => {
+    const { runningId } = get();
+    if (!runningId) return;
+    if (window.quietAgent?.cancelRun) {
+      await window.quietAgent.cancelRun(runningId);
+    } else {
+      activeBrowserAbort?.abort();
+    }
+  },
+}));

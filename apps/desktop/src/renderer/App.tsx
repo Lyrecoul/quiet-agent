@@ -1,0 +1,115 @@
+import { useEffect } from 'react';
+import { useAppStore } from './store/useAppStore';
+import { SharedSvgDefs } from './components/icons/BrandAndProviderIcons';
+import { Sidebar } from './components/Sidebar';
+import { Topbar } from './components/Topbar';
+import { ConversationStage } from './components/ConversationStage';
+import { ArtifactPane } from './components/ArtifactPane';
+import { ContextMenu } from './components/ContextMenu';
+import { SettingsModal } from './components/SettingsModal';
+import { CommandPalette } from './components/CommandPalette';
+
+const FONT_MAP = {
+  serif: 'var(--font-serif)',
+  sans: 'var(--font-sans)',
+  mono: 'var(--font-mono)',
+} as const;
+
+const MEASURE_MAP = {
+  narrow: '580px',
+  standard: '680px',
+  wide: '800px',
+} as const;
+
+export function App() {
+  const settings = useAppStore((s) => s.settings);
+  const zenMode = useAppStore((s) => s.zenMode);
+  const toastMessage = useAppStore((s) => s.toastMessage);
+  const closeAllOverlays = useAppStore((s) => s.closeAllOverlays);
+  const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
+  const toggleZenMode = useAppStore((s) => s.toggleZenMode);
+  const closeSettings = useAppStore((s) => s.closeSettings);
+  const handleRunEvent = useAppStore((s) => s.handleRunEvent);
+  const hydrateFromDesktop = useAppStore((s) => s.hydrateFromDesktop);
+  const applyModelsCatalogPayload = useAppStore((s) => s.applyModelsCatalogPayload);
+
+  useEffect(() => {
+    void hydrateFromDesktop();
+  }, [hydrateFromDesktop]);
+
+  useEffect(() => {
+    if (!window.quietAgent?.onModelsCatalogUpdated) return;
+    return window.quietAgent.onModelsCatalogUpdated(applyModelsCatalogPayload);
+  }, [applyModelsCatalogPayload]);
+
+  // Sync design tokens to <html> and <body>
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', settings.theme);
+  }, [settings.theme]);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--font-prose', FONT_MAP[settings.proseFont]);
+  }, [settings.proseFont]);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--measure-active', MEASURE_MAP[settings.readingMeasure]);
+  }, [settings.readingMeasure]);
+
+  useEffect(() => {
+    document.body.classList.toggle('sticky-prompt-mode', settings.stickyPromptMode);
+  }, [settings.stickyPromptMode]);
+
+  // Wire Electron IPC streaming events when running inside Electron
+  useEffect(() => {
+    if (!window.quietAgent?.onRunEvent) return;
+    return window.quietAgent.onRunEvent(handleRunEvent);
+  }, [handleRunEvent]);
+
+  // Global keyboard shortcuts (⌘K command palette, ⌘. Zen mode, Esc dismiss)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen(true);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === '.') {
+        e.preventDefault();
+        toggleZenMode();
+      } else if (e.key === 'Escape') {
+        closeAllOverlays();
+        closeSettings();
+        setCommandPaletteOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [closeAllOverlays, closeSettings, setCommandPaletteOpen, toggleZenMode]);
+
+  return (
+    <>
+      <SharedSvgDefs />
+
+      <div
+        className={`app-shell${zenMode ? ' zen-mode' : ''}`}
+        onClick={() => closeAllOverlays()}
+      >
+        <Sidebar />
+
+        <main className="paper-sheet">
+          <div className="main-column">
+            <Topbar />
+            <ConversationStage />
+          </div>
+          <ArtifactPane />
+        </main>
+      </div>
+
+      <ContextMenu />
+      <SettingsModal />
+      <CommandPalette />
+
+      <div className={`toast glass-surface${toastMessage ? ' show' : ''}`}>
+        {toastMessage ?? ''}
+      </div>
+    </>
+  );
+}

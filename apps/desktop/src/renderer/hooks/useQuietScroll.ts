@@ -1,0 +1,120 @@
+import { useEffect, type RefObject } from 'react';
+
+/**
+ * Attaches frame-rate-independent inertial wheel smoothing (1 - exp(-13 * dt))
+ * and hover/scroll scrollbar visibility class (`is-scrolling`), while yielding
+ * precision trackpad gestures back to OS native momentum.
+ */
+export function useSmoothWheelScroll(
+  elRef: RefObject<HTMLElement | null>,
+  options?: { isSidebarFade?: boolean; rebindKey?: unknown }
+) {
+  useEffect(() => {
+    const el = elRef.current;
+    if (!el) return;
+
+    const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const updateSidebarFade = () => {
+      if (!options?.isSidebarFade) return;
+      const top = el.scrollTop > 2;
+      const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 2;
+      el.classList.toggle('fade-top', top);
+      el.classList.toggle('fade-bottom', bottom);
+      el.classList.toggle('fade-both', top && bottom);
+    };
+
+    const onScrollClass = () => {
+      el.classList.add('is-scrolling');
+      if (hideTimer) clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => el.classList.remove('is-scrolling'), 650);
+      updateSidebarFade();
+    };
+
+    el.addEventListener('scroll', onScrollClass, { passive: true });
+    updateSidebarFade();
+
+    const ro = new ResizeObserver(updateSidebarFade);
+    ro.observe(el);
+
+    if (prefersReduced) {
+      return () => {
+        if (hideTimer) clearTimeout(hideTimer);
+        el.removeEventListener('scroll', onScrollClass);
+        ro.disconnect();
+      };
+    }
+
+    let target = el.scrollTop;
+    let current = el.scrollTop;
+    let rafId = 0;
+    let lastTime = 0;
+
+    const cancel = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      target = el.scrollTop;
+      current = el.scrollTop;
+    };
+
+    const step = (now: number) => {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+      const alpha = 1 - Math.exp(-13 * dt);
+      current += (target - current) * alpha;
+      el.scrollTop = current;
+
+      if (Math.abs(target - current) < 0.45) {
+        el.scrollTop = target;
+        rafId = 0;
+        return;
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      const maxScroll = el.scrollHeight - el.clientHeight;
+      if (maxScroll <= 0) return;
+
+      // Let high-frequency small trackpad increments use native OS momentum
+      const isTrackpad = e.deltaMode === 0 && Math.abs(e.deltaY) < 42 && !Number.isInteger(e.deltaY);
+      if (isTrackpad) {
+        cancel();
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+      let delta = e.deltaY;
+      if (e.deltaMode === 1) delta *= 32;
+      else if (e.deltaMode === 2) delta *= el.clientHeight * 0.85;
+
+      if (!rafId) {
+        current = el.scrollTop;
+        target = el.scrollTop;
+      }
+      target = Math.max(0, Math.min(maxScroll, target + delta * 0.92));
+
+      if (!rafId) {
+        lastTime = performance.now();
+        rafId = requestAnimationFrame(step);
+      }
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    el.addEventListener('pointerdown', cancel, { passive: true });
+
+    return () => {
+      cancel();
+      if (hideTimer) clearTimeout(hideTimer);
+      el.removeEventListener('scroll', onScrollClass);
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('pointerdown', cancel);
+      ro.disconnect();
+    };
+  }, [elRef, options?.isSidebarFade, options?.rebindKey]);
+}

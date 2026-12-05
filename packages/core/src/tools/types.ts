@@ -1,0 +1,103 @@
+export type ToolRiskLevel =
+  | 'read'
+  | 'write'
+  | 'command_safe'
+  | 'command_sensitive'
+  | 'network';
+
+export interface ToolJsonSchema {
+  type: 'object';
+  properties: Record<string, { type: string; description: string; enum?: string[] }>;
+  required?: string[];
+}
+
+export interface LocalToolDefinition {
+  name: string;
+  description: string;
+  defaultRisk: ToolRiskLevel;
+  parameters: ToolJsonSchema;
+}
+
+/**
+ * MVP local workspace toolset for Quiet Agent Harness.
+ * All file tools are strictly clamped to the active WorkspaceProject.rootPath.
+ */
+export const MVP_WORKSPACE_TOOLS: LocalToolDefinition[] = [
+  {
+    name: 'read_file',
+    description: 'Read a text file inside the bound local workspace.',
+    defaultRisk: 'read',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Workspace-relative file path.' },
+        startLine: { type: 'number', description: 'Optional 1-based start line.' },
+        endLine: { type: 'number', description: 'Optional 1-based end line.' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'list_dir',
+    description: 'List directory entries inside the bound local workspace.',
+    defaultRisk: 'read',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Workspace-relative directory path (default ".").' },
+      },
+    },
+  },
+  {
+    name: 'grep_search',
+    description: 'Search text or regex matches across files in the workspace.',
+    defaultRisk: 'read',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search pattern.' },
+        path: { type: 'string', description: 'Optional subdirectory to scope search.' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'write_file',
+    description: 'Create or overwrite a file in the bound local workspace.',
+    defaultRisk: 'write',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Workspace-relative file path.' },
+        content: { type: 'string', description: 'Full file content.' },
+      },
+      required: ['path', 'content'],
+    },
+  },
+  {
+    name: 'edit_file',
+    description: 'Apply a targeted text replacement inside an existing workspace file.',
+    defaultRisk: 'write',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Workspace-relative file path.' },
+        target: { type: 'string', description: 'Exact existing snippet to replace.' },
+        replacement: { type: 'string', description: 'Replacement snippet.' },
+      },
+      required: ['path', 'target', 'replacement'],
+    },
+  },
+  {
+    name: 'run_command',
+    description: 'Execute a shell command in the workspace root directory.',
+    defaultRisk: 'command_sensitive',
+    parameters: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Shell command string.' },
+      },
+      required: ['command'],
+    },
+  },
+];

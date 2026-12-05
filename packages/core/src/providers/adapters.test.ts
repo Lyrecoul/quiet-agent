@@ -1,0 +1,377 @@
+import { describe, expect, it } from 'vitest';
+import { DEFAULT_MODEL_CATALOG } from '../protocol/models.js';
+import type { ConversationItem } from '../protocol/items.js';
+import type { RunEvent } from '../protocol/events.js';
+import { MVP_WORKSPACE_TOOLS } from '../tools/types.js';
+import { OpenAIResponsesAdapter, type FetchLike } from './openai-responses.js';
+import { AnthropicMessagesAdapter, buildAnthropicMessages } from './anthropic-messages.js';
+import { GoogleGeminiAdapter, buildGeminiContents } from './google-gemini.js';
+import { OpenAIChatCompatAdapter, buildChatCompatMessages } from './openai-chat-compat.js';
+
+function makeSseResponse(chunks: string[]): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const c of chunks) {
+        controller.enqueue(encoder.encode(c));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
+
+describe('Multi-Provider Protocol Adapters (Recorded SSE Fixtures)', () => {
+  it('OpenAIResponsesAdapter parses semantic SSE, preserves encrypted_content, and calls /responses/compact', async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const mockFetch: FetchLike = async (url, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (String(url).endsWith('/responses/compact')) {
+        return new Response(
+          JSON.stringify({
+            output: [{ type: 'compaction', encrypted_content: 'enc_compact_xyz', text: '摘要' }],
+            usage: { input_tokens: 50000, output_tokens: 8000 },
+          }),
+          { status: 200 }
+        );
+      }
+      return makeSseResponse([
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"id":"rs_1","type":"reasoning"}}\n\n',
+        'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","delta":"思考架构…"}\n\n',
+        'event: response.output_item.done\ndata: {"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","encrypted_content":"enc_rs_123"}}\n\n',
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"id":"msg_1","type":"message"}}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"msg_1","delta":"你好，Quiet Agent。"}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":120,"input_tokens_details":{"cached_tokens":600}}}}\n\n',
+      ]);
+    };
+
+    const adapter = new OpenAIResponsesAdapter(mockFetch);
+    const model = DEFAULT_MODEL_CATALOG.find((m) => m.protocol === 'openai-responses')!;
+    const events: RunEvent[] = [];
+
+    for await (const ev of adapter.stream({
+      runId: 'r1',
+      conversationId: 'c1',
+      turnId: 't1',
+      provider: {
+        id: 'openai',
+        name: 'OpenAI',
+        protocol: 'openai-responses',
+        authMode: 'api_key',
+        baseUrl: 'https://api.openai.com/v1',
+        enabled: true,
+        hasStoredSecret: true,
+      },
+      model,
+      credentials: { mode: 'api_key', apiKey: 'sk-test' },
+      systemPrompt: 'You are Quiet Agent',
+      items: [
+        {
+          id: 'u1',
+          conversationId: 'c1',
+          turnId: 't1',
+          createdAt: new Date().toISOString(),
+          type: 'user_message',
+          text: 'hi',
+          attachmentIds: [],
+        },
+      ],
+      tools: MVP_WORKSPACE_TOOLS,
+      thinkingEffort: 'high',
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+    }
+
+    expect(capturedBody.store).toBe(false);
+    expect(capturedBody.reasoning).toEqual({ effort: 'high', summary: 'auto' });
+    expect(events.some((e) => e.type === 'reasoning.delta' && e.delta === '思考架构…')).toBe(true);
+    expect(events.some((e) => e.type === 'text.delta' && e.delta === '你好，Quiet Agent。')).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'item.added' &&
+          e.item.providerOpaque?.protocol === 'openai-responses' &&
+          e.item.providerOpaque.encryptedContent === 'enc_rs_123'
+      )
+    ).toBe(true);
+    expect(events.some((e) => e.type === 'usage.updated' && e.usage.cacheHitRatio === 0.6)).toBe(true);
+
+    const compacted = await adapter.compact({
+      provider: {
+        id: 'openai',
+        name: 'OpenAI',
+        protocol: 'openai-responses',
+        authMode: 'api_key',
+        enabled: true,
+        hasStoredSecret: true,
+      },
+      model,
+      credentials: { mode: 'api_key', apiKey: 'sk-test' },
+      items: [],
+      signal: new AbortController().signal,
+    });
+    expect(compacted.encryptedContent).toBe('enc_compact_xyz');
+    expect(compacted.tokensAfter).toBe(8000);
+  });
+
+  it('AnthropicMessagesAdapter sends adaptive thinking + root output_config.effort and echoes thinking signature', async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const mockFetch: FetchLike = async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return makeSseResponse([
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":800,"cache_read_input_tokens":200}}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"分析边界态"}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_claude_999"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text"}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"完成分析。"}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+      ]);
+    };
+
+    const adapter = new AnthropicMessagesAdapter(mockFetch);
+    const model = DEFAULT_MODEL_CATALOG.find((m) => m.protocol === 'anthropic-messages')!;
+    const events: RunEvent[] = [];
+
+    for await (const ev of adapter.stream({
+      runId: 'r2',
+      conversationId: 'c1',
+      turnId: 't2',
+      provider: {
+        id: 'anthropic',
+        name: 'Anthropic',
+        protocol: 'anthropic-messages',
+        authMode: 'api_key',
+        enabled: true,
+        hasStoredSecret: true,
+      },
+      model,
+      credentials: { mode: 'api_key', apiKey: 'sk-ant-test' },
+      systemPrompt: 'sys',
+      items: [],
+      tools: MVP_WORKSPACE_TOOLS,
+      thinkingEffort: 'high',
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+    }
+
+    expect(capturedBody.thinking).toEqual({ type: 'adaptive' });
+    expect(capturedBody.output_config).toEqual({ effort: 'high' });
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'item.added' &&
+          e.item.providerOpaque?.protocol === 'anthropic-messages' &&
+          e.item.providerOpaque.signature === 'sig_claude_999'
+      )
+    ).toBe(true);
+
+    // Multi-turn serialization preserves thinking block + signature
+    const history: ConversationItem[] = [
+      {
+        id: 'r_blk',
+        conversationId: 'c1',
+        turnId: 't2',
+        createdAt: new Date().toISOString(),
+        type: 'reasoning',
+        text: '分析边界态',
+        status: 'completed',
+        providerOpaque: {
+          protocol: 'anthropic-messages',
+          kind: 'thinking_signature',
+          signature: 'sig_claude_999',
+        },
+      },
+      {
+        id: 'tc_1',
+        conversationId: 'c1',
+        turnId: 't2',
+        createdAt: new Date().toISOString(),
+        type: 'tool_call',
+        callId: 'toolu_1',
+        toolName: 'read_file',
+        argumentsJson: '{"path":"README.md"}',
+        status: 'completed',
+      },
+    ];
+    const serialized = buildAnthropicMessages(history);
+    expect(serialized[0]?.role).toBe('assistant');
+    expect(serialized[0]?.content[0]).toEqual({
+      type: 'thinking',
+      thinking: '分析边界态',
+      signature: 'sig_claude_999',
+    });
+  });
+
+  it('GoogleGeminiAdapter maps thinkingLevel and preserves thoughtSignature on tool calls', async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const mockFetch: FetchLike = async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return makeSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"先检查 tokens.css"}]}}]}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc_1","name":"read_file","args":{"path":"tokens.css"}},"thoughtSignature":"gem_sig_77"}]}}]}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"text":"已读取完成。"}]}}],"usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":250}}\n\n',
+      ]);
+    };
+
+    const adapter = new GoogleGeminiAdapter(mockFetch);
+    const model = DEFAULT_MODEL_CATALOG.find((m) => m.protocol === 'google-gemini')!;
+    const events: RunEvent[] = [];
+
+    for await (const ev of adapter.stream({
+      runId: 'r3',
+      conversationId: 'c1',
+      turnId: 't3',
+      provider: {
+        id: 'google',
+        name: 'Google',
+        protocol: 'google-gemini',
+        authMode: 'api_key',
+        enabled: true,
+        hasStoredSecret: true,
+      },
+      model,
+      credentials: { mode: 'api_key', apiKey: 'AIza-test' },
+      systemPrompt: 'sys',
+      items: [],
+      tools: MVP_WORKSPACE_TOOLS,
+      thinkingEffort: 'high',
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+    }
+
+    const genCfg = capturedBody.generationConfig as { thinkingConfig?: Record<string, unknown> };
+    expect(genCfg.thinkingConfig).toEqual({ thinkingLevel: 'HIGH', includeThoughts: true });
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'item.added' &&
+          e.item.type === 'tool_call' &&
+          e.item.providerOpaque?.protocol === 'google-gemini' &&
+          e.item.providerOpaque.signature === 'gem_sig_77'
+      )
+    ).toBe(true);
+
+    const contents = buildGeminiContents([
+      {
+        id: 'tc_gem',
+        conversationId: 'c1',
+        turnId: 't3',
+        createdAt: new Date().toISOString(),
+        type: 'tool_call',
+        callId: 'fc_1',
+        toolName: 'read_file',
+        argumentsJson: '{"path":"tokens.css"}',
+        status: 'completed',
+        providerOpaque: {
+          protocol: 'google-gemini',
+          kind: 'thought_signature',
+          signature: 'gem_sig_77',
+        },
+      },
+    ]);
+    expect((contents[0]?.parts[0] as Record<string, unknown>).thoughtSignature).toBe('gem_sig_77');
+  });
+
+  it('OpenAIChatCompatAdapter streams DeepSeek reasoning_content and echoes it back alongside tool_calls', async () => {
+    const mockFetch: FetchLike = async () =>
+      makeSseResponse([
+        'data: {"choices":[{"delta":{"reasoning_content":"深度推演中…"}}]}\n\n',
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_ds_1","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}\n\n',
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"AGENTS.md\\"}"}}]}}]}\n\n',
+        'data: {"choices":[],"usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":750}}\n\n',
+        'data: [DONE]\n\n',
+      ]);
+
+    const adapter = new OpenAIChatCompatAdapter(mockFetch);
+    const model = DEFAULT_MODEL_CATALOG.find((m) => m.protocol === 'openai-chat-compat')!;
+    const events: RunEvent[] = [];
+
+    for await (const ev of adapter.stream({
+      runId: 'r4',
+      conversationId: 'c1',
+      turnId: 't4',
+      provider: {
+        id: 'deepseek',
+        name: 'DeepSeek',
+        protocol: 'openai-chat-compat',
+        authMode: 'api_key',
+        baseUrl: 'https://api.deepseek.com/v1',
+        enabled: true,
+        hasStoredSecret: true,
+      },
+      model,
+      credentials: { mode: 'api_key', apiKey: 'sk-ds-test' },
+      systemPrompt: 'sys',
+      items: [],
+      tools: MVP_WORKSPACE_TOOLS,
+      thinkingEffort: 'high',
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+    }
+
+    expect(events.some((e) => e.type === 'reasoning.delta' && e.delta === '深度推演中…')).toBe(true);
+    expect(events.some((e) => e.type === 'tool_call.arguments_delta' && e.delta === '"AGENTS.md"}')).toBe(true);
+
+    // Crucial regression check: DeepSeek requires assistant.reasoning_content preserved with tool_calls
+    const serialized = buildChatCompatMessages('sys', [
+      {
+        id: 'u1',
+        conversationId: 'c1',
+        turnId: 't4',
+        createdAt: new Date().toISOString(),
+        type: 'user_message',
+        text: 'read AGENTS.md',
+        attachmentIds: [],
+      },
+      {
+        id: 'ds_r1',
+        conversationId: 'c1',
+        turnId: 't4',
+        createdAt: new Date().toISOString(),
+        type: 'reasoning',
+        text: '深度推演中…',
+        status: 'completed',
+        providerOpaque: {
+          protocol: 'openai-chat-compat',
+          kind: 'deepseek_reasoning_content',
+          reasoningContent: '深度推演中…',
+        },
+      },
+      {
+        id: 'ds_tc1',
+        conversationId: 'c1',
+        turnId: 't4',
+        createdAt: new Date().toISOString(),
+        type: 'tool_call',
+        callId: 'call_ds_1',
+        toolName: 'read_file',
+        argumentsJson: '{"path":"AGENTS.md"}',
+        status: 'completed',
+      },
+      {
+        id: 'ds_tr1',
+        conversationId: 'c1',
+        turnId: 't4',
+        createdAt: new Date().toISOString(),
+        type: 'tool_result',
+        callId: 'call_ds_1',
+        toolName: 'read_file',
+        outputText: '# Rules',
+        isError: false,
+      },
+    ]);
+
+    const assistantTurn = serialized.find((m) => m.role === 'assistant');
+    expect(assistantTurn?.reasoning_content).toBe('深度推演中…');
+    expect(Array.isArray(assistantTurn?.tool_calls)).toBe(true);
+  });
+});

@@ -1,0 +1,666 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Check,
+  ChevronDown,
+  Clock,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  ListFilter,
+  MoreVertical,
+  PanelLeft,
+  Pin,
+  Plus,
+  Search,
+  Settings,
+  StopCircle,
+  X,
+} from 'lucide-react';
+import { useAppStore } from '../store/useAppStore';
+import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
+import { AnimatedFolderIcon, BrandStarIcon } from './icons/BrandAndProviderIcons';
+import { formatConvTimeZh } from '../utils/time';
+
+type WorkspaceFilter = 'all' | 'pinned' | 'working';
+
+interface HoverCardState {
+  convId: string;
+  title: string;
+  projectName: string;
+  updatedAt: string;
+  pinned: boolean;
+  working: boolean;
+  top: number;
+  left: number;
+}
+
+const FILTER_LABELS: Record<WorkspaceFilter, string> = {
+  all: '全部会话',
+  pinned: '仅置顶',
+  working: '进行中',
+};
+
+export function Sidebar() {
+  const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
+  const projects = useAppStore((s) => s.projects);
+  const conversations = useAppStore((s) => s.conversations);
+  const activeProjectId = useAppStore((s) => s.activeProjectId);
+  const activeConvId = useAppStore((s) => s.activeConvId);
+  const runningConvId = useAppStore((s) => s.runningConvId);
+  const collapsedProjects = useAppStore((s) => s.collapsedProjects);
+  const sidebarRenameTarget = useAppStore((s) => s.sidebarRenameTarget);
+
+  const toggleProjectCollapse = useAppStore((s) => s.toggleProjectCollapse);
+  const selectConversation = useAppStore((s) => s.selectConversation);
+  const startNewConversation = useAppStore((s) => s.startNewConversation);
+  const startNewConversationInProject = useAppStore((s) => s.startNewConversationInProject);
+  const createProject = useAppStore((s) => s.createProject);
+  const updateProject = useAppStore((s) => s.updateProject);
+  const renameConversation = useAppStore((s) => s.renameConversation);
+  const togglePinConversation = useAppStore((s) => s.togglePinConversation);
+  const stopGeneration = useAppStore((s) => s.stopGeneration);
+  const openSettings = useAppStore((s) => s.openSettings);
+  const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
+  const openContextMenu = useAppStore((s) => s.openContextMenu);
+  const setSidebarRenameTarget = useAppStore((s) => s.setSidebarRenameTarget);
+
+  const [filterMode, setFilterMode] = useState<WorkspaceFilter>('all');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [newFolderPath, setNewFolderPath] = useState<string | undefined>(undefined);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [hoverCard, setHoverCard] = useState<HoverCardState | null>(null);
+
+  const projectListRef = useRef<HTMLDivElement | null>(null);
+  const newFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useSmoothWheelScroll(projectListRef, {
+    isSidebarFade: true,
+    rebindKey: `${projects.length}-${conversations.length}-${filterMode}`,
+  });
+
+  useEffect(() => {
+    if (creatingFolder) {
+      requestAnimationFrame(() => newFolderInputRef.current?.focus());
+    }
+  }, [creatingFolder]);
+
+  useEffect(() => {
+    if (sidebarRenameTarget) {
+      setRenameDraft(sidebarRenameTarget.initialValue);
+      requestAnimationFrame(() => {
+        renameInputRef.current?.focus();
+        renameInputRef.current?.select();
+      });
+    }
+  }, [sidebarRenameTarget]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    };
+  }, []);
+
+  // Sync the sliding vertical highlight pill (`.conv-active-pill`) inside each workspace group
+  useLayoutEffect(() => {
+    const list = projectListRef.current;
+    if (!list) return;
+    const groups = list.querySelectorAll<HTMLElement>('.project-group');
+    groups.forEach((group) => {
+      const inner = group.querySelector<HTMLElement>('.project-items-inner');
+      const pill = inner?.querySelector<HTMLElement>('.conv-active-pill');
+      const activeItem = inner?.querySelector<HTMLElement>('.conv-item.active');
+      if (!pill) return;
+      if (activeItem && !sidebarCollapsed) {
+        pill.style.transform = `translate3d(0, ${activeItem.offsetTop}px, 0)`;
+        pill.style.height = `${activeItem.offsetHeight}px`;
+        pill.classList.add('visible');
+      } else {
+        pill.classList.remove('visible');
+      }
+    });
+  }, [activeConvId, activeProjectId, conversations, collapsedProjects, sidebarCollapsed, filterMode]);
+
+  const clearHoverCard = () => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setHoverCard(null);
+  };
+
+  const scheduleHoverCard = (
+    el: HTMLElement,
+    info: Omit<HoverCardState, 'top' | 'left'>
+  ) => {
+    if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = setTimeout(() => {
+      const rect = el.getBoundingClientRect();
+      const top = Math.min(Math.max(12, rect.top - 10), window.innerHeight - 132);
+      setHoverCard({
+        ...info,
+        top,
+        left: rect.right + 12,
+      });
+    }, 420);
+  };
+
+  const handlePickLocalDirForNewFolder = async () => {
+    if (!window.quietAgent?.pickLocalDirectory) return;
+    const dir = await window.quietAgent.pickLocalDirectory();
+    if (!dir) return;
+    setNewFolderPath(dir);
+    if (!newFolderName.trim()) {
+      const seg = dir.split(/[\\/]/).filter(Boolean).pop() ?? '本地工作区';
+      setNewFolderName(seg);
+    }
+    requestAnimationFrame(() => newFolderInputRef.current?.focus());
+  };
+
+  const submitNewFolder = () => {
+    const clean = newFolderName.trim();
+    if (!clean) return;
+    createProject(clean, newFolderPath);
+    setCreatingFolder(false);
+    setNewFolderName('');
+    setNewFolderPath(undefined);
+  };
+
+  const commitInlineRename = () => {
+    if (!sidebarRenameTarget) return;
+    const trimmed = renameDraft.trim();
+    if (trimmed) {
+      if (sidebarRenameTarget.kind === 'project') {
+        updateProject(sidebarRenameTarget.id, { name: trimmed });
+      } else {
+        renameConversation(sidebarRenameTarget.id, trimmed);
+      }
+    }
+    setSidebarRenameTarget(null);
+  };
+
+  const cycleFilter = () => {
+    setFilterMode((cur) => (cur === 'all' ? 'pinned' : cur === 'pinned' ? 'working' : 'all'));
+  };
+
+  const formatExactTime = (iso: string) => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const today = new Date();
+    const isToday =
+      d.getFullYear() === today.getFullYear() &&
+      d.getMonth() === today.getMonth() &&
+      d.getDate() === today.getDate();
+    if (isToday) {
+      return `更新于 ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    }
+    return `更新于 ${d.getMonth() + 1}月${d.getDate()}日 ${d.toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`;
+  };
+
+  return (
+    <aside className={`sidebar${sidebarCollapsed ? ' collapsed' : ''}`} id="sidebar">
+      <div className="sidebar-header">
+        <div className="brand-mark">
+          <div
+            className="brand-logo"
+            title="Quiet Agent（收起时点击可展开侧边栏）"
+            onClick={() => {
+              if (sidebarCollapsed) toggleSidebar();
+            }}
+          >
+            <BrandStarIcon />
+          </div>
+          <span className="brand-text">
+            Quiet<em>Agent</em>
+          </span>
+        </div>
+        <div className="sidebar-header-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            title="全局搜索 (⌘K)"
+            onClick={() => setCommandPaletteOpen(true)}
+          >
+            <Search size={15} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title="收起为图标轨"
+            onClick={toggleSidebar}
+          >
+            <PanelLeft size={15} strokeWidth={1.5} />
+          </button>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        className="new-chat-btn"
+        onClick={startNewConversation}
+        title="新建对话"
+      >
+        <Plus size={15} strokeWidth={1.7} />
+        <span className="nav-label">新对话</span>
+      </button>
+
+      {sidebarCollapsed && (
+        <button
+          type="button"
+          className="nav-item rail-only-item"
+          onClick={() => setCommandPaletteOpen(true)}
+          title="全局搜索 (⌘K)"
+        >
+          <Search size={16} strokeWidth={1.5} />
+        </button>
+      )}
+
+      <div className="section-heading">
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          项目工作区
+          {filterMode !== 'all' && (
+            <button
+              type="button"
+              className="ws-filter-badge"
+              title="点击清除筛选"
+              onClick={() => setFilterMode('all')}
+            >
+              {FILTER_LABELS[filterMode]}
+              <X size={10} strokeWidth={2} />
+            </button>
+          )}
+        </span>
+        <div className="section-heading-actions">
+          <button
+            type="button"
+            className={`icon-btn${filterMode !== 'all' ? ' active-tint' : ''}`}
+            style={{ width: 22, height: 22 }}
+            title={`筛选会话（当前：${FILTER_LABELS[filterMode]}）`}
+            onClick={cycleFilter}
+          >
+            <ListFilter size={13} strokeWidth={1.6} />
+          </button>
+          <button
+            type="button"
+            className={`icon-btn${creatingFolder ? ' active-tint' : ''}`}
+            style={{ width: 22, height: 22 }}
+            title="新建文件夹 / 工作区"
+            onClick={() => {
+              setCreatingFolder((v) => !v);
+              setNewFolderName('');
+              setNewFolderPath(undefined);
+            }}
+          >
+            <FolderPlus size={13.5} strokeWidth={1.6} />
+          </button>
+        </div>
+      </div>
+
+      {creatingFolder && !sidebarCollapsed && (
+        <div className="ws-create-box" onClick={(e) => e.stopPropagation()}>
+          <div className="ws-create-row">
+            <input
+              ref={newFolderInputRef}
+              type="text"
+              className="ws-create-input"
+              placeholder="输入文件夹名称…"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  submitNewFolder();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setCreatingFolder(false);
+                }
+              }}
+            />
+            {window.quietAgent?.pickLocalDirectory && (
+              <button
+                type="button"
+                className={`ws-create-btn${newFolderPath ? ' active' : ''}`}
+                title={newFolderPath ? `已绑定目录：${newFolderPath}` : '可选：绑定本地代码目录'}
+                onClick={() => void handlePickLocalDirForNewFolder()}
+              >
+                <FolderOpen size={13} strokeWidth={1.6} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="ws-create-btn confirm"
+              title="创建文件夹 (Enter)"
+              disabled={!newFolderName.trim()}
+              onClick={submitNewFolder}
+            >
+              <Check size={13} strokeWidth={2} />
+            </button>
+          </div>
+          {newFolderPath && (
+            <div className="ws-create-path truncate mono" title={newFolderPath}>
+              {newFolderPath}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div
+        className="project-list"
+        ref={projectListRef}
+        onScroll={clearHoverCard}
+      >
+        {projects.map((proj) => {
+          const allProjConvs = conversations
+            .filter((c) => c.projectId === proj.id && !c.archived)
+            .sort((a, b) => {
+              const pinDiff = Number(b.pinned) - Number(a.pinned);
+              if (pinDiff !== 0) return pinDiff;
+              return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+            });
+
+          const projConvs = allProjConvs.filter((c) => {
+            if (filterMode === 'pinned') return c.pinned;
+            if (filterMode === 'working') return c.id === runningConvId;
+            return true;
+          });
+
+          if (filterMode !== 'all' && projConvs.length === 0) return null;
+
+          const isCollapsed = Boolean(collapsedProjects[proj.id]);
+          const hasActive = projConvs.some((c) => c.id === activeConvId);
+          const isRenamingProject =
+            sidebarRenameTarget?.kind === 'project' && sidebarRenameTarget.id === proj.id;
+
+          return (
+            <div
+              key={proj.id}
+              className={`project-group${isCollapsed ? ' collapsed' : ''}${hasActive ? ' has-active' : ''}`}
+              data-project={proj.id}
+            >
+              <div
+                className="project-header"
+                onClick={() => {
+                  if (!isRenamingProject) toggleProjectCollapse(proj.id);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  clearHoverCard();
+                  openContextMenu(e.clientX, e.clientY, null, proj.name, proj.id);
+                }}
+                title={proj.rootPath ? `${proj.name} · ${proj.rootPath}` : `展开/折叠「${proj.name}」`}
+              >
+                <div className="project-header-left">
+                  <AnimatedFolderIcon />
+                  {isRenamingProject ? (
+                    <input
+                      ref={renameInputRef}
+                      type="text"
+                      className="ws-inline-rename"
+                      value={renameDraft}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onBlur={commitInlineRename}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitInlineRename();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setSidebarRenameTarget(null);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <span className="truncate">{proj.name}</span>
+                  )}
+                </div>
+                {!isRenamingProject && (
+                  <div className="project-header-right">
+                    <div className="project-hover-actions" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="ws-row-action"
+                        title="文件夹选项"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          clearHoverCard();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          openContextMenu(rect.left, rect.bottom + 4, null, proj.name, proj.id);
+                        }}
+                      >
+                        <MoreVertical size={13} strokeWidth={1.6} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ws-row-action"
+                        title={`在「${proj.name}」中新建对话`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          startNewConversationInProject(proj.id);
+                        }}
+                      >
+                        <Plus size={13.5} strokeWidth={1.7} />
+                      </button>
+                    </div>
+                    <span className="project-rest-meta">
+                      <span className="project-active-dot" aria-hidden="true" />
+                      <ChevronDown className="project-chevron" size={12} strokeWidth={1.8} />
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="project-items-shell">
+                <div className="project-items-inner">
+                  {projConvs.length > 0 ? (
+                    <>
+                      <div className="conv-active-pill" aria-hidden="true" />
+                      {projConvs.map((conv) => {
+                        const isRunning = runningConvId === conv.id;
+                        const isRenamingConv =
+                          sidebarRenameTarget?.kind === 'conv' && sidebarRenameTarget.id === conv.id;
+                        return (
+                          <div
+                            key={conv.id}
+                            className={`conv-item${conv.id === activeConvId ? ' active' : ''}${
+                              isRunning ? ' is-working' : ''
+                            }${conv.pinned ? ' is-pinned' : ''}`}
+                            data-conv={conv.id}
+                            onClick={() => {
+                              if (!isRenamingConv) {
+                                clearHoverCard();
+                                selectConversation(conv.id);
+                              }
+                            }}
+                            onMouseEnter={(e) => {
+                              if (!sidebarCollapsed && !isRenamingConv) {
+                                scheduleHoverCard(e.currentTarget, {
+                                  convId: conv.id,
+                                  title: conv.title,
+                                  projectName: proj.name,
+                                  updatedAt: conv.updatedAt,
+                                  pinned: conv.pinned,
+                                  working: isRunning,
+                                });
+                              }
+                            }}
+                            onMouseLeave={clearHoverCard}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              clearHoverCard();
+                              openContextMenu(e.clientX, e.clientY, conv.id, conv.title, proj.id);
+                            }}
+                          >
+                            {isRenamingConv ? (
+                              <input
+                                ref={renameInputRef}
+                                type="text"
+                                className="ws-inline-rename"
+                                value={renameDraft}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onBlur={commitInlineRename}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    commitInlineRename();
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    setSidebarRenameTarget(null);
+                                  }
+                                }}
+                              />
+                            ) : (
+                              <>
+                                <span className="conv-title truncate">{conv.title}</span>
+
+                                <div className="conv-meta-rest">
+                                  {isRunning ? (
+                                    <span className="conv-working-dot" title="正在执行作业" />
+                                  ) : (
+                                    <>
+                                      {conv.pinned && (
+                                        <Pin
+                                          size={10.5}
+                                          strokeWidth={1.9}
+                                          className="conv-pin-mark"
+                                        />
+                                      )}
+                                      <span className="conv-time">
+                                        {formatConvTimeZh(conv.updatedAt)}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+
+                                <div className="conv-hover-actions" onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    type="button"
+                                    className="ws-row-action"
+                                    title="更多操作"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      clearHoverCard();
+                                      const rect = e.currentTarget.getBoundingClientRect();
+                                      openContextMenu(rect.left, rect.bottom + 4, conv.id, conv.title, proj.id);
+                                    }}
+                                  >
+                                    <MoreVertical size={13} strokeWidth={1.6} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={`ws-row-action${conv.pinned ? ' pinned' : ''}`}
+                                    title={conv.pinned ? '取消置顶' : '固定置顶'}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      togglePinConversation(conv.id);
+                                    }}
+                                  >
+                                    <Pin size={12.5} strokeWidth={1.7} />
+                                  </button>
+                                  {isRunning && (
+                                    <button
+                                      type="button"
+                                      className="ws-row-action stop"
+                                      title="暂停 / 停止当前作业"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        clearHoverCard();
+                                        void stopGeneration();
+                                      }}
+                                    >
+                                      <StopCircle size={13.5} strokeWidth={1.7} />
+                                    </button>
+                                  )}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </>
+                  ) : (
+                    <div className="empty-project-hint">暂无会话</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+
+        {filterMode !== 'all' &&
+          !conversations.some((c) =>
+            !c.archived && (filterMode === 'pinned' ? c.pinned : c.id === runningConvId)
+          ) && (
+            <div className="empty-project-hint" style={{ paddingLeft: 12, paddingTop: 10 }}>
+              {filterMode === 'pinned' ? '暂无已置顶会话' : '当前没有进行中的作业'}
+            </div>
+          )}
+      </div>
+
+      <div className="sidebar-footer">
+        {sidebarCollapsed && (
+          <button
+            type="button"
+            className="nav-item"
+            onClick={toggleSidebar}
+            title="展开侧边栏"
+          >
+            <PanelLeft size={16} strokeWidth={1.5} />
+          </button>
+        )}
+        <button
+          type="button"
+          className="nav-item"
+          onClick={() => openSettings('appearance')}
+          title="偏好与外观设置"
+        >
+          <Settings size={16} strokeWidth={1.5} />
+          <span className="nav-label">设置与外观</span>
+        </button>
+      </div>
+
+      {hoverCard &&
+        !sidebarCollapsed &&
+        createPortal(
+          <div
+            className="conv-hover-card elevated-popover"
+            style={{ top: hoverCard.top, left: hoverCard.left }}
+            aria-hidden="true"
+          >
+            <div className="conv-hover-title">{hoverCard.title}</div>
+            <div className="conv-hover-meta">
+              <Folder size={12} strokeWidth={1.6} />
+              <span className="truncate">{hoverCard.projectName}</span>
+            </div>
+            <div className="conv-hover-meta">
+              <Clock size={12} strokeWidth={1.6} />
+              <span>{formatExactTime(hoverCard.updatedAt)}</span>
+            </div>
+            {hoverCard.working && (
+              <div className="conv-hover-meta working">
+                <span className="conv-working-dot" />
+                <span>进行中 · Working</span>
+              </div>
+            )}
+            {hoverCard.pinned && !hoverCard.working && (
+              <div className="conv-hover-meta">
+                <Pin size={11.5} strokeWidth={1.7} />
+                <span>已固定置顶</span>
+              </div>
+            )}
+          </div>,
+          document.body
+        )}
+    </aside>
+  );
+}

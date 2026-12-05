@@ -1,0 +1,602 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Check, Pin, Plus, Search, X } from 'lucide-react';
+import { THINKING_EFFORT_META, type ModelDefinition, type ProviderId } from '@quiet-agent/core';
+import { useAppStore } from '../store/useAppStore';
+import { ProviderBrandIcon } from './icons/BrandAndProviderIcons';
+
+const BUILTIN_TAB_LABELS: Record<string, string> = {
+  pinned: '常用',
+  google: 'Google',
+  anthropic: 'Claude',
+  deepseek: 'DeepSeek',
+  openai: 'OpenAI',
+};
+
+export function ModelSelector() {
+  const allModels = useAppStore((s) => s.models);
+  const providers = useAppStore((s) => s.providers);
+  const activeModelId = useAppStore((s) => s.settings.activeModelId);
+  const activeEffort = useAppStore((s) => s.settings.activeThinkingEffort);
+  const pinnedModelIds = useAppStore((s) => s.settings.pinnedModelIds);
+  const activePopover = useAppStore((s) => s.activePopover);
+  const drilledId = useAppStore((s) => s.modelSideDrilledId);
+
+  const enabledProviderIds = useMemo(
+    () => new Set(providers.filter((p) => p.enabled).map((p) => p.id)),
+    [providers]
+  );
+
+  // Strict 1:1 mirror of Settings → 模型提供方 (only enabled models from enabled providers)
+  const models = useMemo(
+    () =>
+      allModels.filter(
+        (m) => m.enabled !== false && enabledProviderIds.has(m.providerId)
+      ),
+    [allModels, enabledProviderIds]
+  );
+
+  const providerTabs = useMemo(() => {
+    const tabs: { id: ProviderId | 'pinned'; label: string; name?: string }[] = [
+      { id: 'pinned', label: '常用' },
+    ];
+    const providersWithEnabledModels = new Set(models.map((m) => m.providerId));
+    const eligible = providers.filter(
+      (p) => p.enabled && providersWithEnabledModels.has(p.id)
+    );
+
+    // Configured providers appear first, followed by other enabled providers with enabled models
+    const configured = eligible.filter((p) => p.hasStoredSecret);
+    const unconfigured = eligible.filter((p) => !p.hasStoredSecret);
+    const orderedProviders = [...configured, ...unconfigured];
+
+    for (const p of orderedProviders) {
+      tabs.push({ id: p.id, label: BUILTIN_TAB_LABELS[p.id] ?? p.name, name: p.name });
+    }
+    return tabs;
+  }, [providers, models]);
+
+  const setActivePopover = useAppStore((s) => s.setActivePopover);
+  const setModelSideDrilledId = useAppStore((s) => s.setModelSideDrilledId);
+  const selectModel = useAppStore((s) => s.selectModel);
+  const togglePinModel = useAppStore((s) => s.togglePinModel);
+  const openSettings = useAppStore((s) => s.openSettings);
+
+  const [providerTab, setProviderTab] = useState<ProviderId | 'pinned'>('google');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [kbIndex, setKbIndex] = useState(-1);
+  const [popoverPhase, setPopoverPhase] = useState<'closed' | 'open' | 'closing'>('closed');
+  const [sidePhase, setSidePhase] = useState<'closed' | 'open' | 'closing'>('closed');
+  const [confirmFlash, setConfirmFlash] = useState(false);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const tabsScrollRef = useRef<HTMLDivElement | null>(null);
+  const lastDrilledModelRef = useRef<ModelDefinition | null>(null);
+
+  const isOpen = activePopover === 'model';
+  const currentModel = models.find((m) => m.id === activeModelId) ?? models[0] ?? null;
+  const liveDrilledModel = isOpen && drilledId ? (models.find((m) => m.id === drilledId) ?? null) : null;
+  if (liveDrilledModel) {
+    lastDrilledModelRef.current = liveDrilledModel;
+  }
+  const renderedDrilledModel = liveDrilledModel ?? (sidePhase === 'closing' ? lastDrilledModelRef.current : null);
+
+  // Keep active tab synced whenever Settings enables/disables providers or models
+  useEffect(() => {
+    if (providerTab === 'pinned') return;
+    if (!providerTabs.some((t) => t.id === providerTab)) {
+      const nextTab =
+        (currentModel && providerTabs.some((t) => t.id === currentModel.providerId)
+          ? currentModel.providerId
+          : providerTabs.find((t) => t.id !== 'pinned')?.id) ?? 'pinned';
+      setProviderTab(nextTab);
+    }
+  }, [providerTab, providerTabs, currentModel]);
+
+  // Synchronous pre-paint phase transitions eliminate the 1-frame `display: none -> flex` close flash!
+  useLayoutEffect(() => {
+    if (isOpen) {
+      setPopoverPhase('open');
+    } else if (popoverPhase === 'open') {
+      setPopoverPhase('closing');
+      setSearchOpen(false);
+      setSearchQuery('');
+    }
+  }, [isOpen, popoverPhase]);
+
+  useEffect(() => {
+    if (popoverPhase !== 'closing') return;
+    const timer = setTimeout(() => setPopoverPhase('closed'), 195);
+    return () => clearTimeout(timer);
+  }, [popoverPhase]);
+
+  useLayoutEffect(() => {
+    if (liveDrilledModel) {
+      setSidePhase('open');
+    } else if (sidePhase === 'open') {
+      setSidePhase('closing');
+    }
+  }, [liveDrilledModel, sidePhase]);
+
+  useEffect(() => {
+    if (sidePhase !== 'closing') return;
+    const timer = setTimeout(() => {
+      setSidePhase('closed');
+      lastDrilledModelRef.current = null;
+    }, 195);
+    return () => clearTimeout(timer);
+  }, [sidePhase]);
+
+  const triggerQuietConfirm = () => {
+    setConfirmFlash(false);
+    requestAnimationFrame(() => setConfirmFlash(true));
+    setTimeout(() => setConfirmFlash(false), 430);
+  };
+
+  const formatParam = (m: ModelDefinition, effort = m.id === activeModelId ? activeEffort : m.defaultEffort) => {
+    if (effort && m.supportedEfforts.length > 0) {
+      return `${THINKING_EFFORT_META[effort].shortLabel} · ${m.contextLabel}`;
+    }
+    return m.contextLabel;
+  };
+
+  const filteredModels = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (searchOpen && q) {
+      return models.filter(
+        (m) =>
+          m.displayName.toLowerCase().includes(q) ||
+          m.providerId.toLowerCase().includes(q) ||
+          m.contextLabel.toLowerCase().includes(q) ||
+          m.capabilitiesSummary.toLowerCase().includes(q)
+      );
+    }
+    if (providerTab === 'pinned') {
+      return models.filter((m) => pinnedModelIds.includes(m.id));
+    }
+    return models.filter((m) => m.providerId === providerTab);
+  }, [models, providerTab, searchOpen, searchQuery, pinnedModelIds]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      requestAnimationFrame(() => searchInputRef.current?.focus());
+    }
+  }, [searchOpen]);
+
+  // Smooth horizontal wheel scrolling + dynamic left/right feather fade on bottom provider tab bar
+  useEffect(() => {
+    const el = tabsScrollRef.current;
+    if (!el || searchOpen) return;
+
+    const updateEdges = () => {
+      const canLeft = el.scrollLeft > 2;
+      const canRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+      el.classList.toggle('fade-left', canLeft);
+      el.classList.toggle('fade-right', canRight);
+    };
+
+    let target = el.scrollLeft;
+    let current = el.scrollLeft;
+    let rafId = 0;
+    let lastTime = 0;
+
+    const cancel = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      target = el.scrollLeft;
+      current = el.scrollLeft;
+    };
+
+    const step = (now: number) => {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+      const alpha = 1 - Math.exp(-14 * dt);
+      current += (target - current) * alpha;
+      el.scrollLeft = current;
+      updateEdges();
+
+      if (Math.abs(target - current) < 0.45) {
+        el.scrollLeft = target;
+        updateEdges();
+        rafId = 0;
+        return;
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      const maxScroll = el.scrollWidth - el.clientWidth;
+      if (maxScroll <= 0) return;
+      const rawDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (rawDelta === 0) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      let delta = rawDelta;
+      if (e.deltaMode === 1) delta *= 28;
+      else if (e.deltaMode === 2) delta *= el.clientWidth * 0.8;
+
+      if (!rafId) {
+        current = el.scrollLeft;
+        target = el.scrollLeft;
+        lastTime = performance.now();
+        rafId = requestAnimationFrame(step);
+      }
+      target = Math.max(0, Math.min(maxScroll, target + delta * 0.95));
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    el.addEventListener('scroll', updateEdges, { passive: true });
+    el.addEventListener('pointerdown', cancel, { passive: true });
+    const ro = new ResizeObserver(updateEdges);
+    ro.observe(el);
+    requestAnimationFrame(updateEdges);
+
+    return () => {
+      cancel();
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('scroll', updateEdges);
+      el.removeEventListener('pointerdown', cancel);
+      ro.disconnect();
+    };
+  }, [isOpen, searchOpen, providerTabs.length, providerTab]);
+
+  // Smoothly keep the newly expanded active tab fully visible inside the horizontal bar
+  useEffect(() => {
+    if (!isOpen || searchOpen) return;
+    const container = tabsScrollRef.current;
+    if (!container) return;
+    const id = requestAnimationFrame(() => {
+      const activeEl = container.querySelector<HTMLElement>('.provider-tab.active');
+      if (activeEl) {
+        activeEl.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+      }
+      const canLeft = container.scrollLeft > 2;
+      const canRight = container.scrollLeft + container.clientWidth < container.scrollWidth - 2;
+      container.classList.toggle('fade-left', canLeft);
+      container.classList.toggle('fade-right', canRight);
+    });
+    return () => cancelAnimationFrame(id);
+  }, [isOpen, searchOpen, providerTab, providerTabs.length]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === '/' && !searchOpen && document.activeElement !== searchInputRef.current) {
+        e.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setKbIndex((i) => Math.min(filteredModels.length - 1, i + 1));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setKbIndex((i) => Math.max(0, i - 1));
+      } else if (e.key === 'ArrowRight') {
+        const focused = filteredModels[kbIndex] ?? currentModel;
+        if (focused) setModelSideDrilledId(focused.id);
+      } else if (e.key === 'ArrowLeft' && drilledId) {
+        e.preventDefault();
+        setModelSideDrilledId(null);
+      } else if (e.key === 'Enter' && kbIndex >= 0 && filteredModels[kbIndex]) {
+        e.preventDefault();
+        selectModel(filteredModels[kbIndex]!.id);
+        triggerQuietConfirm();
+        setActivePopover(null);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        if (searchOpen) {
+          setSearchOpen(false);
+          setSearchQuery('');
+        } else if (drilledId) {
+          setModelSideDrilledId(null);
+        } else {
+          setActivePopover(null);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, searchOpen, filteredModels, kbIndex, drilledId, currentModel, selectModel, setActivePopover, setModelSideDrilledId]);
+
+  const openList = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (isOpen && !drilledId) {
+      setActivePopover(null);
+      return;
+    }
+    const targetTab =
+      (currentModel && providerTabs.some((t) => t.id === currentModel.providerId)
+        ? currentModel.providerId
+        : providerTabs.find((t) => t.id !== 'pinned')?.id) ?? 'pinned';
+    setProviderTab(targetTab);
+    setModelSideDrilledId(null);
+    setActivePopover('model');
+  };
+
+  const openDrill = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!currentModel) {
+      openSettings('providers');
+      return;
+    }
+    if (isOpen && drilledId === currentModel.id) {
+      setActivePopover(null);
+      return;
+    }
+    setProviderTab(currentModel.providerId);
+    setActivePopover('model');
+    setModelSideDrilledId(currentModel.id);
+  };
+
+  const activeGroupLabel =
+    searchOpen && searchQuery.trim()
+      ? `搜索结果 · ${filteredModels.length}`
+      : providerTab === 'pinned'
+        ? '常用置顶'
+        : (providerTabs.find((t) => t.id === providerTab)?.label ?? '模型');
+
+  const providerNameById = useMemo(
+    () => new Map(providers.map((p) => [p.id, p.name])),
+    [providers]
+  );
+
+  return (
+    <div className="popover-anchor">
+      <div className={`model-split-trigger${isOpen ? ' open' : ''}${confirmFlash ? ' quiet-confirm' : ''}`}>
+        <button type="button" className="mst-main" title="切换模型" onClick={openList}>
+          {currentModel && (
+            <ProviderBrandIcon
+              provider={currentModel.providerId}
+              name={providerNameById.get(currentModel.providerId)}
+            />
+          )}
+          <span>{currentModel ? currentModel.displayName : '未启用模型'}</span>
+        </button>
+        <span className="mst-divider" aria-hidden="true" />
+        <button
+          type="button"
+          className="mst-effort"
+          title="直接调节当前模型思考层级与参数"
+          onClick={openDrill}
+        >
+          <span>{currentModel ? formatParam(currentModel) : '去配置'}</span>
+        </button>
+      </div>
+
+      {/* Bottom-Gravity Model Selector Popover */}
+      <div
+        className={`popover elevated-popover model-popover${popoverPhase === 'open' ? ' open' : popoverPhase === 'closing' ? ' closing' : ''}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div id="modelListPanel">
+          <div className="ms-top-meta">
+            <span>{activeGroupLabel}</span>
+            <span className="mono" style={{ fontSize: 11, opacity: 0.72 }}>
+              {filteredModels.length} 项
+            </span>
+          </div>
+
+          <div className="ms-list" role="listbox">
+            {filteredModels.length === 0 ? (
+              <div className="ms-empty">
+                {providerTab === 'pinned' && !searchQuery
+                  ? '暂无常用置顶模型，点开任意模型参数即可置顶'
+                  : '未找到匹配的模型'}
+              </div>
+            ) : (
+              filteredModels.map((m, idx) => {
+                const isSelected = m.id === activeModelId;
+                const isPinned = pinnedModelIds.includes(m.id);
+                const isDrilled = drilledId === m.id;
+                const showProviderIco = providerTab === 'pinned' || (searchOpen && searchQuery.trim().length > 0);
+
+                return (
+                  <div
+                    key={m.id}
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`model-row${isSelected ? ' selected' : ''}${isDrilled ? ' side-target' : ''}${idx === kbIndex ? ' kb-focus' : ''}`}
+                    onMouseEnter={() => {
+                      if (drilledId && drilledId !== m.id) setModelSideDrilledId(m.id);
+                    }}
+                    onClick={() => {
+                      selectModel(m.id);
+                      triggerQuietConfirm();
+                      setActivePopover(null);
+                    }}
+                  >
+                    <div className="model-row-left">
+                      <span className="model-check">
+                        {isSelected && <Check size={13} strokeWidth={2.2} />}
+                      </span>
+                      {showProviderIco && (
+                        <ProviderBrandIcon
+                          provider={m.providerId}
+                          name={providerNameById.get(m.providerId)}
+                        />
+                      )}
+                      <span className="truncate">{m.displayName}</span>
+                      {m.isNew && <span className="badge-new">New</span>}
+                      {isPinned && !showProviderIco && (
+                        <span className="pin-dot" title="已置顶">
+                          <Pin size={11} strokeWidth={1.8} />
+                        </span>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      className="param-chip"
+                      title="展开右侧思考强度面板 (→)"
+                      onMouseEnter={() => setModelSideDrilledId(m.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setModelSideDrilledId(m.id);
+                      }}
+                    >
+                      {formatParam(m)} ›
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="ms-bottom-bar">
+            {!searchOpen && (
+              <>
+                <div className="provider-tabs-wrap">
+                  <div className="provider-tabs" ref={tabsScrollRef}>
+                    {providerTabs.map((tab) => {
+                      const active = providerTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          className={`provider-tab${active ? ' active' : ''}`}
+                          title={tab.label}
+                          onClick={() => {
+                            setProviderTab(tab.id);
+                            setKbIndex(-1);
+                          }}
+                        >
+                          <ProviderBrandIcon provider={tab.id} name={tab.name} colored={active} />
+                          <span className="pt-label">{tab.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="ms-tabs-fade left" aria-hidden="true" />
+                  <div className="ms-tabs-fade right" aria-hidden="true" />
+                </div>
+
+                <button
+                  type="button"
+                  className="ms-header-btn"
+                  title="配置模型提供方与 API Key"
+                  onClick={() => {
+                    setActivePopover(null);
+                    openSettings('providers');
+                  }}
+                >
+                  <Plus size={14} strokeWidth={1.6} />
+                </button>
+                <button
+                  type="button"
+                  className="ms-header-btn"
+                  title="搜索全部模型 (/)"
+                  onClick={() => setSearchOpen(true)}
+                >
+                  <Search size={14} strokeWidth={1.6} />
+                </button>
+              </>
+            )}
+
+            <div className={`ms-search-bar${searchOpen ? ' open' : ''}`}>
+              <Search size={13.5} strokeWidth={1.6} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+              <input
+                ref={searchInputRef}
+                className="ms-search-input"
+                type="text"
+                placeholder="搜索全部厂商模型（如 opus / flash / 1M）…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              <button
+                type="button"
+                className="ms-header-btn"
+                style={{ width: 20, height: 20 }}
+                title="退出搜索 (Esc)"
+                onClick={() => {
+                  setSearchOpen(false);
+                  setSearchQuery('');
+                }}
+              >
+                <X size={12} strokeWidth={1.8} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Right-Side Companion Thinking Effort Panel */}
+        <div
+          className={`model-side-panel elevated-popover${sidePhase === 'open' ? ' open' : sidePhase === 'closing' ? ' closing' : ''}`}
+        >
+          {renderedDrilledModel && (
+            <>
+              <div className="side-header">
+                <div className="side-title-wrap">
+                  <ProviderBrandIcon provider={renderedDrilledModel.providerId} colored />
+                  <span className="truncate">{renderedDrilledModel.displayName}</span>
+                </div>
+                <button
+                  type="button"
+                  className={`pin-toggle-btn${pinnedModelIds.includes(renderedDrilledModel.id) ? ' pinned' : ''}`}
+                  title={pinnedModelIds.includes(renderedDrilledModel.id) ? '取消置顶' : '置顶到「常用」分组'}
+                  onClick={() => togglePinModel(renderedDrilledModel.id)}
+                >
+                  <Pin size={13.5} strokeWidth={1.6} />
+                </button>
+              </div>
+
+              <div className="side-section-label">思考强度</div>
+              {renderedDrilledModel.supportedEfforts.length > 0 ? (
+                <div className="effort-list">
+                  {(renderedDrilledModel.supportedEfforts.includes('auto')
+                    ? renderedDrilledModel.supportedEfforts
+                    : (['auto', ...renderedDrilledModel.supportedEfforts] as const)
+                  ).map((level) => {
+                    const meta = THINKING_EFFORT_META[level];
+                    const isCurrent =
+                      renderedDrilledModel.id === activeModelId
+                        ? activeEffort === level
+                        : renderedDrilledModel.defaultEffort === level;
+                    return (
+                      <button
+                        key={level}
+                        type="button"
+                        className={`effort-option${isCurrent ? ' active' : ''}`}
+                        onClick={() => {
+                          selectModel(renderedDrilledModel.id, level);
+                          triggerQuietConfirm();
+                          setActivePopover(null);
+                        }}
+                      >
+                        <span>
+                          {meta.shortLabel}
+                          <span className="effort-option-sub">· {meta.hint}</span>
+                        </span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', color: 'var(--accent)' }}>
+                          {isCurrent && <Check size={13.5} strokeWidth={2.2} />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="effort-unsupported">该模型为极速直出模式，无额外思考档位。</div>
+              )}
+
+              <div className="side-meta-footer">
+                <div className="side-meta-row">
+                  <span className="side-meta-label">上下文</span>
+                  <span className="side-meta-val mono">{renderedDrilledModel.contextLabel}</span>
+                </div>
+                <div className="side-meta-row">
+                  <span className="side-meta-val truncate" style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+                    {renderedDrilledModel.capabilitiesSummary}
+                  </span>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

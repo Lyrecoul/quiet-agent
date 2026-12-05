@@ -1,0 +1,186 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Folder, MessageSquare, Palette, Plus, Search, Settings } from 'lucide-react';
+import type { ThemeId } from '@quiet-agent/core';
+import { useAppStore } from '../store/useAppStore';
+
+interface CommandEntry {
+  id: string;
+  group: '会话' | '项目工作区' | '快捷操作';
+  label: string;
+  meta?: string;
+  onSelect: () => void;
+}
+
+const THEME_NAMES: Record<ThemeId, string> = {
+  default: '默认·雾蓝',
+  warm: '暖米',
+  xuan: '宣纸',
+  bamboo: '竹青',
+  mist: '雾灰',
+  ink: '墨石暗夜',
+};
+
+export function CommandPalette() {
+  const open = useAppStore((s) => s.commandPaletteOpen);
+  const setOpen = useAppStore((s) => s.setCommandPaletteOpen);
+  const conversations = useAppStore((s) => s.conversations);
+  const projects = useAppStore((s) => s.projects);
+  const selectConversation = useAppStore((s) => s.selectConversation);
+  const selectProject = useAppStore((s) => s.selectProject);
+  const startNewConversation = useAppStore((s) => s.startNewConversation);
+  const openSettings = useAppStore((s) => s.openSettings);
+  const setTheme = useAppStore((s) => s.setTheme);
+
+  const [query, setQuery] = useState('');
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setQuery('');
+      setSelectedIdx(0);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [open]);
+
+  const entries = useMemo<CommandEntry[]>(() => {
+    const q = query.trim().toLowerCase();
+    const list: CommandEntry[] = [
+      ...conversations
+        .filter((c) => !c.archived)
+        .map((c) => ({
+          id: `conv:${c.id}`,
+          group: '会话' as const,
+          label: c.title,
+          meta: projects.find((p) => p.id === c.projectId)?.shortName,
+          onSelect: () => {
+            selectConversation(c.id);
+            setOpen(false);
+          },
+        })),
+      ...projects.map((p) => ({
+        id: `proj:${p.id}`,
+        group: '项目工作区' as const,
+        label: p.name,
+        meta: p.gitBranch ?? '工作区',
+        onSelect: () => {
+          selectProject(p.id);
+          setOpen(false);
+        },
+      })),
+      {
+        id: 'act:new',
+        group: '快捷操作',
+        label: '新建空白对话',
+        meta: '新对话',
+        onSelect: () => {
+          startNewConversation();
+          setOpen(false);
+        },
+      },
+      {
+        id: 'act:providers',
+        group: '快捷操作',
+        label: '配置模型提供方与 API Key',
+        meta: 'BYOK',
+        onSelect: () => {
+          setOpen(false);
+          openSettings('providers');
+        },
+      },
+      ...(Object.keys(THEME_NAMES) as ThemeId[]).map((tid) => ({
+        id: `theme:${tid}`,
+        group: '快捷操作' as const,
+        label: `切换主题：${THEME_NAMES[tid]}`,
+        meta: tid,
+        onSelect: () => {
+          setTheme(tid);
+          setOpen(false);
+        },
+      })),
+    ];
+
+    if (!q) return list;
+    return list.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        (item.meta && item.meta.toLowerCase().includes(q)) ||
+        item.group.includes(q)
+    );
+  }, [query, conversations, projects, selectConversation, selectProject, startNewConversation, openSettings, setTheme, setOpen]);
+
+  useEffect(() => {
+    setSelectedIdx(0);
+  }, [query]);
+
+  return (
+    <div
+      className={`modal-backdrop${open ? ' open' : ''}`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setOpen(false);
+      }}
+    >
+      <div className="cmd-palette" onClick={(e) => e.stopPropagation()}>
+        <div className="cmd-input-row">
+          <Search size={15} strokeWidth={1.6} style={{ color: 'var(--text-muted)' }} />
+          <input
+            ref={inputRef}
+            className="cmd-input"
+            type="text"
+            value={query}
+            placeholder="搜索会话、项目工作区、主题或设置…"
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSelectedIdx((i) => Math.min(entries.length - 1, i + 1));
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSelectedIdx((i) => Math.max(0, i - 1));
+              } else if (e.key === 'Enter' && entries[selectedIdx]) {
+                e.preventDefault();
+                entries[selectedIdx]!.onSelect();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setOpen(false);
+              }
+            }}
+          />
+          <span className="ctx-kbd">Esc</span>
+        </div>
+
+        <div className="cmd-list">
+          {entries.length === 0 ? (
+            <div style={{ padding: '18px 12px', textAlign: 'center', fontSize: 13, color: 'var(--text-muted)' }}>
+              没有找到匹配项
+            </div>
+          ) : (
+            entries.map((entry, idx) => (
+              <button
+                key={entry.id}
+                type="button"
+                className={`cmd-item${idx === selectedIdx ? ' selected' : ''}`}
+                onMouseEnter={() => setSelectedIdx(idx)}
+                onClick={entry.onSelect}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                  {entry.group === '会话' && <MessageSquare size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
+                  {entry.group === '项目工作区' && <Folder size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
+                  {entry.id === 'act:new' && <Plus size={14} strokeWidth={1.6} style={{ color: 'var(--text-muted)' }} />}
+                  {entry.id === 'act:providers' && <Settings size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
+                  {entry.id.startsWith('theme:') && <Palette size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
+                  <span className="truncate">{entry.label}</span>
+                </span>
+                {entry.meta && (
+                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+                    {entry.meta}
+                  </span>
+                )}
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
