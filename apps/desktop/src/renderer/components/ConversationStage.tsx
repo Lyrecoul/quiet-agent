@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   ChevronDown,
+  ChevronRight,
+  FilePenLine,
+  FilePlus2,
   FileText,
+  FolderOpen,
   Globe,
   Lightbulb,
   Minimize2,
   Paperclip,
   Pencil,
   RotateCcw,
-  ShieldCheck,
+  Search,
+  Shield,
   Sparkles,
+  Terminal,
   X,
 } from 'lucide-react';
 import type { AgentMode, AttachmentItem } from '@quiet-agent/core';
@@ -21,11 +28,117 @@ import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
 import { ApprovalCard } from './ApprovalCard';
 import { HighlightedCode } from './HighlightedCode';
-import type { ChatTurn, CompactionBannerState } from '../data/seedData';
+import type { ChatTurn, CompactionBannerState, TraceStepItem } from '../data/seedData';
 import { formatTokensCompact } from '../utils/time';
 import { formatAttachmentSize } from '../utils/attachments';
 
-const QUICK_PROMPTS = [
+function extractTraceExitNote(detail?: string, status?: TraceStepItem['status']): string | undefined {
+  if (status !== 'error') return undefined;
+  const text = detail ?? '';
+  const codeMatch = /(?:exit(?:ed)?(?:\s+with)?\s+code|退出码)\s*[:：]?\s*(\d+)/i.exec(text);
+  if (codeMatch) return `退出码 ${codeMatch[1]}`;
+  if (/用户已拒绝/.test(text)) return '已拒绝';
+  if (/EACCES|permission denied/i.test(text)) return '权限拒绝';
+  if (/ENOENT|no such file/i.test(text)) return '文件不存在';
+  return '执行失败';
+}
+
+function describeTraceStep(step: TraceStepItem): {
+  isReasoning: boolean;
+  icon: typeof Lightbulb;
+  verb: string;
+  target?: string;
+  targetAsPill: boolean;
+  exitNote?: string;
+} {
+  const isReasoning =
+    step.kind === 'reasoning' || step.label === '思考过程' || step.label === '推理过程';
+  if (isReasoning) {
+    const verb =
+      step.status === 'running'
+        ? '正在思考…'
+        : step.durationLabel
+          ? `已思考 ${step.durationLabel}`
+          : '思考过程';
+    return { isReasoning: true, icon: Lightbulb, verb, targetAsPill: false };
+  }
+
+  let toolName = step.toolName;
+  let target = step.targetLabel;
+  const cleanLabel = step.label
+    .replace(/^(?:正在执行|已执行|执行失败)\s+/, '')
+    .trim();
+
+  if (!toolName) {
+    if (cleanLabel.startsWith('read_file') || cleanLabel.startsWith('读取 ')) toolName = 'read_file';
+    else if (cleanLabel.startsWith('edit_file') || cleanLabel.startsWith('编辑 ')) toolName = 'edit_file';
+    else if (cleanLabel.startsWith('write_file') || cleanLabel.startsWith('写入 ')) toolName = 'write_file';
+    else if (cleanLabel.startsWith('list_dir') || cleanLabel.startsWith('列出目录')) toolName = 'list_dir';
+    else if (cleanLabel.startsWith('grep_search') || cleanLabel.startsWith('检索 ')) toolName = 'grep_search';
+    else if (step.fullCommand || cleanLabel.startsWith('执行命令 ') || cleanLabel.startsWith('run_command')) {
+      toolName = 'run_command';
+    }
+  }
+
+  if (!target) {
+    if (toolName === 'run_command') {
+      const rawCmd = step.fullCommand ?? cleanLabel.replace(/^(?:执行命令|run_command)\s*[·:]?\s*/, '');
+      const firstLine = rawCmd.split('\n')[0]?.trim() ?? rawCmd;
+      target = firstLine.length > 52 ? `${firstLine.slice(0, 52)}…` : firstLine;
+    } else {
+      const stripped = cleanLabel
+        .replace(/^(?:read_file|edit_file|write_file|list_dir|grep_search)\s*[·:]?\s*/, '')
+        .replace(/^(?:读取|编辑|写入|列出目录|检索)\s+/, '')
+        .trim();
+      if (stripped && stripped !== cleanLabel) {
+        target = stripped;
+      }
+    }
+  } else if (toolName === 'run_command') {
+    const firstLine = target.split('\n')[0]?.trim() ?? target;
+    target = firstLine.length > 52 ? `${firstLine.slice(0, 52)}…` : firstLine;
+  }
+
+  const exitNote = extractTraceExitNote(step.detail, step.status);
+  const runningPrefix = step.status === 'running' ? '正在' : '';
+
+  switch (toolName) {
+    case 'read_file':
+      return { isReasoning: false, icon: BookOpen, verb: `${runningPrefix}读取`, target, targetAsPill: true, exitNote };
+    case 'edit_file':
+      return { isReasoning: false, icon: FilePenLine, verb: `${runningPrefix}编辑`, target, targetAsPill: true, exitNote };
+    case 'write_file':
+      return { isReasoning: false, icon: FilePlus2, verb: `${runningPrefix}写入`, target, targetAsPill: true, exitNote };
+    case 'list_dir':
+      return { isReasoning: false, icon: FolderOpen, verb: `${runningPrefix}列出目录`, target: target || '.', targetAsPill: true, exitNote };
+    case 'grep_search':
+      return { isReasoning: false, icon: Search, verb: `${runningPrefix}检索`, target, targetAsPill: true, exitNote };
+    case 'run_command':
+      return { isReasoning: false, icon: Terminal, verb: step.status === 'running' ? '正在运行' : '运行', target, targetAsPill: false, exitNote };
+    default:
+      return { isReasoning: false, icon: Terminal, verb: step.label, target: undefined, targetAsPill: false, exitNote };
+  }
+}
+
+const CHAT_QUICK_PROMPTS = [
+  {
+    icon: FileText,
+    label: '帮我润色或重构一段技术文档与表达',
+    prompt: '请帮我润色并重构下面这段技术说明，让逻辑更清晰、措辞更简洁：',
+  },
+  {
+    icon: Sparkles,
+    label: '深入对比两种架构或技术方案的取舍',
+    prompt: '请从性能、维护成本与边界风险三个维度，帮我对比分析以下两种技术方案：',
+  },
+  {
+    icon: Globe,
+    label: '拆解一个复杂原理并给出直觉示例',
+    prompt: '请用清晰的结构与一个简洁例子，帮我讲透下面这个概念的核心原理：',
+  },
+];
+
+const TASK_QUICK_PROMPTS = [
   {
     icon: FileText,
     label: '梳理当前项目的目录结构与核心模块',
@@ -85,7 +198,7 @@ export function ConversationStage() {
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [editingInitialText, setEditingInitialText] = useState('');
   const [editingHasText, setEditingHasText] = useState(false);
-  const [expandedTraceCmds, setExpandedTraceCmds] = useState<Record<string, boolean>>({});
+  const [expandedTraceSteps, setExpandedTraceSteps] = useState<Record<string, boolean>>({});
   const [expandedCompactions, setExpandedCompactions] = useState<Record<string, boolean>>({});
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentItem | null>(null);
 
@@ -520,7 +633,7 @@ export function ConversationStage() {
             </div>
 
             <div className="quick-prompts stage-slide-in">
-              {QUICK_PROMPTS.map((item) => {
+              {(agentMode === 'chat' ? CHAT_QUICK_PROMPTS : TASK_QUICK_PROMPTS).map((item) => {
                 const Icon = item.icon;
                 return (
                   <button
@@ -707,74 +820,133 @@ export function ConversationStage() {
                       <div className="trace-timeline-inner">
                         <div className="trace-timeline">
                           {(turn.traceSteps ?? []).map((step) => {
-                            const hasTruncatedCmd = Boolean(
-                              step.fullCommand && (step.label.endsWith('…') || step.fullCommand.includes('\n'))
+                            const desc = describeTraceStep(step);
+                            const StepIcon = desc.icon;
+                            const hasDetails = Boolean(
+                              step.detail ||
+                                step.fullCommand ||
+                                (step.filePills && step.filePills.length > 0)
                             );
-                            const cmdExpanded = Boolean(expandedTraceCmds[step.id]);
+                            const isExpanded = Boolean(expandedTraceSteps[step.id]);
+                            const isRunningStep = step.status === 'running';
                             return (
-                              <div key={step.id} className="trace-step">
-                                <div className="trace-step-label">
-                                  {hasTruncatedCmd ? (
-                                    <button
-                                      type="button"
-                                      className="trace-step-title trace-step-expandable"
-                                      title="点击展开/收起完整命令"
-                                      onClick={() =>
-                                        setExpandedTraceCmds((prev) => ({
-                                          ...prev,
-                                          [step.id]: !prev[step.id],
-                                        }))
-                                      }
-                                    >
-                                      <span>{step.label}</span>
-                                      <ChevronDown
-                                        size={12}
-                                        strokeWidth={1.6}
-                                        className={`trace-cmd-chevron${cmdExpanded ? ' open' : ''}`}
-                                      />
-                                    </button>
-                                  ) : (
-                                    <span className="trace-step-title" title={step.fullCommand}>
-                                      {step.label}
-                                    </span>
-                                  )}
-                                  {(step.sandboxed || step.durationLabel) && (
-                                    <span className="trace-step-meta">
-                                      {step.sandboxed && (
-                                        <span
-                                          className="trace-sandbox-tag"
-                                          title={`运行于 ${step.sandboxBackend ?? 'OS'} 隔离沙盒`}
-                                        >
-                                          <ShieldCheck size={10.5} strokeWidth={1.8} />
-                                          <span>沙盒</span>
-                                        </span>
-                                      )}
-                                      {step.durationLabel && (
-                                        <span className="mono trace-step-duration">{step.durationLabel}</span>
-                                      )}
-                                    </span>
-                                  )}
-                                </div>
-                                {hasTruncatedCmd && cmdExpanded && step.fullCommand && (
-                                  <HighlightedCode
-                                    code={step.fullCommand}
-                                    language="bash"
-                                    className="trace-full-cmd"
+                              <div
+                                key={step.id}
+                                className={`trace-step${isExpanded ? ' is-expanded' : ''}${
+                                  step.status === 'error' ? ' is-error' : ''
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  className={`trace-step-row${hasDetails ? ' clickable' : ''}`}
+                                  aria-expanded={hasDetails ? isExpanded : undefined}
+                                  disabled={!hasDetails}
+                                  onClick={() => {
+                                    if (!hasDetails) return;
+                                    setExpandedTraceSteps((prev) => ({
+                                      ...prev,
+                                      [step.id]: !prev[step.id],
+                                    }));
+                                  }}
+                                >
+                                  <StepIcon
+                                    size={13}
+                                    strokeWidth={1.6}
+                                    className={`trace-step-icon${step.status === 'error' ? ' error' : ''}`}
                                   />
-                                )}
-                                {step.detail && <div>{step.detail}</div>}
-                                {step.filePills?.map((pill) => (
-                                  <span
-                                    key={pill.artifactId}
-                                    className="file-pill"
-                                    onClick={() => openArtifact(pill.artifactId)}
-                                  >
-                                    {pill.label}
+                                  <span className={`trace-step-verb${isRunningStep ? ' shimmer' : ''}`}>
+                                    {desc.verb}
                                   </span>
-                                ))}
+                                  {desc.target && (
+                                    desc.targetAsPill ? (
+                                      <span className="trace-target-pill mono truncate" title={desc.target}>
+                                        {desc.target}
+                                      </span>
+                                    ) : (
+                                      <span className="trace-target-cmd mono truncate" title={step.fullCommand ?? desc.target}>
+                                        {desc.target}
+                                      </span>
+                                    )
+                                  )}
+                                  {step.sandboxed && (
+                                    <span
+                                      className="trace-shield-ico"
+                                      title={`运行于 ${step.sandboxBackend ?? 'OS'} 隔离沙盒`}
+                                    >
+                                      <Shield size={11.5} strokeWidth={1.7} />
+                                    </span>
+                                  )}
+                                  {desc.exitNote && (
+                                    <span className="trace-exit-note">· {desc.exitNote}</span>
+                                  )}
+                                  {!desc.isReasoning && step.durationLabel && !isRunningStep && (
+                                    <span className="trace-step-dur mono">{step.durationLabel}</span>
+                                  )}
+                                  {hasDetails && (
+                                    <ChevronRight
+                                      size={12.5}
+                                      strokeWidth={1.6}
+                                      className={`trace-step-chevron${isExpanded ? ' open' : ''}`}
+                                    />
+                                  )}
+                                </button>
+
+                                {hasDetails && (
+                                  <div className="trace-step-body-shell" aria-hidden={!isExpanded}>
+                                    <div className="trace-step-body-inner">
+                                      <div className="trace-step-body-pad">
+                                        {desc.isReasoning ? (
+                                          <div className="trace-reasoning-card">
+                                            {step.detail}
+                                          </div>
+                                        ) : (
+                                          <div className="trace-tool-card">
+                                            {step.fullCommand && (
+                                              <div className="trace-tool-cmd-bar">
+                                                <span className="trace-cmd-prompt mono">$</span>
+                                                <HighlightedCode
+                                                  code={step.fullCommand}
+                                                  language="bash"
+                                                  className="trace-cmd-code"
+                                                />
+                                              </div>
+                                            )}
+                                            {step.detail && (
+                                              <pre
+                                                className={`trace-tool-output mono${
+                                                  step.status === 'error' ? ' error' : ''
+                                                }`}
+                                              >
+                                                {step.detail}
+                                              </pre>
+                                            )}
+                                            {step.filePills && step.filePills.length > 0 && (
+                                              <div className="trace-tool-artifacts">
+                                                {step.filePills.map((pill) => (
+                                                  <button
+                                                    key={pill.artifactId}
+                                                    type="button"
+                                                    className="file-pill"
+                                                    onClick={() => openArtifact(pill.artifactId)}
+                                                  >
+                                                    {pill.label}
+                                                  </button>
+                                                ))}
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             );
                           })}
+                          {turn.traceRunning &&
+                            !(turn.traceSteps ?? []).some((st) => st.status === 'running') && (
+                              <div className="trace-working-foot shimmer">正在处理…</div>
+                            )}
                         </div>
                       </div>
                     </div>

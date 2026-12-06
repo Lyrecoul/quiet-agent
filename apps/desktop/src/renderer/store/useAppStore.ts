@@ -37,8 +37,10 @@ import {
 } from '@quiet-agent/core';
 import {
   conversationItemsToTurns,
+  formatCompactDuration,
   INITIAL_PROJECTS,
   INITIAL_PROVIDERS,
+  summarizeTraceSteps,
   type ApprovalItemState,
   type ChatTurn,
 } from '../data/seedData';
@@ -598,6 +600,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setAgentMode: (activeAgentMode) => {
     set((s) => ({ settings: { ...s.settings, activeAgentMode } }));
     void window.quietAgent?.updateSettings?.({ activeAgentMode });
+    void get().refreshContextUsage(get().activeConvId);
   },
 
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
@@ -1511,7 +1514,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           if (existing) {
             existing.detail = (existing.detail ?? '') + ev.delta;
           } else {
-            steps.push({ id: ev.itemId, label: '推理过程', detail: ev.delta, status: 'running' });
+            steps.push({
+              id: ev.itemId,
+              kind: 'reasoning',
+              label: '思考过程',
+              detail: ev.delta,
+              status: 'running',
+            });
           }
           return { ...t, traceRunning: true, traceOpen: true, traceSummary: '正在思考…', traceSteps: steps };
         });
@@ -1521,7 +1530,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...t,
           traceSteps: (t.traceSteps ?? []).map((st) =>
             st.id === ev.itemId
-              ? { ...st, status: 'done', durationLabel: `${(ev.durationMs / 1000).toFixed(2)}s` }
+              ? {
+                  ...st,
+                  kind: 'reasoning',
+                  status: 'done',
+                  durationMs: ev.durationMs,
+                  durationLabel: formatCompactDuration(ev.durationMs),
+                }
               : st
           ),
         }));
@@ -1650,16 +1665,32 @@ export const useAppStore = create<AppState>((set, get) => ({
           };
         });
         break;
-      case 'tool_call.started':
+      case 'tool_call.started': {
+        const runningHeadline =
+          ev.toolName === 'run_command'
+            ? '正在运行命令…'
+            : ev.toolName === 'read_file'
+              ? '正在读取文件…'
+              : ev.toolName === 'edit_file'
+                ? '正在编辑文件…'
+                : ev.toolName === 'write_file'
+                  ? '正在写入文件…'
+                  : ev.toolName === 'list_dir'
+                    ? '正在查看目录…'
+                    : ev.toolName === 'grep_search'
+                      ? '正在检索工作区…'
+                      : ev.summaryLabel;
         patchTurn((t) => ({
           ...t,
           traceRunning: true,
           traceOpen: true,
-          traceSummary: ev.summaryLabel,
+          traceSummary: runningHeadline,
           traceSteps: [
             ...(t.traceSteps ?? []),
             {
               id: ev.callId,
+              kind: 'tool',
+              toolName: ev.toolName,
               label: ev.summaryLabel,
               fullCommand: ev.fullCommand,
               status: 'running',
@@ -1669,6 +1700,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ],
         }));
         break;
+      }
       case 'tool_call.completed':
         patchTurn((t) => ({
           ...t,
@@ -1676,10 +1708,12 @@ export const useAppStore = create<AppState>((set, get) => ({
             st.id === ev.callId
               ? {
                   ...st,
+                  kind: 'tool',
                   label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '已执行 '),
                   status: 'done',
                   detail: ev.outputPreview,
-                  durationLabel: `${(ev.durationMs / 1000).toFixed(2)}s`,
+                  durationMs: ev.durationMs,
+                  durationLabel: formatCompactDuration(ev.durationMs),
                   sandboxed: ev.sandboxed ?? st.sandboxed,
                   sandboxBackend: ev.sandboxBackend ?? st.sandboxBackend,
                   filePills: ev.artifactId
@@ -1694,7 +1728,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         patchTurn((t) => {
           const steps = t.traceSteps ? [...t.traceSteps] : [];
           const hasStep = steps.some((st) => st.id === ev.callId);
-          const dur = ev.durationMs !== undefined ? `${(ev.durationMs / 1000).toFixed(2)}s` : undefined;
+          const dur = formatCompactDuration(ev.durationMs);
           if (hasStep) {
             return {
               ...t,
@@ -1702,9 +1736,11 @@ export const useAppStore = create<AppState>((set, get) => ({
                 st.id === ev.callId
                   ? {
                       ...st,
+                      kind: 'tool',
                       label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '执行失败 '),
                       status: 'error',
                       detail: ev.errorMessage,
+                      durationMs: ev.durationMs ?? st.durationMs,
                       durationLabel: dur ?? st.durationLabel,
                     }
                   : st
@@ -1717,9 +1753,11 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...steps,
               {
                 id: ev.callId,
+                kind: 'tool',
                 label: ev.summaryLabel ?? '工具调用未执行',
                 status: 'error',
                 detail: ev.errorMessage,
+                durationMs: ev.durationMs,
                 durationLabel: dur,
               },
             ],
@@ -1761,15 +1799,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           } else {
             nextChunks = [...prevChunks, ev.delta];
           }
-          const toolCount = (t.traceSteps ?? []).filter(
-            (st) => st.label !== '推理过程' && st.label !== '思考过程'
-          ).length;
+          const steps = t.traceSteps ?? [];
           return {
             ...t,
             // Auto-collapse thinking timeline once prose starts appearing (DESIGN_SPEC Module 5)
             traceRunning: false,
             traceOpen: false,
-            traceSummary: toolCount > 0 ? `已完成思考 · 调用 ${toolCount} 项工具` : '已完成思考',
+            traceSummary: summarizeTraceSteps(steps),
             streamChunks: nextChunks,
             lastTextItemId: ev.itemId,
           };

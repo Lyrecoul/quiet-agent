@@ -12,12 +12,14 @@ import {
   PendingApprovalRegistry,
   ProviderRegistry,
   runAgentLoop,
+  type AgentMode,
   type ApprovalDecision,
   type ApprovalResolution,
   type CompactContextResult,
   type Conversation,
   type ConversationItem,
   type DecisionModelTarget,
+  type LocalToolDefinition,
   type ModelDefinition,
   type ModelsDevRefreshResult,
   type ProviderConfig,
@@ -29,8 +31,34 @@ import {
 } from '@quiet-agent/core/node';
 import { LocalHarnessStorage } from './storage';
 
-const BASE_SYSTEM_PROMPT =
-  'You are Quiet Agent, a calm, precise local-first engineering & writing assistant. Use workspace tools carefully and answer in clear Markdown.';
+interface ResolvedAgentModeConfig {
+  systemPrompt: string;
+  tools: LocalToolDefinition[];
+  maxSteps: number;
+}
+
+/**
+ * Resolves system prompt, mounted toolset, and step budget for `chat` vs `task` mode.
+ * - `chat`: pure conversational & writing mode — no local workspace tools mounted
+ *   (ready for future web-search tools once a search API provider is added).
+ * - `task`: full local-first engineering Agent mode with workspace tools and extended steps.
+ */
+function resolveAgentModeConfig(mode: AgentMode | undefined): ResolvedAgentModeConfig {
+  if (mode === 'task') {
+    return {
+      systemPrompt:
+        'You are Quiet Agent in Autonomous Task Mode — a calm, methodical local-first engineering agent. Inspect relevant workspace files before making changes, keep edits minimal and clean, verify results with workspace tools when appropriate, and report clearly in Markdown. If the user starts with /plan, present a concise step-by-step plan first and wait for confirmation before modifying files.',
+      tools: MVP_WORKSPACE_TOOLS,
+      maxSteps: 36,
+    };
+  }
+  return {
+    systemPrompt:
+      'You are Quiet Agent in Conversational Chat Mode — a calm, clear, and thoughtful assistant for Q&A, writing, explanation, and reviewing user-provided text or images. Answer in clear Markdown. Local workspace tools (file system and terminal execution) are not mounted in Chat Mode; if the user explicitly asks to inspect or modify local files or run shell commands, politely let them know they can switch to 「自主任务」 mode.',
+    tools: [],
+    maxSteps: 6,
+  };
+}
 
 const registry = new ProviderRegistry();
 const approvalGate = new PendingApprovalRegistry();
@@ -272,6 +300,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('context:usage', (_e, conversationId: string, requestedModelId?: string) => {
     const settings = storage.getSettings();
+    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode);
     const allModels = storage.listModels();
     const targetModelId = requestedModelId ?? settings.activeModelId;
     const model =
@@ -283,13 +312,14 @@ function registerIpcHandlers(): void {
     return buildContextUsageSnapshot({
       items,
       modelContextWindow: model.contextWindowTokens,
-      systemPrompt: BASE_SYSTEM_PROMPT,
-      tools: MVP_WORKSPACE_TOOLS,
+      systemPrompt: modeCfg.systemPrompt,
+      tools: modeCfg.tools,
     });
   });
 
   ipcMain.handle('context:compact', async (_e, conversationId: string): Promise<CompactContextResult> => {
     const settings = storage.getSettings();
+    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode);
     const allModels = storage.listModels();
     const model =
       allModels.find((m) => m.id === settings.activeModelId) ??
@@ -304,8 +334,8 @@ function registerIpcHandlers(): void {
     const currentUsage = buildContextUsageSnapshot({
       items,
       modelContextWindow: model.contextWindowTokens,
-      systemPrompt: BASE_SYSTEM_PROMPT,
-      tools: MVP_WORKSPACE_TOOLS,
+      systemPrompt: modeCfg.systemPrompt,
+      tools: modeCfg.tools,
     });
 
     const apiKey =
@@ -328,8 +358,8 @@ function registerIpcHandlers(): void {
         model,
         credentials: { mode: provider.authMode, apiKey },
         adapter,
-        systemPrompt: BASE_SYSTEM_PROMPT,
-        tools: MVP_WORKSPACE_TOOLS,
+        systemPrompt: modeCfg.systemPrompt,
+        tools: modeCfg.tools,
         automatic: false,
       });
 
@@ -481,6 +511,8 @@ function registerIpcHandlers(): void {
           }
         }
 
+        const modeCfg = resolveAgentModeConfig(input.agentMode);
+
         for await (const ev of runAgentLoop({
           runId,
           conversationId: input.conversationId,
@@ -489,12 +521,13 @@ function registerIpcHandlers(): void {
           model,
           credentials: { mode: provider.authMode, apiKey },
           adapter,
-          systemPrompt: BASE_SYSTEM_PROMPT,
+          systemPrompt: modeCfg.systemPrompt,
           initialHistory,
           thinkingEffort: input.thinkingEffort,
           permissionPreset: input.permissionPreset,
           workspaceRoot: project?.rootPath,
-          tools: MVP_WORKSPACE_TOOLS,
+          tools: modeCfg.tools,
+          maxSteps: modeCfg.maxSteps,
           approvalGate,
           sessionAllowedTools: sessionAllowed,
           persistentRules: settings.approvalRules,

@@ -3,8 +3,10 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowDown,
   ArrowUp,
+  Bot,
   FileCode2,
   GitBranch,
+  MessageSquare,
   Monitor,
   Plus,
   ShieldCheck,
@@ -59,6 +61,8 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   const addAttachment = useAppStore((s) => s.addAttachment);
   const removeAttachment = useAppStore((s) => s.removeAttachment);
   const showEnvBar = useAppStore((s) => s.settings.showEnvBar);
+  const agentMode = useAppStore((s) => s.settings.activeAgentMode);
+  const setAgentMode = useAppStore((s) => s.setAgentMode);
   const sandboxPolicy = useAppStore((s) => s.settings.sandbox) ?? DEFAULT_SANDBOX_POLICY;
   const sandboxCaps = useAppStore((s) => s.sandboxCapabilities);
   const setShowEnvBar = useAppStore((s) => s.setShowEnvBar);
@@ -476,7 +480,11 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
               className="composer-textarea"
               rows={1}
               defaultValue={draft}
-              placeholder="输入任何内容，@ 引用文件或工作区，/ 唤起快捷指令…"
+              placeholder={
+                agentMode === 'chat'
+                  ? '输入任何想法，粘贴图片或附件，/ 唤起快捷指令…'
+                  : '输入任务指令，@ 引用工作区文件，/ 唤起快捷指令…'
+              }
               onPaste={handlePaste}
               onCompositionStart={() => {
                 isComposingRef.current = true;
@@ -552,7 +560,32 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
           </div>
 
           <div className="composer-toolbar-right">
-            <PermissionSelector />
+            {agentMode === 'task' ? (
+              <>
+                {!centered && (
+                  <button
+                    type="button"
+                    className="composer-mode-pill is-task"
+                    title="当前为自主任务模式（已启用本地工作区工具），点击切回纯对话模式"
+                    onClick={() => setAgentMode('chat')}
+                  >
+                    <Bot size={13} strokeWidth={1.6} />
+                    <span>自主任务</span>
+                  </button>
+                )}
+                <PermissionSelector />
+              </>
+            ) : (
+              <button
+                type="button"
+                className="composer-mode-pill"
+                title="当前为纯对话模式（不挂载本地工作区工具），点击切换为自主任务模式"
+                onClick={() => setAgentMode('task')}
+              >
+                <MessageSquare size={12.5} strokeWidth={1.6} />
+                <span>纯对话</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -603,31 +636,43 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                     <span>{activeProject.gitBranch}</span>
                   </span>
                 )}
-                <button
-                  type="button"
-                  className="env-item env-item-btn"
-                  title={
-                    sandboxPolicy.mode === 'off'
-                      ? '命令沙盒已关闭，点击配置'
-                      : sandboxCaps?.available
-                        ? `${sandboxCaps.detail}（点击配置）`
-                        : `${sandboxCaps?.detail ?? '点击配置命令沙盒与审批策略'}`
-                  }
-                  onClick={() => openSettings('general')}
-                >
-                  {sandboxPolicy.mode === 'workspace' && sandboxCaps?.available ? (
-                    <ShieldCheck size={12.5} strokeWidth={1.6} style={{ color: 'var(--status-success)' }} />
-                  ) : (
-                    <ShieldOff size={12.5} strokeWidth={1.5} />
-                  )}
-                  <span>
-                    {sandboxPolicy.mode === 'off'
-                      ? '无沙盒'
-                      : sandboxCaps?.available
-                        ? `沙盒 · ${sandboxPolicy.allowNetwork ? '联网' : '断网'}`
-                        : '路径约束'}
-                  </span>
-                </button>
+                {agentMode === 'chat' ? (
+                  <button
+                    type="button"
+                    className="env-item env-item-btn"
+                    title="纯对话模式不挂载本地工作区工具，点击切换至自主任务模式"
+                    onClick={() => setAgentMode('task')}
+                  >
+                    <MessageSquare size={12} strokeWidth={1.6} />
+                    <span>无本地工具</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="env-item env-item-btn"
+                    title={
+                      sandboxPolicy.mode === 'off'
+                        ? '命令沙盒已关闭，点击配置'
+                        : sandboxCaps?.available
+                          ? `${sandboxCaps.detail}（点击配置）`
+                          : `${sandboxCaps?.detail ?? '点击配置命令沙盒与审批策略'}`
+                    }
+                    onClick={() => openSettings('general')}
+                  >
+                    {sandboxPolicy.mode === 'workspace' && sandboxCaps?.available ? (
+                      <ShieldCheck size={12.5} strokeWidth={1.6} style={{ color: 'var(--status-success)' }} />
+                    ) : (
+                      <ShieldOff size={12.5} strokeWidth={1.5} />
+                    )}
+                    <span>
+                      {sandboxPolicy.mode === 'off'
+                        ? '无沙盒'
+                        : sandboxCaps?.available
+                          ? `沙盒 · ${sandboxPolicy.allowNetwork ? '联网' : '断网'}`
+                          : '路径约束'}
+                    </span>
+                  </button>
+                )}
               </div>
               <div className="env-right">
                 <ContextMeterTrigger

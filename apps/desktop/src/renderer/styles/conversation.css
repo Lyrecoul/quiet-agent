@@ -472,83 +472,213 @@ body.sticky-prompt-mode .user-bubble-actions {
 .trace-timeline-inner { overflow: hidden; }
 .trace-timeline {
   display: flex;
-  margin: 6px 0 12px 7px;
-  padding-left: 16px;
-  border-left: 1.5px solid var(--border-default);
+  margin: 4px 0 10px 6px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border-subtle);
   flex-direction: column;
-  gap: 10px;
+  gap: 2px;
 }
 .trace-step {
-  font-size: 13px;
-  color: var(--text-secondary);
-  line-height: 1.55;
-  animation: traceStepIn 260ms var(--ease-decel) both;
+  animation: traceStepIn 220ms var(--ease-decel) both;
 }
 @keyframes traceStepIn {
-  from { opacity: 0; transform: translateY(4px); }
+  from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: translateY(0); }
 }
-.trace-step-label {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-bottom: 3px;
-}
-.trace-step-title {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  line-height: 1.5;
-}
-.trace-step-expandable {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  text-align: left;
-  color: inherit;
-  border-radius: var(--radius-xs);
-  transition: color var(--duration-fast);
-}
-.trace-step-expandable:hover {
-  color: var(--text-primary);
-}
-.trace-cmd-chevron {
-  flex-shrink: 0;
-  color: var(--text-muted);
-  transition: transform var(--duration-fast) var(--ease-out);
-}
-.trace-cmd-chevron.open {
-  transform: rotate(180deg);
-}
-.trace-full-cmd {
-  margin: 4px 0 6px;
-  padding: 7px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.55;
-  color: var(--text-primary);
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 160px;
-  overflow-y: auto;
-}
-.trace-step-meta {
+.trace-step-row {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 2px 8px 2px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  text-align: left;
+  transition: background var(--duration-fast), border-color var(--duration-fast), color var(--duration-fast);
+}
+.trace-step-row.clickable {
+  cursor: pointer;
+}
+.trace-step-row.clickable:hover {
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+.trace-step.is-expanded > .trace-step-row {
+  width: 100%;
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+.trace-step-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  opacity: 0.82;
+}
+.trace-step-icon.error {
+  color: var(--status-danger);
+  opacity: 0.9;
+}
+.trace-step-verb {
   flex-shrink: 0;
   white-space: nowrap;
-  margin-top: 1px;
 }
-.trace-step-duration {
+.trace-target-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 260px;
+  padding: 0 6px;
+  height: 19px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.trace-step.is-expanded .trace-target-pill {
+  background: var(--bg-canvas);
+}
+.trace-target-cmd {
+  min-width: 0;
+  max-width: 360px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.trace-shield-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+.trace-exit-note {
+  font-size: 11.5px;
+  color: var(--status-danger);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.trace-step-dur {
   font-size: 11px;
   color: var(--text-muted);
+  opacity: 0.72;
   white-space: nowrap;
+  flex-shrink: 0;
+}
+.trace-step-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  opacity: 0.65;
+  transition: transform 200ms var(--ease-out), opacity var(--duration-fast);
+}
+.trace-step-row:hover .trace-step-chevron,
+.trace-step.is-expanded .trace-step-chevron {
+  opacity: 1;
+}
+.trace-step-chevron.open {
+  transform: rotate(90deg);
+}
+
+/* Smooth Zero-Hitch Collapsible Detail Panel for Each Thought / Tool Step */
+.trace-step-body-shell {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 240ms var(--ease-decel),
+    opacity 180ms var(--ease-out);
+}
+.trace-step.is-expanded > .trace-step-body-shell {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.trace-step-body-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.trace-step-body-pad {
+  padding: 4px 0 6px;
+}
+.trace-reasoning-card {
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 60%, var(--bg-canvas));
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow-y: auto;
+  user-select: text;
+}
+.trace-tool-card {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 70%, var(--bg-canvas));
+  overflow: hidden;
+}
+.trace-tool-cmd-bar {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 11px;
+  background: var(--bg-surface);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.trace-cmd-prompt {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  user-select: none;
+}
+.trace-cmd-code {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11.5px;
+  line-height: 1.5;
+  background: transparent;
+  padding: 0;
+  border: none;
+  user-select: text;
+}
+.trace-tool-output {
+  margin: 0;
+  padding: 8px 11px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+  user-select: text;
+}
+.trace-tool-output:first-child {
+  border-top: none;
+}
+.trace-tool-output.error {
+  color: var(--status-danger);
+  background: color-mix(in srgb, var(--status-danger) 4%, transparent);
+}
+.trace-tool-artifacts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 11px 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.trace-working-foot {
+  padding: 3px 6px 1px;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 .tool-row {
   display: flex;

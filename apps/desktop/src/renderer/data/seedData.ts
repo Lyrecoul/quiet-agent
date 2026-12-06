@@ -12,14 +12,40 @@ import {
 
 export interface TraceStepItem {
   id: string;
+  kind?: 'reasoning' | 'tool';
+  toolName?: string;
+  targetLabel?: string;
   label: string;
   detail?: string;
   fullCommand?: string;
   status: 'running' | 'done' | 'error';
+  durationMs?: number;
   durationLabel?: string;
   sandboxed?: boolean;
   sandboxBackend?: SandboxBackend;
   filePills?: { label: string; artifactId: string }[];
+}
+
+export function formatCompactDuration(ms?: number): string | undefined {
+  if (!ms || ms <= 0) return undefined;
+  if (ms < 1000) return `${Math.max(0.1, Number((ms / 1000).toFixed(1)))}s`;
+  if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
+  const mins = Math.floor(ms / 60_000);
+  const secs = Math.round((ms % 60_000) / 1000);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+export function summarizeTraceSteps(steps: readonly TraceStepItem[]): string {
+  if (steps.length === 0) return '已完成思考';
+  const totalMs = steps.reduce((sum, st) => sum + (st.durationMs ?? 0), 0);
+  const dur = formatCompactDuration(totalMs);
+  const toolCount = steps.filter(
+    (st) => st.kind !== 'reasoning' && st.label !== '思考过程' && st.label !== '推理过程'
+  ).length;
+  if (toolCount === 0) {
+    return dur ? `已思考 ${dur}` : '已完成思考';
+  }
+  return dur ? `已完成 ${steps.length} 步 · 耗时 ${dur}` : `已完成 ${steps.length} 步`;
 }
 
 export interface ApprovalItemState {
@@ -178,13 +204,15 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         ...(current.traceSteps ?? []),
         {
           id: item.id,
+          kind: 'reasoning',
           label: '思考过程',
           detail: item.text,
           status: 'done',
-          durationLabel: item.durationMs ? `${(item.durationMs / 1000).toFixed(2)}s` : undefined,
+          durationMs: item.durationMs,
+          durationLabel: formatCompactDuration(item.durationMs),
         },
       ];
-      current.traceSummary = '已完成思考';
+      current.traceSummary = summarizeTraceSteps(current.traceSteps);
       current.traceOpen = false;
     } else if (item.type === 'tool_call') {
       const parsedArgs = parseArgsSafe(item.argumentsJson);
@@ -192,6 +220,16 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         item.toolName === 'run_command' && typeof parsedArgs.command === 'string'
           ? parsedArgs.command.trim()
           : undefined;
+      const targetLabel =
+        item.toolName === 'run_command'
+          ? fullCommand
+          : typeof parsedArgs.path === 'string'
+            ? parsedArgs.path
+            : typeof parsedArgs.pattern === 'string'
+              ? parsedArgs.pattern
+              : typeof parsedArgs.query === 'string'
+                ? parsedArgs.query
+                : undefined;
       let stepLabel = item.summaryLabel ?? `调用工具 ${item.toolName}`;
       // Retroactively add ellipsis for legacy saved records truncated without `…`
       if (
@@ -206,10 +244,14 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         ...(current.traceSteps ?? []),
         {
           id: item.callId,
+          kind: 'tool',
+          toolName: item.toolName,
+          targetLabel,
           label: stepLabel,
           fullCommand,
           status: item.status === 'failed' || item.status === 'rejected' ? 'error' : 'done',
-          durationLabel: item.durationMs ? `${(item.durationMs / 1000).toFixed(2)}s` : undefined,
+          durationMs: item.durationMs,
+          durationLabel: formatCompactDuration(item.durationMs),
           sandboxed: item.sandboxed,
           sandboxBackend: item.sandboxBackend,
           filePills: item.artifactId ? [{ label: item.artifactId, artifactId: item.artifactId }] : undefined,
@@ -252,11 +294,19 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         ];
       }
 
-      const toolCount = current.traceSteps.filter(
-        (s) => s.label !== '思考过程' && s.label !== '推理过程'
-      ).length;
-      current.traceSummary = toolCount > 0 ? `已完成思考 · 调用 ${toolCount} 项工具` : '已完成思考';
+      current.traceSummary = summarizeTraceSteps(current.traceSteps);
       current.traceOpen = false;
+    } else if (item.type === 'tool_result') {
+      // Attach persisted tool output onto the matching trace step so historical rows are expandable
+      const steps = current.traceSteps ?? [];
+      const targetStep = steps.find((st) => st.id === item.callId);
+      if (targetStep && !targetStep.detail && item.outputText) {
+        targetStep.detail =
+          item.outputText.length > 2400
+            ? `${item.outputText.slice(0, 2400)}\n…（输出已截断）`
+            : item.outputText;
+        if (item.isError) targetStep.status = 'error';
+      }
     } else if (item.type === 'assistant_message' && item.text) {
       const existing = current.streamChunks ?? [];
       if (existing.length > 0) {
