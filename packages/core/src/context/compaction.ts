@@ -45,8 +45,21 @@ export function estimateTextTokens(text: string): number {
  */
 export function estimateItemTokens(item: ConversationItem): number {
   switch (item.type) {
-    case 'user_message':
-      return estimateTextTokens(item.text) + 6;
+    case 'user_message': {
+      let total = estimateTextTokens(item.text) + 6;
+      if (item.attachments && item.attachments.length > 0) {
+        for (const att of item.attachments) {
+          if (att.textContent) {
+            total += estimateTextTokens(att.textContent) + 18;
+          } else if (att.imageDataUrl || att.kind === 'image') {
+            total += Math.max(800, att.estimatedTokens || 1_100);
+          } else {
+            total += 40;
+          }
+        }
+      }
+      return total;
+    }
     case 'assistant_message':
       return estimateTextTokens(item.text) + 6;
     case 'tool_call':
@@ -263,9 +276,20 @@ export function formatItemsForCompactionPrompt(
       case 'compaction':
         lines.push(`### [既有上下文摘要]\n${clipText(item.summaryText, 4000)}`);
         break;
-      case 'user_message':
-        lines.push(`### 用户\n${clipText(item.text, 3000)}`);
+      case 'user_message': {
+        const attNotes =
+          item.attachments && item.attachments.length > 0
+            ? `\n[附件: ${item.attachments
+                .map((a) =>
+                  a.textContent
+                    ? `${a.name} (${clipText(a.textContent, 800)})`
+                    : `${a.name} (${a.mimeType})`
+                )
+                .join('; ')}]`
+            : '';
+        lines.push(`### 用户\n${clipText(item.text, 3000)}${attNotes}`);
         break;
+      }
       case 'assistant_message':
         if (item.text.trim()) {
           lines.push(`### 助手\n${clipText(item.text, 3500)}`);

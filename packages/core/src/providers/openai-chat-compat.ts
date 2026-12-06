@@ -10,6 +10,7 @@ import {
   type ResolvedCredentials,
 } from './adapter.js';
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
+import { buildUserMessageTextWithAttachments, getImageAttachments } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
 
 const DEFAULT_COMPAT_BASE = 'https://api.deepseek.com/v1';
@@ -22,7 +23,8 @@ const DEFAULT_COMPAT_BASE = 'https://api.deepseek.com/v1';
  */
 export function buildChatCompatMessages(
   systemPrompt: string,
-  items: readonly ConversationItem[]
+  items: readonly ConversationItem[],
+  supportsVision = true
 ): Array<Record<string, unknown>> {
   const sanitized = sanitizeItemsForProtocol(items, 'openai-chat-compat');
   const messages: Array<Record<string, unknown>> = [{ role: 'system', content: systemPrompt }];
@@ -55,10 +57,26 @@ export function buildChatCompatMessages(
 
   for (const item of sanitized) {
     switch (item.type) {
-      case 'user_message':
+      case 'user_message': {
         flushAssistant();
-        messages.push({ role: 'user', content: item.text });
+        const combinedText = buildUserMessageTextWithAttachments(item, supportsVision);
+        const images = supportsVision ? getImageAttachments(item.attachments) : [];
+        if (images.length > 0) {
+          const parts: Array<Record<string, unknown>> = [];
+          if (combinedText) {
+            parts.push({ type: 'text', text: combinedText });
+          }
+          for (const img of images) {
+            if (img.imageDataUrl) {
+              parts.push({ type: 'image_url', image_url: { url: img.imageDataUrl } });
+            }
+          }
+          messages.push({ role: 'user', content: parts });
+        } else {
+          messages.push({ role: 'user', content: combinedText });
+        }
         break;
+      }
       case 'reasoning': {
         const text =
           item.providerOpaque?.protocol === 'openai-chat-compat'
@@ -213,7 +231,11 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
 
     const payload: Record<string, unknown> = {
       model: model.id,
-      messages: buildChatCompatMessages(request.systemPrompt, request.items),
+      messages: buildChatCompatMessages(
+        request.systemPrompt,
+        request.items,
+        model.capabilities.vision
+      ),
       stream: true,
       stream_options: { include_usage: true },
     };

@@ -137,6 +137,14 @@
   animation: chipCurtainFlip 240ms cubic-bezier(0.32, 0.08, 0.58, 1) forwards;
   pointer-events: none;
 }
+.attach-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  object-fit: cover;
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
 .attach-badge {
   padding: 1px 5px;
   border-radius: 4px;

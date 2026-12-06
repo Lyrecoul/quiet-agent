@@ -12,6 +12,7 @@ import {
   type ResolvedCredentials,
 } from './adapter.js';
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
+import { buildUserMessageTextWithAttachments, getImageAttachments } from './attachments.js';
 
 const DEFAULT_OPENAI_BASE = 'https://api.openai.com/v1';
 
@@ -23,19 +24,28 @@ function mapEffortToOpenAI(effort: ThinkingEffort | null): string | undefined {
   return effort; // low | medium | high | xhigh
 }
 
-function buildResponsesInput(items: readonly ConversationItem[]): unknown[] {
+function buildResponsesInput(items: readonly ConversationItem[], supportsVision = true): unknown[] {
   const sanitized = sanitizeItemsForProtocol(items, 'openai-responses');
   const input: unknown[] = [];
 
   for (const item of sanitized) {
     switch (item.type) {
-      case 'user_message':
+      case 'user_message': {
+        const combinedText = buildUserMessageTextWithAttachments(item, supportsVision);
+        const images = supportsVision ? getImageAttachments(item.attachments) : [];
+        const content: unknown[] = [{ type: 'input_text', text: combinedText }];
+        for (const img of images) {
+          if (img.imageDataUrl) {
+            content.push({ type: 'input_image', image_url: img.imageDataUrl });
+          }
+        }
         input.push({
           type: 'message',
           role: 'user',
-          content: [{ type: 'input_text', text: item.text }],
+          content,
         });
         break;
+      }
       case 'assistant_message':
         input.push({
           type: 'message',
@@ -228,7 +238,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     const payload: Record<string, unknown> = {
       model: model.id,
       instructions: request.systemPrompt,
-      input: buildResponsesInput(request.items),
+      input: buildResponsesInput(request.items, model.capabilities.vision),
       stream: true,
       store: false,
       include: ['reasoning.encrypted_content'],

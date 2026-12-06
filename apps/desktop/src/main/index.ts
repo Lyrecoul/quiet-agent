@@ -426,6 +426,7 @@ function registerIpcHandlers(): void {
       type: 'user_message',
       text: input.prompt,
       attachmentIds: input.attachmentIds,
+      attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
     };
     storage.appendConversationItem(input.conversationId, userItem);
 

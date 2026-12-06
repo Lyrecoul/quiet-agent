@@ -493,13 +493,232 @@
   font-size: var(--text-sm);
   color: var(--text-shell);
   cursor: pointer;
-  transition: background var(--duration-fast), color var(--duration-fast);
+  transition:
+    padding-left 240ms var(--ease-decel),
+    background 180ms var(--ease-out),
+    border-radius 180ms var(--ease-out),
+    color var(--duration-fast);
 }
 .conv-item:not(.active):hover { background: var(--bg-shell-hover); }
 .conv-item.active {
   background: transparent;
   color: var(--text-primary);
   font-weight: 500;
+}
+.sidebar.multi-select-mode .conv-active-pill {
+  opacity: 0;
+}
+.sidebar.multi-select-mode .conv-item {
+  padding-left: 10px;
+}
+.sidebar.multi-select-mode .conv-item.is-selected {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+/* Merge adjacent selected rows into one continuous rounded block */
+.sidebar.multi-select-mode .conv-item.is-selected + .conv-item.is-selected {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.sidebar.multi-select-mode .conv-item.is-selected:has(+ .conv-item.is-selected) {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.sidebar.multi-select-mode .conv-item:hover .conv-meta-rest {
+  display: inline-flex;
+}
+.sidebar.multi-select-mode .conv-item:hover .conv-hover-actions {
+  display: none;
+}
+.sidebar.multi-select-mode .conv-item:hover .conv-title {
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+.conv-select-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0;
+  margin-right: -6px;
+  opacity: 0;
+  transform: scale(0.65);
+  overflow: hidden;
+  flex-shrink: 0;
+  pointer-events: none;
+  transition:
+    width 240ms var(--ease-decel),
+    margin-right 240ms var(--ease-decel),
+    opacity 180ms var(--ease-out),
+    transform 240ms var(--ease-decel);
+}
+.conv-select-slot.visible {
+  width: 15px;
+  margin-right: 0;
+  opacity: 1;
+  transform: scale(1);
+}
+.conv-select-box {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-canvas);
+  color: var(--accent-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background var(--duration-fast), border-color var(--duration-fast), transform 140ms var(--ease-out);
+}
+.conv-select-box.checked,
+.conv-select-box.partial {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.ws-group-select-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-xs);
+  transition: background var(--duration-fast);
+}
+.ws-group-select-btn:hover {
+  background: var(--bg-shell-active);
+}
+
+/* Zero-Hitch Pure CSS Grid Sidebar Batch Action Bar */
+.sidebar-batch-shell {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    grid-template-rows 280ms var(--ease-decel),
+    opacity 200ms var(--ease-out);
+}
+.sidebar-batch-shell.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+.sidebar-batch-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.sidebar-batch-pad {
+  padding: 4px 2px 6px;
+}
+.sidebar-batch-bar {
+  padding: 8px 9px;
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transform: translateY(8px);
+  transition: transform 280ms var(--ease-decel);
+}
+.sidebar-batch-shell.open .sidebar-batch-bar {
+  transform: translateY(0);
+}
+.sidebar-batch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.sidebar-batch-count strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.sidebar-batch-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sidebar-batch-link {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  transition: color var(--duration-fast);
+}
+.sidebar-batch-link:hover {
+  color: var(--accent);
+}
+.sidebar-batch-actions {
+  display: grid;
+  grid-template-columns: 0px 1fr;
+  gap: 0px;
+  align-items: center;
+  transition:
+    grid-template-columns 250ms var(--ease-decel),
+    gap 250ms var(--ease-decel);
+}
+.sidebar-batch-actions.confirming {
+  grid-template-columns: 54px 1fr;
+  gap: 6px;
+}
+.sidebar-batch-cancel-cell {
+  overflow: hidden;
+  min-width: 0;
+  opacity: 0;
+  transition: opacity 180ms var(--ease-out);
+}
+.sidebar-batch-actions.confirming .sidebar-batch-cancel-cell {
+  opacity: 1;
+}
+.sidebar-batch-btn {
+  width: 100%;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background 180ms var(--ease-out), color 180ms var(--ease-out), border-color 180ms var(--ease-out);
+}
+.sidebar-batch-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.sidebar-batch-btn.secondary {
+  padding: 0 8px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+.sidebar-batch-btn.secondary:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+.sidebar-batch-btn.danger {
+  color: var(--status-danger);
+  background: color-mix(in srgb, var(--status-danger) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-danger) 24%, transparent);
+}
+.sidebar-batch-btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-danger) 16%, transparent);
+  border-color: color-mix(in srgb, var(--status-danger) 40%, transparent);
+}
+.sidebar-batch-btn.danger-solid {
+  background: var(--status-danger);
+  color: var(--accent-fg);
+  border: 1px solid transparent;
+}
+.sidebar-batch-btn.danger-solid:hover {
+  filter: brightness(1.06);
 }
 .conv-title {
   flex: 1;

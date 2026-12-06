@@ -10,6 +10,11 @@ import {
   type ResolvedCredentials,
 } from './adapter.js';
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
+import {
+  buildUserMessageTextWithAttachments,
+  getImageAttachments,
+  parseImageDataUrl,
+} from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
 
 const DEFAULT_GEMINI_BASE = 'https://generativelanguage.googleapis.com';
@@ -50,7 +55,10 @@ function mapEffortToGeminiBudget(effort: ThinkingEffort | null): number {
   }
 }
 
-export function buildGeminiContents(items: readonly ConversationItem[]): Array<{ role: 'user' | 'model'; parts: unknown[] }> {
+export function buildGeminiContents(
+  items: readonly ConversationItem[],
+  supportsVision = true
+): Array<{ role: 'user' | 'model'; parts: unknown[] }> {
   const sanitized = sanitizeItemsForProtocol(items, 'google-gemini');
   const contents: Array<{ role: 'user' | 'model'; parts: unknown[] }> = [];
 
@@ -65,9 +73,26 @@ export function buildGeminiContents(items: readonly ConversationItem[]): Array<{
 
   for (const item of sanitized) {
     switch (item.type) {
-      case 'user_message':
-        pushPart('user', { text: item.text });
+      case 'user_message': {
+        const combinedText = buildUserMessageTextWithAttachments(item, supportsVision);
+        const images = supportsVision ? getImageAttachments(item.attachments) : [];
+        if (combinedText) {
+          pushPart('user', { text: combinedText });
+        }
+        for (const img of images) {
+          if (!img.imageDataUrl) continue;
+          const parsed = parseImageDataUrl(img.imageDataUrl);
+          if (parsed) {
+            pushPart('user', {
+              inlineData: {
+                mimeType: parsed.mimeType,
+                data: parsed.base64,
+              },
+            });
+          }
+        }
         break;
+      }
       case 'assistant_message':
         if (item.text) pushPart('model', { text: item.text });
         break;
@@ -254,7 +279,7 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
 
     const body: Record<string, unknown> = {
       systemInstruction: { parts: [{ text: request.systemPrompt }] },
-      contents: buildGeminiContents(request.items),
+      contents: buildGeminiContents(request.items, model.capabilities.vision),
       generationConfig,
     };
 

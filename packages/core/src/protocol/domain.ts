@@ -53,13 +53,22 @@ export interface ArtifactDoc {
   updatedAt: string;
 }
 
+export type AttachmentKind = 'text' | 'image' | 'binary';
+
 export interface AttachmentItem {
   id: string;
   name: string;
   mimeType: string;
   extLabel: string;
   sizeBytes: number;
+  kind?: AttachmentKind;
   localPath?: string;
+  /** UTF-8 decoded content for text/code/markdown/json/csv/log attachments. */
+  textContent?: string;
+  /** Base64 Data URL (`data:image/...;base64,...`) for multimodal image attachments. */
+  imageDataUrl?: string;
+  /** True when `textContent` was capped due to size limits. */
+  truncated?: boolean;
   estimatedTokens: number;
 }
 

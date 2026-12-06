@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowDown,
@@ -17,6 +17,7 @@ import {
 import { DEFAULT_SANDBOX_POLICY } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useOfficeCaret } from '../hooks/useOfficeCaret';
+import { formatAttachmentSize, readFileAsAttachment } from '../utils/attachments';
 import { ModelSelector } from './ModelSelector';
 import { PermissionSelector } from './PermissionSelector';
 import { ContextHoverCard, ContextMeterTrigger } from './ContextMeter';
@@ -319,32 +320,53 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
     }
   };
 
-  const ingestFiles = (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    Array.from(files).forEach((file) => {
-      const ext = file.name.includes('.') ? file.name.split('.').pop()!.toUpperCase().slice(0, 4) : 'FILE';
-      addAttachment({
-        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        extLabel: ext,
-        sizeBytes: file.size,
-        estimatedTokens: Math.max(800, Math.round(file.size / 18)),
-      });
-    });
-  };
+  const ingestFiles = useCallback(
+    async (files: FileList | File[] | null) => {
+      if (!files || files.length === 0) return;
+      const list = Array.from(files);
+      const state = useAppStore.getState();
+      const activeModel = state.models.find((m) => m.id === state.settings.activeModelId);
+      let warnedNoVision = false;
+      let warnedBinary = false;
+
+      for (const file of list) {
+        try {
+          const att = await readFileAsAttachment(file);
+          addAttachment(att);
+          if (att.kind === 'image' && activeModel && !activeModel.capabilities.vision && !warnedNoVision) {
+            warnedNoVision = true;
+            showToast(`当前模型「${activeModel.displayName}」未标注视觉能力，建议切换支持视觉的模型`);
+          } else if (att.kind === 'binary' && !warnedBinary) {
+            warnedBinary = true;
+            showToast(`「${att.name}」为二进制文件，暂不支持直接提取正文`);
+          }
+        } catch {
+          showToast(`读取附件「${file.name}」失败`);
+        }
+      }
+    },
+    [addAttachment, showToast]
+  );
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
-    ingestFiles(e.target.files);
+    void ingestFiles(e.target.files);
     e.target.value = '';
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
-    ingestFiles(e.dataTransfer.files);
+    void ingestFiles(e.dataTransfer.files);
   };
 
-  const canSend = Boolean(draft.trim()) && !runningId;
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedFiles = e.clipboardData?.files;
+    if (pastedFiles && pastedFiles.length > 0) {
+      e.preventDefault();
+      void ingestFiles(pastedFiles);
+    }
+  };
+
+  const canSend = Boolean(draft.trim() || attachments.length > 0) && !runningId;
 
   return (
     <div className={`composer-dock${centered ? ' centered-empty' : ''}`} id="composerDock">
@@ -424,8 +446,13 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                     ease: [0.22, 1, 0.36, 1],
                   }}
                   className="attach-chip"
+                  title={`${att.name} · ${formatAttachmentSize(att.sizeBytes)}${att.truncated ? '（已截断）' : ''}`}
                 >
-                  <span className={getExtBadgeClass(att.extLabel)}>{att.extLabel}</span>
+                  {att.imageDataUrl ? (
+                    <img src={att.imageDataUrl} alt={att.name} className="attach-thumb" />
+                  ) : (
+                    <span className={getExtBadgeClass(att.extLabel)}>{att.extLabel}</span>
+                  )}
                   <span className="truncate">{att.name}</span>
                   <button
                     type="button"
@@ -450,6 +477,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
               rows={1}
               defaultValue={draft}
               placeholder="输入任何内容，@ 引用文件或工作区，/ 唤起快捷指令…"
+              onPaste={handlePaste}
               onCompositionStart={() => {
                 isComposingRef.current = true;
               }}
@@ -514,7 +542,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
             <button
               type="button"
               className="canvas-icon-btn"
-              title="添加本地文件附件（也支持直接拖拽到输入岛）"
+              title="添加本地文件或图片（支持拖拽与 Ctrl+V 粘贴截图）"
               onClick={() => fileInputRef.current?.click()}
             >
               <Plus size={16} strokeWidth={1.6} />

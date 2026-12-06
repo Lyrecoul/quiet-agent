@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Check,
@@ -7,7 +7,9 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  ListChecks,
   ListFilter,
+  Minus,
   MoreVertical,
   PanelLeft,
   Pin,
@@ -15,6 +17,7 @@ import {
   Search,
   Settings,
   StopCircle,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
@@ -62,6 +65,7 @@ export function Sidebar() {
   const updateProject = useAppStore((s) => s.updateProject);
   const renameConversation = useAppStore((s) => s.renameConversation);
   const togglePinConversation = useAppStore((s) => s.togglePinConversation);
+  const deleteConversations = useAppStore((s) => s.deleteConversations);
   const stopGeneration = useAppStore((s) => s.stopGeneration);
   const openSettings = useAppStore((s) => s.openSettings);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
@@ -74,6 +78,10 @@ export function Sidebar() {
   const [newFolderPath, setNewFolderPath] = useState<string | undefined>(undefined);
   const [renameDraft, setRenameDraft] = useState('');
   const [hoverCard, setHoverCard] = useState<HoverCardState | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedConvIds, setSelectedConvIds] = useState<string[]>([]);
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const lastSelectedIdRef = useRef<string | null>(null);
 
   const projectListRef = useRef<HTMLDivElement | null>(null);
   const newFolderInputRef = useRef<HTMLInputElement | null>(null);
@@ -189,6 +197,116 @@ export function Sidebar() {
     setFilterMode((cur) => (cur === 'all' ? 'pinned' : cur === 'pinned' ? 'working' : 'all'));
   };
 
+  // Ordered visible conversation IDs across expanded folders (for Shift+Click range selection & Select All)
+  const visibleOrderedConvIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const proj of projects) {
+      const projConvs = conversations
+        .filter((c) => c.projectId === proj.id && !c.archived)
+        .filter((c) => {
+          if (filterMode === 'pinned') return c.pinned;
+          if (filterMode === 'working') return c.id === runningConvId;
+          return true;
+        })
+        .sort((a, b) => {
+          const pinDiff = Number(b.pinned) - Number(a.pinned);
+          if (pinDiff !== 0) return pinDiff;
+          return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+        });
+      for (const c of projConvs) ids.push(c.id);
+    }
+    return ids;
+  }, [projects, conversations, filterMode, runningConvId]);
+
+  const selectedSet = useMemo(() => new Set(selectedConvIds), [selectedConvIds]);
+
+  const exitSelectMode = useCallback(() => {
+    setSelectMode(false);
+    setSelectedConvIds([]);
+    setConfirmBatchDelete(false);
+    lastSelectedIdRef.current = null;
+  }, []);
+
+  const toggleSelectMode = () => {
+    clearHoverCard();
+    if (selectMode) {
+      exitSelectMode();
+    } else {
+      setCreatingFolder(false);
+      setSidebarRenameTarget(null);
+      setSelectMode(true);
+      setSelectedConvIds([]);
+      setConfirmBatchDelete(false);
+      lastSelectedIdRef.current = null;
+    }
+  };
+
+  const toggleConvSelection = (convId: string, shiftKey = false) => {
+    setConfirmBatchDelete(false);
+    if (shiftKey && lastSelectedIdRef.current) {
+      const a = visibleOrderedConvIds.indexOf(lastSelectedIdRef.current);
+      const b = visibleOrderedConvIds.indexOf(convId);
+      if (a !== -1 && b !== -1) {
+        const [start, end] = a < b ? [a, b] : [b, a];
+        const rangeIds = visibleOrderedConvIds.slice(start, end + 1);
+        setSelectedConvIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+        lastSelectedIdRef.current = convId;
+        return;
+      }
+    }
+    setSelectedConvIds((prev) =>
+      prev.includes(convId) ? prev.filter((id) => id !== convId) : [...prev, convId]
+    );
+    lastSelectedIdRef.current = convId;
+  };
+
+  const toggleProjectGroupSelection = (groupConvIds: string[]) => {
+    if (groupConvIds.length === 0) return;
+    setConfirmBatchDelete(false);
+    setSelectedConvIds((prev) => {
+      const prevSet = new Set(prev);
+      const allSelected = groupConvIds.every((id) => prevSet.has(id));
+      if (allSelected) {
+        const removeSet = new Set(groupConvIds);
+        return prev.filter((id) => !removeSet.has(id));
+      }
+      return Array.from(new Set([...prev, ...groupConvIds]));
+    });
+  };
+
+  const handleBatchDeleteConfirm = () => {
+    if (selectedConvIds.length === 0) return;
+    deleteConversations(selectedConvIds);
+    exitSelectMode();
+  };
+
+  // Drop deleted IDs if conversations change externally, and exit select mode on Escape / sidebar collapse
+  useEffect(() => {
+    if (!selectMode) return;
+    const valid = new Set(conversations.filter((c) => !c.archived).map((c) => c.id));
+    setSelectedConvIds((prev) => {
+      const filtered = prev.filter((id) => valid.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [conversations, selectMode]);
+
+  useEffect(() => {
+    if (sidebarCollapsed && selectMode) {
+      exitSelectMode();
+    }
+  }, [sidebarCollapsed, selectMode, exitSelectMode]);
+
+  useEffect(() => {
+    if (!selectMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        exitSelectMode();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectMode, exitSelectMode]);
+
   const formatExactTime = (iso: string) => {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return '';
@@ -207,7 +325,10 @@ export function Sidebar() {
   };
 
   return (
-    <aside className={`sidebar${sidebarCollapsed ? ' collapsed' : ''}`} id="sidebar">
+    <aside
+      className={`sidebar${sidebarCollapsed ? ' collapsed' : ''}${selectMode ? ' multi-select-mode' : ''}`}
+      id="sidebar"
+    >
       <div className="sidebar-header">
         <div className="brand-mark">
           <div
@@ -282,6 +403,15 @@ export function Sidebar() {
         <div className="section-heading-actions">
           <button
             type="button"
+            className={`icon-btn${selectMode ? ' active-tint' : ''}`}
+            style={{ width: 22, height: 22 }}
+            title={selectMode ? '退出多选模式 (Esc)' : '多选会话（支持批量删除 · 也可用 Ctrl+点击）'}
+            onClick={toggleSelectMode}
+          >
+            <ListChecks size={13.5} strokeWidth={1.6} />
+          </button>
+          <button
+            type="button"
             className={`icon-btn${filterMode !== 'all' ? ' active-tint' : ''}`}
             style={{ width: 22, height: 22 }}
             title={`筛选会话（当前：${FILTER_LABELS[filterMode]}）`}
@@ -295,6 +425,7 @@ export function Sidebar() {
             style={{ width: 22, height: 22 }}
             title="新建文件夹 / 工作区"
             onClick={() => {
+              if (selectMode) exitSelectMode();
               setCreatingFolder((v) => !v);
               setNewFolderName('');
               setNewFolderPath(undefined);
@@ -426,36 +557,69 @@ export function Sidebar() {
                 </div>
                 {!isRenamingProject && (
                   <div className="project-header-right">
-                    <div className="project-hover-actions" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="ws-row-action"
-                        title="文件夹选项"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          clearHoverCard();
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          openContextMenu(rect.left, rect.bottom + 4, null, proj.name, proj.id);
-                        }}
-                      >
-                        <MoreVertical size={13} strokeWidth={1.6} />
-                      </button>
-                      <button
-                        type="button"
-                        className="ws-row-action"
-                        title={`在「${proj.name}」中新建对话`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          startNewConversationInProject(proj.id);
-                        }}
-                      >
-                        <Plus size={13.5} strokeWidth={1.7} />
-                      </button>
-                    </div>
-                    <span className="project-rest-meta">
-                      <span className="project-active-dot" aria-hidden="true" />
-                      <ChevronDown className="project-chevron" size={12} strokeWidth={1.8} />
-                    </span>
+                    {selectMode ? (
+                      projConvs.length > 0 && (() => {
+                        const groupIds = projConvs.map((c) => c.id);
+                        const selectedInGroup = groupIds.filter((id) => selectedSet.has(id)).length;
+                        const allInGroup = selectedInGroup === groupIds.length;
+                        const partialInGroup = selectedInGroup > 0 && !allInGroup;
+                        return (
+                          <button
+                            type="button"
+                            className={`ws-group-select-btn${allInGroup || partialInGroup ? ' active' : ''}`}
+                            title={allInGroup ? `取消全选「${proj.name}」` : `全选「${proj.name}」中的会话`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleProjectGroupSelection(groupIds);
+                            }}
+                          >
+                            <span
+                              className={`conv-select-box${allInGroup ? ' checked' : partialInGroup ? ' partial' : ''}`}
+                              aria-hidden="true"
+                            >
+                              {allInGroup ? (
+                                <Check size={10} strokeWidth={2.8} />
+                              ) : partialInGroup ? (
+                                <Minus size={10} strokeWidth={2.8} />
+                              ) : null}
+                            </span>
+                          </button>
+                        );
+                      })()
+                    ) : (
+                      <>
+                        <div className="project-hover-actions" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="ws-row-action"
+                            title="文件夹选项"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              clearHoverCard();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              openContextMenu(rect.left, rect.bottom + 4, null, proj.name, proj.id);
+                            }}
+                          >
+                            <MoreVertical size={13} strokeWidth={1.6} />
+                          </button>
+                          <button
+                            type="button"
+                            className="ws-row-action"
+                            title={`在「${proj.name}」中新建对话`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              startNewConversationInProject(proj.id);
+                            }}
+                          >
+                            <Plus size={13.5} strokeWidth={1.7} />
+                          </button>
+                        </div>
+                        <span className="project-rest-meta">
+                          <span className="project-active-dot" aria-hidden="true" />
+                          <ChevronDown className="project-chevron" size={12} strokeWidth={1.8} />
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -468,25 +632,41 @@ export function Sidebar() {
                       {projConvs.map((conv) => {
                         const isRunning = runningConvId === conv.id;
                         const isAwaitingApproval = pendingApprovalConvId === conv.id;
+                        const isSelected = selectMode && selectedSet.has(conv.id);
                         const isRenamingConv =
                           sidebarRenameTarget?.kind === 'conv' && sidebarRenameTarget.id === conv.id;
                         return (
                           <div
                             key={conv.id}
                             className={`conv-item${conv.id === activeConvId ? ' active' : ''}${
-                              isRunning ? ' is-working' : ''
-                            }${isAwaitingApproval ? ' is-awaiting-approval' : ''}${
-                              conv.pinned ? ' is-pinned' : ''
-                            }`}
+                              isSelected ? ' is-selected' : ''
+                            }${isRunning ? ' is-working' : ''}${
+                              isAwaitingApproval ? ' is-awaiting-approval' : ''
+                            }${conv.pinned ? ' is-pinned' : ''}`}
                             data-conv={conv.id}
-                            onClick={() => {
-                              if (!isRenamingConv) {
-                                clearHoverCard();
-                                selectConversation(conv.id);
+                            onClick={(e) => {
+                              if (isRenamingConv) return;
+                              if (selectMode) {
+                                e.preventDefault();
+                                toggleConvSelection(conv.id, e.shiftKey);
+                                return;
                               }
+                              if (e.ctrlKey || e.metaKey) {
+                                e.preventDefault();
+                                clearHoverCard();
+                                setCreatingFolder(false);
+                                setSidebarRenameTarget(null);
+                                setSelectMode(true);
+                                setSelectedConvIds([conv.id]);
+                                setConfirmBatchDelete(false);
+                                lastSelectedIdRef.current = conv.id;
+                                return;
+                              }
+                              clearHoverCard();
+                              selectConversation(conv.id);
                             }}
                             onMouseEnter={(e) => {
-                              if (!sidebarCollapsed && !isRenamingConv) {
+                              if (!sidebarCollapsed && !isRenamingConv && !selectMode) {
                                 scheduleHoverCard(e.currentTarget, {
                                   convId: conv.id,
                                   title: conv.title,
@@ -500,6 +680,10 @@ export function Sidebar() {
                             }}
                             onMouseLeave={clearHoverCard}
                             onContextMenu={(e) => {
+                              if (selectMode) {
+                                e.preventDefault();
+                                return;
+                              }
                               e.preventDefault();
                               e.stopPropagation();
                               clearHoverCard();
@@ -527,6 +711,16 @@ export function Sidebar() {
                               />
                             ) : (
                               <>
+                                <span
+                                  className={`conv-select-slot${selectMode ? ' visible' : ''}`}
+                                  aria-hidden="true"
+                                >
+                                  <span
+                                    className={`conv-select-box${isSelected ? ' checked' : ''}`}
+                                  >
+                                    {isSelected && <Check size={10} strokeWidth={2.8} />}
+                                  </span>
+                                </span>
                                 <span className="conv-title truncate">{conv.title}</span>
 
                                 <div className="conv-meta-rest">
@@ -613,6 +807,90 @@ export function Sidebar() {
               {filterMode === 'pinned' ? '暂无已置顶会话' : '当前没有进行中的作业'}
             </div>
           )}
+      </div>
+
+      {/* Zero-Hitch Pure CSS Grid Batch Selection Bar (No native confirm dialogs) */}
+      <div
+        className={`sidebar-batch-shell${selectMode && !sidebarCollapsed ? ' open' : ''}`}
+        aria-hidden={!selectMode || sidebarCollapsed}
+      >
+        <div className="sidebar-batch-inner">
+          <div className="sidebar-batch-pad">
+            <div className="sidebar-batch-bar">
+              <div className="sidebar-batch-top">
+                <span className="sidebar-batch-count">
+                  已选 <strong>{selectedConvIds.length}</strong> 项
+                </span>
+                <div className="sidebar-batch-links">
+                  <button
+                    type="button"
+                    className="sidebar-batch-link"
+                    tabIndex={selectMode ? 0 : -1}
+                    onClick={() => {
+                      setConfirmBatchDelete(false);
+                      if (
+                        visibleOrderedConvIds.length > 0 &&
+                        selectedConvIds.length >= visibleOrderedConvIds.length
+                      ) {
+                        setSelectedConvIds([]);
+                      } else {
+                        setSelectedConvIds(visibleOrderedConvIds);
+                      }
+                    }}
+                  >
+                    {visibleOrderedConvIds.length > 0 &&
+                    selectedConvIds.length >= visibleOrderedConvIds.length
+                      ? '取消全选'
+                      : '全选'}
+                  </button>
+                  <button
+                    type="button"
+                    className="sidebar-batch-link"
+                    tabIndex={selectMode ? 0 : -1}
+                    onClick={exitSelectMode}
+                  >
+                    完成
+                  </button>
+                </div>
+              </div>
+
+              <div className={`sidebar-batch-actions${confirmBatchDelete ? ' confirming' : ''}`}>
+                <div className="sidebar-batch-cancel-cell">
+                  <button
+                    type="button"
+                    className="sidebar-batch-btn secondary"
+                    tabIndex={selectMode && confirmBatchDelete ? 0 : -1}
+                    onClick={() => setConfirmBatchDelete(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className={`sidebar-batch-btn ${confirmBatchDelete ? 'danger-solid' : 'danger'}`}
+                  tabIndex={selectMode ? 0 : -1}
+                  disabled={selectedConvIds.length === 0}
+                  onClick={() => {
+                    if (confirmBatchDelete) {
+                      handleBatchDeleteConfirm();
+                    } else {
+                      setConfirmBatchDelete(true);
+                    }
+                  }}
+                >
+                  <Trash2 size={12.5} strokeWidth={confirmBatchDelete ? 1.8 : 1.7} />
+                  <span>
+                    {confirmBatchDelete
+                      ? `确认删除 (${selectedConvIds.length})`
+                      : selectedConvIds.length > 0
+                        ? `删除所选 (${selectedConvIds.length})`
+                        : '请选择要删除的会话'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div className="sidebar-footer">

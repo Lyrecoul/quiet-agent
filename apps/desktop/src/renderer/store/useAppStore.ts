@@ -234,6 +234,7 @@ interface AppState {
   togglePinConversation: (convId: string) => void;
   archiveConversation: (convId: string) => void;
   deleteConversation: (convId: string) => void;
+  deleteConversations: (convIds: string[]) => void;
   setSidebarRenameTarget: (target: SidebarRenameTarget | null) => void;
 
   selectModel: (modelId: string, effort?: ThinkingEffort | null) => void;
@@ -824,15 +825,65 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   deleteConversation: (convId) => {
-    void window.quietAgent?.deleteConversation?.(convId);
+    get().deleteConversations([convId]);
+  },
+
+  deleteConversations: (convIds) => {
+    const uniqueIds = Array.from(new Set(convIds)).filter(Boolean);
+    if (uniqueIds.length === 0) return;
+    const idSet = new Set(uniqueIds);
+    const curState = get();
+
+    if (curState.runningConvId && idSet.has(curState.runningConvId)) {
+      void get().stopGeneration();
+    }
+
+    for (const id of uniqueIds) {
+      void window.quietAgent?.deleteConversation?.(id);
+    }
+
+    const activeDeleted = Boolean(curState.activeConvId && idSet.has(curState.activeConvId));
+    let nextActiveId: string | null = curState.activeConvId;
+
     set((s) => {
-      const next = s.conversations.filter((c) => c.id !== convId);
-      const nextActive =
-        s.activeConvId === convId
-          ? (next.find((c) => c.projectId === s.activeProjectId && !c.archived)?.id ?? null)
-          : s.activeConvId;
-      return { conversations: next, activeConvId: nextActive };
+      const nextConvs = s.conversations.filter((c) => !idSet.has(c.id));
+      const nextTurnsByConv = { ...s.turnsByConv };
+      const nextSessionRules = { ...s.sessionAllowRulesByConv };
+      for (const id of uniqueIds) {
+        delete nextTurnsByConv[id];
+        delete nextSessionRules[id];
+      }
+
+      nextActiveId = activeDeleted
+        ? (nextConvs.find((c) => c.projectId === s.activeProjectId && !c.archived)?.id ?? null)
+        : s.activeConvId;
+
+      return {
+        conversations: nextConvs,
+        turnsByConv: nextTurnsByConv,
+        sessionAllowRulesByConv: nextSessionRules,
+        activeConvId: nextActiveId,
+        loadingConvId: s.loadingConvId && idSet.has(s.loadingConvId) ? null : s.loadingConvId,
+        pendingApprovalConvId:
+          s.pendingApprovalConvId && idSet.has(s.pendingApprovalConvId)
+            ? null
+            : s.pendingApprovalConvId,
+        ...(nextActiveId === null
+          ? {
+              contextUsage: {
+                ...s.contextUsage,
+                systemAndToolsTokens: 0,
+                historyTokens: 0,
+                cacheHitRatio: 0,
+              },
+            }
+          : {}),
+      };
     });
+
+    if (activeDeleted && nextActiveId) {
+      get().selectConversation(nextActiveId);
+    }
   },
 
   selectModel: (modelId, effort) => {
@@ -1809,13 +1860,20 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   sendMessage: async (overridePrompt) => {
     const s = get();
-    const prompt = (overridePrompt ?? s.draft).trim();
-    if (!prompt || s.runningId) return;
+    const pendingAttachments = [...s.attachments];
+    const rawPrompt = (overridePrompt ?? s.draft).trim();
+    if ((!rawPrompt && pendingAttachments.length === 0) || s.runningId) return;
+    const prompt = rawPrompt;
+    const effectiveTitleSeed =
+      prompt ||
+      (pendingAttachments.length === 1
+        ? `附件：${pendingAttachments[0]!.name}`
+        : `附件（${pendingAttachments.length} 项）`);
 
     let convId = s.activeConvId;
     let newlyCreatedConv: Conversation | null = null;
     if (!convId) {
-      const title = prompt.slice(0, 18) + (prompt.length > 18 ? '…' : '');
+      const title = effectiveTitleSeed.slice(0, 18) + (effectiveTitleSeed.length > 18 ? '…' : '');
       if (window.quietAgent?.createConversation) {
         const created = await window.quietAgent.createConversation({
           projectId: s.activeProjectId,
@@ -1844,6 +1902,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const newTurn: ChatTurn = {
       id: turnId,
       userText: prompt,
+      attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
       timestamp: '刚刚',
       traceRunning: true,
       traceOpen: true,
@@ -1859,6 +1918,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     set((prev) => ({
       draft: '',
+      attachments: [],
+      contextUsage: {
+        ...prev.contextUsage,
+        attachmentsTokens: 0,
+      },
       activeConvId: convId,
       loadingConvId: null,
       turnsByConv: {
@@ -1876,7 +1940,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       const res = await window.quietAgent.startRun({
         conversationId: convId,
         prompt,
-        attachmentIds: s.attachments.map((a) => a.id),
+        attachmentIds: pendingAttachments.map((a) => a.id),
+        attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
         modelId: s.settings.activeModelId,
         thinkingEffort: s.settings.activeThinkingEffort,
         permissionPreset: s.settings.permissionPreset,
@@ -1939,8 +2004,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const targetIdx = convTurns.findIndex((t) => t.id === targetTurnId);
     if (targetIdx === -1) return;
     const targetTurn = convTurns[targetIdx]!;
+    const preservedAttachments = targetTurn.attachments ?? [];
     const nextPrompt = (overridePrompt ?? targetTurn.userText).trim();
-    if (!nextPrompt) return;
+    if (!nextPrompt && preservedAttachments.length === 0) return;
 
     // Roll back persisted backend history before this turn (removing its old reply & any later turns)
     if (window.quietAgent?.truncateConversationBeforeTurn) {
@@ -1951,6 +2017,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const resetTurn: ChatTurn = {
       id: freshLocalId,
       userText: nextPrompt,
+      attachments: preservedAttachments.length > 0 ? preservedAttachments : undefined,
       timestamp: '刚刚',
       traceRunning: true,
       traceOpen: true,
@@ -1979,7 +2046,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       const res = await window.quietAgent.startRun({
         conversationId: convId,
         prompt: nextPrompt,
-        attachmentIds: s.attachments.map((a) => a.id),
+        attachmentIds: preservedAttachments.map((a) => a.id),
+        attachments: preservedAttachments.length > 0 ? preservedAttachments : undefined,
         modelId: s.settings.activeModelId,
         thinkingEffort: s.settings.activeThinkingEffort,
         permissionPreset: s.settings.permissionPreset,

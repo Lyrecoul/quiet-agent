@@ -1,3 +1,4 @@
+import type { AttachmentItem } from './domain.js';
 import type { ProviderProtocol, SandboxBackend } from './models.js';
 import type { ToolRiskLevel } from '../tools/types.js';
 
@@ -41,6 +42,8 @@ export interface UserMessageItem extends BaseConversationItem {
   type: 'user_message';
   text: string;
   attachmentIds: string[];
+  /** Full attachment payloads persisted alongside the user message. */
+  attachments?: AttachmentItem[];
 }
 
 export interface ReasoningItem extends BaseConversationItem {

@@ -1,6 +1,7 @@
 import {
   DEFAULT_BUILTIN_PROVIDERS,
   type ApprovalDecision,
+  type AttachmentItem,
   type ConversationItem,
   type DecisionModelAssessment,
   type ProviderConfig,
@@ -78,6 +79,7 @@ export interface CompactionBannerState {
 export interface ChatTurn {
   id: string;
   userText: string;
+  attachments?: AttachmentItem[];
   timestamp: string;
   traceSummary?: string;
   traceRunning?: boolean;
@@ -156,6 +158,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
       current = {
         id: item.turnId,
         userText: item.text,
+        attachments: item.attachments && item.attachments.length > 0 ? item.attachments : undefined,
         timestamp: new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         traceSteps: [],
         approvals: [],

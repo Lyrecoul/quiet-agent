@@ -10,6 +10,11 @@ import {
   type ResolvedCredentials,
 } from './adapter.js';
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
+import {
+  buildUserMessageTextWithAttachments,
+  getImageAttachments,
+  parseImageDataUrl,
+} from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
 
 const DEFAULT_ANTHROPIC_BASE = 'https://api.anthropic.com';
@@ -42,7 +47,10 @@ function mapEffortToBudgetTokens(effort: ThinkingEffort | null): number {
  * Serializes ConversationItem[] to Anthropic Messages API format.
  * Preserves thinking blocks + cryptographic `signature` verbatim during multi-turn tool loops.
  */
-export function buildAnthropicMessages(items: readonly ConversationItem[]): Array<{ role: 'user' | 'assistant'; content: unknown[] }> {
+export function buildAnthropicMessages(
+  items: readonly ConversationItem[],
+  supportsVision = true
+): Array<{ role: 'user' | 'assistant'; content: unknown[] }> {
   const sanitized = sanitizeItemsForProtocol(items, 'anthropic-messages');
   const messages: Array<{ role: 'user' | 'assistant'; content: unknown[] }> = [];
 
@@ -57,9 +65,28 @@ export function buildAnthropicMessages(items: readonly ConversationItem[]): Arra
 
   for (const item of sanitized) {
     switch (item.type) {
-      case 'user_message':
-        pushBlock('user', { type: 'text', text: item.text });
+      case 'user_message': {
+        const combinedText = buildUserMessageTextWithAttachments(item, supportsVision);
+        const images = supportsVision ? getImageAttachments(item.attachments) : [];
+        for (const img of images) {
+          if (!img.imageDataUrl) continue;
+          const parsed = parseImageDataUrl(img.imageDataUrl);
+          if (parsed) {
+            pushBlock('user', {
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: parsed.mimeType,
+                data: parsed.base64,
+              },
+            });
+          }
+        }
+        if (combinedText) {
+          pushBlock('user', { type: 'text', text: combinedText });
+        }
         break;
+      }
       case 'reasoning':
         if (item.providerOpaque?.protocol === 'anthropic-messages') {
           if (item.providerOpaque.redactedData) {
@@ -232,7 +259,7 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
       model: model.id,
       max_tokens: 16384,
       system: request.systemPrompt,
-      messages: buildAnthropicMessages(request.items),
+      messages: buildAnthropicMessages(request.items, model.capabilities.vision),
       stream: true,
     };
 

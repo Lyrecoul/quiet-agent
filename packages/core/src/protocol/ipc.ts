@@ -24,6 +24,7 @@ export interface StartRunInput {
   conversationId: string;
   prompt: string;
   attachmentIds: string[];
+  attachments?: AttachmentItem[];
   modelId: string;
   thinkingEffort: ThinkingEffort | null;
   permissionPreset: PermissionPresetId;
