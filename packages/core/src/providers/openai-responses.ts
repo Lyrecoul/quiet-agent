@@ -249,6 +249,9 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         description: t.description,
         parameters: t.parameters,
       }));
+      if (request.toolChoice) {
+        payload.tool_choice = request.toolChoice;
+      }
     }
 
     const res = await this.fetchImpl(`${base}/responses`, {

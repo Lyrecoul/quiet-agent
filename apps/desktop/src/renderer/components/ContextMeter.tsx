@@ -69,7 +69,10 @@ export function ContextHoverCard({
 }) {
   const usage = useAppStore((s) => s.contextUsage);
   const attachmentsCount = useAppStore((s) => s.attachments.length);
+  const runningId = useAppStore((s) => s.runningId);
+  const activeConvId = useAppStore((s) => s.activeConvId);
   const compactContext = useAppStore((s) => s.compactContext);
+  const showToast = useAppStore((s) => s.showToast);
 
   const [btnState, setBtnState] = useState<CompactBtnState>('idle');
   const [btnLabel, setBtnLabel] = useState('压缩上下文');
@@ -87,23 +90,27 @@ export function ContextHoverCard({
 
   const handleCompact = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (btnState === 'loading') return;
+    if (btnState === 'loading' || runningId) return;
     setBtnState('loading');
     setBtnLabel('正在压缩…');
     onLoadingChange(true);
-    const result = e.shiftKey ? 'limit' : await compactContext();
+    const result = await compactContext();
     onLoadingChange(false);
-    if (result === 'ok') {
+    if (result.status === 'ok') {
       setBtnState('success');
       setBtnLabel('已压缩');
-    } else {
+    } else if (result.status === 'limit') {
       setBtnState('error');
       setBtnLabel('已达精简上限');
+    } else {
+      setBtnState('error');
+      setBtnLabel('压缩失败');
+      if (result.message) showToast(result.message);
     }
     setTimeout(() => {
       setBtnState('idle');
       setBtnLabel('压缩上下文');
-    }, 1700);
+    }, 1800);
   };
 
   return (
@@ -158,7 +165,14 @@ export function ContextHoverCard({
           type="button"
           className="ctx-compact-btn"
           data-state={btnState}
-          title="压缩历史上下文（Shift + 点击可预览已达上限态）"
+          disabled={Boolean(runningId) || !activeConvId}
+          title={
+            runningId
+              ? '模型输出中，请等待本轮结束后再压缩'
+              : !activeConvId
+                ? '开始对话后可压缩上下文'
+                : '将较早的对话压缩为高密度摘要，保留最近几轮原文'
+          }
           onClick={(e) => void handleCompact(e)}
         >
           <span className="ctx-btn-inner">

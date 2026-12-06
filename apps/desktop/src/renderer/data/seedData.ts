@@ -64,6 +64,17 @@ export interface EditorialTableContent {
   rows: string[][];
 }
 
+export interface CompactionBannerState {
+  id: string;
+  summaryText: string;
+  tokensBefore: number;
+  tokensAfter: number;
+  compactedTurns?: number;
+  strategy?: 'native' | 'model_summary' | 'extractive';
+  automatic?: boolean;
+  createdAt: string;
+}
+
 export interface ChatTurn {
   id: string;
   userText: string;
@@ -80,9 +91,13 @@ export interface ChatTurn {
   codeBlock?: CodeBlockContent;
   mermaid?: MermaidBlockContent;
   streamChunks?: string[];
+  lastTextItemId?: string;
   waterfall?: boolean;
   status: 'streaming' | 'completed' | 'cancelled' | 'error';
+  finishReason?: 'stop' | 'max_tokens' | 'tool_limit';
   errorMessage?: string;
+  compactionsBefore?: CompactionBannerState[];
+  compactionsAfter?: CompactionBannerState[];
 }
 
 export const INITIAL_PROJECTS: WorkspaceProject[] = [
@@ -115,8 +130,28 @@ function formatTargetLabel(toolName: string, args: Record<string, unknown>): str
 export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] {
   const turns: ChatTurn[] = [];
   let current: ChatTurn | null = null;
+  let pendingLeadingCompactions: CompactionBannerState[] = [];
 
   for (const item of items) {
+    if (item.type === 'compaction') {
+      const banner: CompactionBannerState = {
+        id: item.id,
+        summaryText: item.summaryText,
+        tokensBefore: item.tokensBefore,
+        tokensAfter: item.tokensAfter,
+        compactedTurns: item.compactedTurns,
+        strategy: item.strategy,
+        automatic: item.automatic,
+        createdAt: item.createdAt,
+      };
+      if (current) {
+        current.compactionsAfter = [...(current.compactionsAfter ?? []), banner];
+      } else {
+        pendingLeadingCompactions.push(banner);
+      }
+      continue;
+    }
+
     if (item.type === 'user_message') {
       current = {
         id: item.turnId,
@@ -126,7 +161,9 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         approvals: [],
         streamChunks: [],
         status: 'completed',
+        compactionsBefore: pendingLeadingCompactions.length > 0 ? pendingLeadingCompactions : undefined,
       };
+      pendingLeadingCompactions = [];
       turns.push(current);
       continue;
     }
@@ -218,7 +255,20 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
       current.traceSummary = toolCount > 0 ? `已完成思考 · 调用 ${toolCount} 项工具` : '已完成思考';
       current.traceOpen = false;
     } else if (item.type === 'assistant_message' && item.text) {
-      current.streamChunks = [...(current.streamChunks ?? []), item.text];
+      const existing = current.streamChunks ?? [];
+      if (existing.length > 0) {
+        const prev = existing[existing.length - 1]!;
+        const sep =
+          prev.endsWith('\n\n') || item.text.startsWith('\n\n')
+            ? ''
+            : prev.endsWith('\n') || item.text.startsWith('\n')
+              ? '\n'
+              : '\n\n';
+        current.streamChunks = sep ? [...existing, sep, item.text] : [...existing, item.text];
+      } else {
+        current.streamChunks = [item.text];
+      }
+      current.lastTextItemId = item.id;
       if (item.status === 'error' && item.errorMessage) {
         current.status = 'error';
         current.errorMessage = item.errorMessage;

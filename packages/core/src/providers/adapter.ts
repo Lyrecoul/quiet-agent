@@ -37,6 +37,8 @@ export interface ProviderStreamRequest {
   systemPrompt: string;
   items: ConversationItem[];
   tools: LocalToolDefinition[];
+  /** Explicit tool choice override (e.g. `'none'` for wrap-up turns with tool history). */
+  toolChoice?: 'auto' | 'none';
   thinkingEffort: ThinkingEffort | null;
   signal: AbortSignal;
 }

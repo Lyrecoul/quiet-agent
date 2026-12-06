@@ -5,10 +5,10 @@
   "type": "module",
   "main": "./out/main/index.js",
   "scripts": {
-    "dev": "electron-vite dev",
+    "dev": "node ./scripts/launch-electron-vite.mjs dev",
     "dev:web": "vite --config vite.web.config.ts",
     "build": "electron-vite build",
-    "preview": "electron-vite preview",
+    "preview": "node ./scripts/launch-electron-vite.mjs preview",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "clean": "rm -rf out dist *.tsbuildinfo"
   },

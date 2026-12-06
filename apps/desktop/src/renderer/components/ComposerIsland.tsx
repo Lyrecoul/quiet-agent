@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowDown,
@@ -64,7 +64,9 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   const openSettings = useAppStore((s) => s.openSettings);
   const projects = useAppStore((s) => s.projects);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
+  const activeConvId = useAppStore((s) => s.activeConvId);
   const runningId = useAppStore((s) => s.runningId);
+  const pendingApprovalConvId = useAppStore((s) => s.pendingApprovalConvId);
   const sendMessage = useAppStore((s) => s.sendMessage);
   const stopGeneration = useAppStore((s) => s.stopGeneration);
   const compactContext = useAppStore((s) => s.compactContext);
@@ -77,6 +79,9 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const attachShellRef = useRef<HTMLDivElement | null>(null);
   const attachInnerRef = useRef<HTMLDivElement | null>(null);
+  const isComposingRef = useRef(false);
+  const prevRunningIdRef = useRef<string | null>(runningId);
+  const prevPendingApprovalRef = useRef<string | null>(pendingApprovalConvId);
 
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [suggestIdx, setSuggestIdx] = useState(0);
@@ -164,13 +169,123 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
     setSuggestIdx(0);
   }, [suggestTrigger?.kind, suggestTrigger?.query]);
 
-  // Auto-grow textarea up to 160px
-  useEffect(() => {
+  // Resize textarea up to 160px without thrashing layout during active IME composition
+  const syncTextareaHeight = useCallback((growOnly = false) => {
     const ta = textareaRef.current;
     if (!ta) return;
+    if (growOnly) {
+      if (ta.scrollHeight > ta.clientHeight) {
+        const nextH = `${Math.min(160, Math.max(26, ta.scrollHeight))}px`;
+        if (ta.style.height !== nextH) ta.style.height = nextH;
+      }
+      return;
+    }
+    const prevH = ta.style.height;
     ta.style.height = 'auto';
-    ta.style.height = `${Math.min(160, Math.max(26, ta.scrollHeight))}px`;
-  }, [draft]);
+    const nextH = `${Math.min(160, Math.max(26, ta.scrollHeight))}px`;
+    if (nextH !== prevH) {
+      ta.style.height = nextH;
+    } else {
+      ta.style.height = prevH;
+    }
+  }, []);
+
+  // IME-safe external draft sync: never overwrite textarea.value while CJK IME is composing
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta || isComposingRef.current) return;
+    if (ta.value !== draft) {
+      ta.value = draft;
+    }
+    syncTextareaHeight(false);
+  }, [draft, syncTextareaHeight]);
+
+  // Respectful focus helper: restores composer focus without stealing from modals, inputs, or text selection
+  const canAutoFocusComposer = useCallback(() => {
+    const state = useAppStore.getState();
+    if (
+      state.settingsOpen ||
+      state.commandPaletteOpen ||
+      state.pendingExternalLink ||
+      state.contextMenu.open ||
+      state.activePopover !== null ||
+      state.sidebarRenameTarget !== null
+    ) {
+      return false;
+    }
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== document.body && active !== document.documentElement) {
+      if (
+        active === textareaRef.current ||
+        active.tagName === 'INPUT' ||
+        active.tagName === 'TEXTAREA' ||
+        active.isContentEditable
+      ) {
+        return false;
+      }
+    }
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+      return false;
+    }
+    return true;
+  }, []);
+
+  const focusComposer = useCallback(
+    (moveCaretToEnd = false) => {
+      const ta = textareaRef.current;
+      if (!ta || document.activeElement === ta) return;
+      if (!canAutoFocusComposer()) return;
+      ta.focus({ preventScroll: true });
+      if (moveCaretToEnd) {
+        const len = ta.value.length;
+        ta.setSelectionRange(len, len);
+      }
+    },
+    [canAutoFocusComposer]
+  );
+
+  // Preserve/activate composer focus on initial mount (including empty-state -> chat remount) & conversation switch
+  useEffect(() => {
+    const rafId = requestAnimationFrame(() => focusComposer(false));
+    return () => cancelAnimationFrame(rafId);
+  }, [centered, activeConvId, focusComposer]);
+
+  // Auto-focus composer when AI finishes responding (runningId: active -> null)
+  useEffect(() => {
+    const wasRunning = prevRunningIdRef.current !== null;
+    prevRunningIdRef.current = runningId;
+    if (wasRunning && runningId === null) {
+      const rafId = requestAnimationFrame(() => focusComposer(false));
+      return () => cancelAnimationFrame(rafId);
+    }
+  }, [runningId, focusComposer]);
+
+  // Restore composer focus after inline approval resolves (resolved card buttons collapse & blur to body)
+  useEffect(() => {
+    const hadPending = prevPendingApprovalRef.current !== null;
+    prevPendingApprovalRef.current = pendingApprovalConvId;
+    if (hadPending && pendingApprovalConvId === null) {
+      const rafId = requestAnimationFrame(() => focusComposer(false));
+      return () => cancelAnimationFrame(rafId);
+    }
+  }, [pendingApprovalConvId, focusComposer]);
+
+  // Seamless type-to-focus fallback: typing a character or starting IME anywhere on the canvas focuses composer
+  useEffect(() => {
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      const ta = textareaRef.current;
+      if (!ta || document.activeElement === ta) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const isImeKey = e.key === 'Process' || e.keyCode === 229;
+      const isPrintable = e.key.length === 1 && e.key !== ' ';
+      if (!isImeKey && !isPrintable) return;
+      if (!canAutoFocusComposer()) return;
+      ta.focus({ preventScroll: true });
+    };
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true);
+  }, [canAutoFocusComposer]);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0]!;
 
@@ -178,8 +293,13 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
     if (item.kind === 'slash') {
       if (item.key === '/compact') {
         setDraft('');
+        showToast('正在压缩较早上下文…');
         const res = await compactContext();
-        showToast(res === 'ok' ? '已压缩当前会话上下文' : '上下文已处于精简状态');
+        if (res.status === 'ok') {
+          showToast('已压缩较早上下文为高密度摘要');
+        } else {
+          showToast(res.message ?? '上下文已处于精简状态');
+        }
         return;
       }
       if (item.key === '/clear') {
@@ -328,29 +448,53 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
               ref={textareaRef}
               className="composer-textarea"
               rows={1}
-              value={draft}
+              defaultValue={draft}
               placeholder="输入任何内容，@ 引用文件或工作区，/ 唤起快捷指令…"
-              onChange={(e) => setDraft(e.target.value)}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                isComposingRef.current = false;
+                setDraft(e.currentTarget.value);
+                syncTextareaHeight(false);
+              }}
+              onBlur={(e) => {
+                if (isComposingRef.current) {
+                  isComposingRef.current = false;
+                  if (e.currentTarget.value !== draft) {
+                    setDraft(e.currentTarget.value);
+                  }
+                }
+              }}
+              onChange={(e) => {
+                const nativeComposing = Boolean((e.nativeEvent as InputEvent | undefined)?.isComposing);
+                if (isComposingRef.current || nativeComposing) {
+                  syncTextareaHeight(true);
+                  return;
+                }
+                setDraft(e.target.value);
+              }}
               onKeyDown={(e) => {
+                const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
                 if (suggestTrigger && suggestItems.length > 0) {
-                  if (e.key === 'ArrowDown') {
+                  if (e.key === 'ArrowDown' && !composing) {
                     e.preventDefault();
                     setSuggestIdx((i) => (i + 1) % suggestItems.length);
                     return;
                   }
-                  if (e.key === 'ArrowUp') {
+                  if (e.key === 'ArrowUp' && !composing) {
                     e.preventDefault();
                     setSuggestIdx((i) => (i - 1 + suggestItems.length) % suggestItems.length);
                     return;
                   }
-                  if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing) {
+                  if ((e.key === 'Enter' || e.key === 'Tab') && !composing) {
                     e.preventDefault();
                     const picked = suggestItems[suggestIdx];
                     if (picked) void applySuggestion(picked);
                     return;
                   }
                 }
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                if (e.key === 'Enter' && !e.shiftKey && !composing) {
                   e.preventDefault();
                   void sendMessage();
                 }
@@ -396,6 +540,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                 type="button"
                 className="send-btn generating"
                 title="停止生成"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => void stopGeneration()}
               >
                 <Square size={11} fill="currentColor" strokeWidth={0} />
@@ -406,6 +551,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                 className={`send-btn${canSend ? '' : ' idle'}`}
                 title="发送消息 (Enter)"
                 disabled={!canSend}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => void sendMessage()}
               >
                 <ArrowUp size={15} strokeWidth={2} />

@@ -7,7 +7,7 @@ import type {
   WorkspaceProject,
 } from './domain.js';
 import type { ApprovalDecision, ApprovalResolution, RunEvent } from './events.js';
-import type { ConversationItem } from './items.js';
+import type { CompactionItem, ConversationItem } from './items.js';
 import type {
   AgentMode,
   ModelDefinition,
@@ -33,6 +33,14 @@ export interface StartRunInput {
 export interface StartRunResult {
   runId: string;
   turnId: string;
+}
+
+export interface CompactContextResult {
+  status: 'ok' | 'limit' | 'error';
+  message?: string;
+  usage: ContextUsageSnapshot;
+  compactionItem?: CompactionItem;
+  items?: ConversationItem[];
 }
 
 export interface ProviderModelSyncResult {
@@ -104,7 +112,8 @@ export interface QuietAgentBridge {
 
   // Attachments & Context Compaction
   pickAttachments(): Promise<AttachmentItem[]>;
-  compactContext(conversationId: string): Promise<ContextUsageSnapshot>;
+  getContextUsage(conversationId: string, modelId?: string): Promise<ContextUsageSnapshot>;
+  compactContext(conversationId: string): Promise<CompactContextResult>;
 
   // Sandbox & Approval Governance
   getSandboxCapabilities(): Promise<SandboxCapabilities>;

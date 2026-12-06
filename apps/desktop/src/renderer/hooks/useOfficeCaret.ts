@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 const MIRROR_PROPS = [
   'fontFamily',
@@ -36,6 +36,9 @@ export function useOfficeCaret(
   caretRef: RefObject<HTMLDivElement | null>,
   value: string
 ) {
+  const isComposingRef = useRef(false);
+  const syncCaretRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     const ta = textareaRef.current;
     const stage = stageRef.current;
@@ -51,13 +54,16 @@ export function useOfficeCaret(
     let breatheTimer: ReturnType<typeof setTimeout> | null = null;
     let rafSync = 0;
     let wasVisible = false;
+    let mirrorSyncedWidth = -1;
 
-    const syncMirrorStyles = () => {
+    const syncMirrorStyles = (force = false) => {
+      if (!force && mirrorSyncedWidth === ta.clientWidth) return;
       const cs = window.getComputedStyle(ta);
       for (const p of MIRROR_PROPS) {
         mirror.style[p] = cs[p];
       }
       mirror.style.width = `${ta.clientWidth}px`;
+      mirrorSyncedWidth = ta.clientWidth;
     };
 
     const resetBreathe = () => {
@@ -110,7 +116,7 @@ export function useOfficeCaret(
       const x = Math.max(0, Math.min(Math.max(0, ta.clientWidth - CARET_W), rawX - CARET_W / 2));
       const y = Math.max(0, rawY);
 
-      if (noGlide || !wasVisible) {
+      if ((noGlide || !wasVisible) && !isComposingRef.current) {
         caret.classList.add('no-glide');
         caret.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
         void caret.offsetWidth;
@@ -129,10 +135,41 @@ export function useOfficeCaret(
       rafSync = requestAnimationFrame(() => updateCaret(noGlide));
     };
 
+    syncCaretRef.current = () => {
+      if (document.activeElement === ta) {
+        schedule(true);
+      }
+    };
+
     const onFocus = () => updateCaret(true);
-    const onInput = () => updateCaret(false);
+    const onBlur = () => {
+      isComposingRef.current = false;
+      hideCaret();
+    };
+    const onInput = () => {
+      if (isComposingRef.current) {
+        schedule(false);
+      } else {
+        updateCaret(false);
+      }
+    };
     const onScroll = () => updateCaret(true);
     const onSchedule = () => schedule(false);
+    const onKeyUp = () => {
+      if (isComposingRef.current) {
+        schedule(false);
+      } else {
+        updateCaret(false);
+      }
+    };
+    const onCompositionStart = () => {
+      isComposingRef.current = true;
+      schedule(false);
+    };
+    const onCompositionEnd = () => {
+      isComposingRef.current = false;
+      schedule(true);
+    };
     const onMouseMove = (e: MouseEvent) => {
       if (e.buttons === 1) schedule(false);
     };
@@ -141,12 +178,13 @@ export function useOfficeCaret(
     };
 
     ta.addEventListener('focus', onFocus);
-    ta.addEventListener('blur', hideCaret);
+    ta.addEventListener('blur', onBlur);
     ta.addEventListener('input', onInput);
+    ta.addEventListener('compositionstart', onCompositionStart);
     ta.addEventListener('compositionupdate', onSchedule);
-    ta.addEventListener('compositionend', onSchedule);
+    ta.addEventListener('compositionend', onCompositionEnd);
     ta.addEventListener('keydown', onSchedule);
-    ta.addEventListener('keyup', onInput);
+    ta.addEventListener('keyup', onKeyUp);
     ta.addEventListener('mousedown', onSchedule);
     ta.addEventListener('mouseup', onSchedule);
     ta.addEventListener('mousemove', onMouseMove);
@@ -155,21 +193,30 @@ export function useOfficeCaret(
     document.addEventListener('selectionchange', onSelectionChange);
 
     const ro = new ResizeObserver(() => {
-      if (document.activeElement === ta) updateCaret(true);
+      mirrorSyncedWidth = -1;
+      if (document.activeElement === ta) schedule(true);
     });
     ro.observe(ta);
 
+    // If textarea was already focused before effect mounted, show caret right away
+    if (document.activeElement === ta) {
+      updateCaret(true);
+    }
+
     return () => {
+      syncCaretRef.current = null;
+      isComposingRef.current = false;
       if (breatheTimer) clearTimeout(breatheTimer);
       cancelAnimationFrame(rafSync);
       ro.disconnect();
       ta.removeEventListener('focus', onFocus);
-      ta.removeEventListener('blur', hideCaret);
+      ta.removeEventListener('blur', onBlur);
       ta.removeEventListener('input', onInput);
+      ta.removeEventListener('compositionstart', onCompositionStart);
       ta.removeEventListener('compositionupdate', onSchedule);
-      ta.removeEventListener('compositionend', onSchedule);
+      ta.removeEventListener('compositionend', onCompositionEnd);
       ta.removeEventListener('keydown', onSchedule);
-      ta.removeEventListener('keyup', onInput);
+      ta.removeEventListener('keyup', onKeyUp);
       ta.removeEventListener('mousedown', onSchedule);
       ta.removeEventListener('mouseup', onSchedule);
       ta.removeEventListener('mousemove', onMouseMove);
@@ -182,10 +229,9 @@ export function useOfficeCaret(
   }, [textareaRef, stageRef, caretRef]);
 
   // Sync when programmatic value changes (e.g., quick prompt fill or send clear)
+  // Never dispatch synthetic `input` events — doing so disrupts Linux CJK IME composition.
   useEffect(() => {
-    const ta = textareaRef.current;
-    if (ta && document.activeElement === ta) {
-      ta.dispatchEvent(new Event('input'));
-    }
-  }, [value, textareaRef]);
+    if (isComposingRef.current) return;
+    syncCaretRef.current?.();
+  }, [value]);
 }

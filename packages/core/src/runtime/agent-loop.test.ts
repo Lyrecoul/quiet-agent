@@ -379,4 +379,95 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
       events.some((e) => e.type === 'approval.auto_resolved' && e.callId === 'call_echo_2' && e.source === 'rule')
     ).toBe(true);
   });
+
+  it('performs a wrap-up summary with toolChoice=none and strips leaked DSML when maxSteps is reached', async () => {
+    const approvalGate = new PendingApprovalRegistry();
+    const adapter = new ConfigurableToolAdapter([
+      { callId: 'c1', toolName: 'list_dir', argsJson: '{"path":"."}' },
+      { callId: 'c2', toolName: 'list_dir', argsJson: '{"path":"."}' },
+    ]);
+    let sawWrapUpToolChoiceNone = false;
+    let sawToolsKeptInWrapUp = false;
+    let sawTrailingDirective = false;
+    const persisted: string[] = [];
+
+    const wrappedAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      testConnection: () => adapter.testConnection(),
+      async *stream(req) {
+        if (req.toolChoice === 'none') {
+          sawWrapUpToolChoiceNone = true;
+          sawToolsKeptInWrapUp = req.tools.length > 0;
+          const lastItem = req.items[req.items.length - 1];
+          sawTrailingDirective =
+            lastItem?.type === 'user_message' && lastItem.text.includes('步数上限');
+          const now = new Date().toISOString();
+          yield {
+            type: 'item.added',
+            runId: req.runId,
+            item: {
+              id: `${req.turnId}_wrap`,
+              conversationId: req.conversationId,
+              turnId: req.turnId,
+              createdAt: now,
+              type: 'assistant_message',
+              text: '',
+              status: 'streaming',
+              modelId: req.model.id,
+            },
+          };
+          yield {
+            type: 'text.delta',
+            runId: req.runId,
+            itemId: `${req.turnId}_wrap`,
+            delta: '已汇总当前已完成的工具调用结果。',
+          };
+          yield {
+            type: 'text.delta',
+            runId: req.runId,
+            itemId: `${req.turnId}_wrap`,
+            delta: '<｜DSML｜calls><｜DSML｜invoke name="run_command"></｜DSML｜invoke></｜DSML｜calls>',
+          };
+          yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+          return;
+        }
+        yield* adapter.stream(req);
+      },
+    };
+
+    const events: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_max_steps',
+      conversationId: 'c1',
+      turnId: 't6',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: wrappedAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: 'high',
+      permissionPreset: 'auto',
+      workspaceRoot: root,
+      approvalGate,
+      maxSteps: 1,
+      signal: new AbortController().signal,
+      onPersistItem: (item) => persisted.push(item.id),
+    })) {
+      events.push(ev);
+    }
+
+    expect(sawWrapUpToolChoiceNone).toBe(true);
+    expect(sawToolsKeptInWrapUp).toBe(true);
+    expect(sawTrailingDirective).toBe(true);
+    expect(persisted.some((id) => id.includes('_directive'))).toBe(false);
+    const allWrapText = events
+      .filter((e): e is Extract<RunEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+      .map((e) => e.delta)
+      .join('');
+    expect(allWrapText).toContain('已汇总');
+    expect(allWrapText).not.toContain('DSML');
+    const last = events[events.length - 1];
+    expect(last?.type === 'run.completed' && last.finishReason === 'tool_limit').toBe(true);
+  });
 });

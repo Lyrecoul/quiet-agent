@@ -258,6 +258,9 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
         description: t.description,
         input_schema: t.parameters,
       }));
+      if (request.toolChoice === 'none') {
+        body.tool_choice = { type: 'none' };
+      }
     }
 
     const res = await this.fetchImpl(`${base}/v1/messages`, {

@@ -536,9 +536,13 @@
     border-color 160ms var(--ease-out),
     transform 120ms var(--ease-out);
 }
-.ctx-compact-btn:hover {
+.ctx-compact-btn:hover:not(:disabled) {
   background: var(--accent);
   color: var(--accent-fg);
+}
+.ctx-compact-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .ctx-compact-btn:active {
   transform: scale(0.97);

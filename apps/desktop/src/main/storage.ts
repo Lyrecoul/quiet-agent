@@ -621,6 +621,11 @@ export class LocalHarnessStorage {
     atomicWriteJson(this.workspacePath, this.workspace);
   }
 
+  replaceConversationItems(conversationId: string, items: ConversationItem[]): void {
+    this.workspace.itemsByConv[conversationId] = [...items];
+    atomicWriteJson(this.workspacePath, this.workspace);
+  }
+
   listArtifacts(conversationId: string): ArtifactDoc[] {
     return this.workspace.artifactsByConv[conversationId] ?? [];
   }

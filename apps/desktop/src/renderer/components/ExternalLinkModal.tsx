@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   ExternalLink,
   Globe,
   ShieldAlert,
-  ShieldCheck,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
@@ -180,26 +180,29 @@ export function ExternalLinkModal() {
             )}
 
             <div className="ext-link-url-box mono">{pending.url}</div>
+
+            {canTrustDomain && (
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={trustDomain}
+                className={`ext-link-trust-row${trustDomain ? ' checked' : ''}`}
+                onClick={() => setTrustDomain((v) => !v)}
+              >
+                <span className="ext-link-checkbox" aria-hidden="true">
+                  {trustDomain && <Check size={11} strokeWidth={2.8} />}
+                </span>
+                <span className="ext-link-trust-text">
+                  <span className="ext-link-trust-title">始终信任 {info.hostname}</span>
+                  <span className="ext-link-trust-sub">
+                    以后打开该域名将直接跳转系统浏览器，不再弹窗提示（可在设置中移除）
+                  </span>
+                </span>
+              </button>
+            )}
           </div>
 
           <div className="ext-link-footer">
-            <div className="ext-link-footer-left">
-              {canTrustDomain && (
-                <button
-                  type="button"
-                  className={`approval-toggle-pill${trustDomain ? ' active-neutral' : ''}`}
-                  onClick={() => setTrustDomain((v) => !v)}
-                >
-                  <ShieldCheck
-                    size={12.5}
-                    strokeWidth={1.7}
-                    style={{ color: trustDomain ? 'var(--status-success)' : undefined }}
-                  />
-                  <span>信任 {info.hostname}</span>
-                </button>
-              )}
-            </div>
-
             <div className="ext-link-actions">
               <button type="button" className="btn-ghost" onClick={dismissExternalLink}>
                 取消
@@ -221,7 +224,7 @@ export function ExternalLinkModal() {
                   onClick={() => void confirmOpenExternalLink(trustDomain)}
                 >
                   <ExternalLink size={12.5} strokeWidth={1.8} />
-                  <span>在浏览器中打开</span>
+                  <span>{trustDomain ? '信任并在浏览器中打开' : '在浏览器中打开'}</span>
                 </button>
               )}
             </div>

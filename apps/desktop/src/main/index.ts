@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import {
+  buildContextUsageSnapshot,
+  compactConversationHistory,
   DEFAULT_MODEL_CATALOG,
   detectSandboxCapabilities,
   fetchModelsDevCatalog,
@@ -12,6 +14,7 @@ import {
   runAgentLoop,
   type ApprovalDecision,
   type ApprovalResolution,
+  type CompactContextResult,
   type Conversation,
   type ConversationItem,
   type DecisionModelTarget,
@@ -26,11 +29,41 @@ import {
 } from '@quiet-agent/core/node';
 import { LocalHarnessStorage } from './storage';
 
+const BASE_SYSTEM_PROMPT =
+  'You are Quiet Agent, a calm, precise local-first engineering & writing assistant. Use workspace tools carefully and answer in clear Markdown.';
+
 const registry = new ProviderRegistry();
 const approvalGate = new PendingApprovalRegistry();
 const activeRuns = new Map<string, AbortController>();
 const sessionAllowedByConv = new Map<string, Set<string>>();
 let storage: LocalHarnessStorage;
+
+/**
+ * Enable native Wayland IME switches on Linux Wayland sessions before Chromium ready.
+ * Note: Ozone platform selection (`ELECTRON_OZONE_PLATFORM_HINT=auto`) is also set by
+ * `scripts/launch-electron-vite.mjs` before Chromium initializes Ozone.
+ */
+function configureLinuxWaylandIme(): void {
+  if (process.platform !== 'linux') return;
+  const isWayland =
+    process.env.XDG_SESSION_TYPE === 'wayland' || Boolean(process.env.WAYLAND_DISPLAY);
+  const optOut =
+    process.env.QUIET_AGENT_DISABLE_WAYLAND_IME === '1' ||
+    process.env.ELECTRON_OZONE_PLATFORM_HINT === 'x11';
+  if (!isWayland || optOut) return;
+
+  if (!app.commandLine.hasSwitch('enable-wayland-ime')) {
+    app.commandLine.appendSwitch('enable-wayland-ime');
+  }
+  if (!app.commandLine.hasSwitch('wayland-text-input-version')) {
+    const desktop = (process.env.XDG_CURRENT_DESKTOP ?? '').toLowerCase();
+    const isKde = desktop.includes('kde') || desktop.includes('plasma');
+    const version = process.env.QUIET_AGENT_WAYLAND_TEXT_INPUT_VERSION || (isKde ? '1' : '3');
+    app.commandLine.appendSwitch('wayland-text-input-version', version);
+  }
+}
+
+configureLinuxWaylandIme();
 
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -237,58 +270,91 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('artifacts:list', (_e, conversationId: string) => storage.listArtifacts(conversationId));
 
-  ipcMain.handle('context:compact', async (_e, conversationId: string) => {
+  ipcMain.handle('context:usage', (_e, conversationId: string, requestedModelId?: string) => {
     const settings = storage.getSettings();
+    const allModels = storage.listModels();
+    const targetModelId = requestedModelId ?? settings.activeModelId;
     const model =
-      DEFAULT_MODEL_CATALOG.find((m) => m.id === settings.activeModelId) ?? DEFAULT_MODEL_CATALOG[0]!;
-    const provider = storage.listProviders().find((p) => p.id === model.providerId);
+      allModels.find((m) => m.id === targetModelId) ??
+      DEFAULT_MODEL_CATALOG.find((m) => m.id === targetModelId) ??
+      allModels[0] ??
+      DEFAULT_MODEL_CATALOG[0]!;
+    const items = conversationId ? storage.getConversationItems(conversationId) : [];
+    return buildContextUsageSnapshot({
+      items,
+      modelContextWindow: model.contextWindowTokens,
+      systemPrompt: BASE_SYSTEM_PROMPT,
+      tools: MVP_WORKSPACE_TOOLS,
+    });
+  });
+
+  ipcMain.handle('context:compact', async (_e, conversationId: string): Promise<CompactContextResult> => {
+    const settings = storage.getSettings();
+    const allModels = storage.listModels();
+    const model =
+      allModels.find((m) => m.id === settings.activeModelId) ??
+      DEFAULT_MODEL_CATALOG.find((m) => m.id === settings.activeModelId) ??
+      allModels[0] ??
+      DEFAULT_MODEL_CATALOG[0]!;
+    const provider =
+      storage.listProviders().find((p) => p.id === model.providerId) ??
+      storage.listProviders().find((p) => p.protocol === 'fixture')!;
     const items = storage.getConversationItems(conversationId);
 
-    if (provider && provider.protocol === 'openai-responses') {
-      const apiKey = storage.getDecryptedApiKey(provider.id);
-      const adapter = registry.get('openai-responses');
-      if (apiKey && adapter.compact) {
-        const res = await adapter.compact({
-          provider,
-          model,
-          credentials: { mode: provider.authMode, apiKey },
-          items,
-          signal: new AbortController().signal,
-        });
-        storage.appendConversationItem(conversationId, {
-          id: `compact_${Date.now()}`,
-          conversationId,
-          turnId: `compact_${Date.now()}`,
-          createdAt: new Date().toISOString(),
-          type: 'compaction',
-          summaryText: res.summaryText,
-          tokensBefore: res.tokensBefore,
-          tokensAfter: res.tokensAfter,
-          providerOpaque: res.encryptedContent
-            ? {
-                protocol: 'openai-responses',
-                kind: 'compaction_encrypted_content',
-                encryptedContent: res.encryptedContent,
-              }
-            : undefined,
-        });
-        return {
-          modelContextWindow: model.contextWindowTokens,
-          systemAndToolsTokens: 12_000,
-          historyTokens: Math.max(8_000, res.tokensAfter),
-          attachmentsTokens: 0,
-          cacheHitRatio: 0.8,
-        };
-      }
+    const currentUsage = buildContextUsageSnapshot({
+      items,
+      modelContextWindow: model.contextWindowTokens,
+      systemPrompt: BASE_SYSTEM_PROMPT,
+      tools: MVP_WORKSPACE_TOOLS,
+    });
+
+    const apiKey =
+      provider.protocol === 'fixture' ? undefined : storage.getDecryptedApiKey(provider.id);
+
+    if (provider.protocol !== 'fixture' && provider.authMode !== 'none' && !apiKey) {
+      return {
+        status: 'error',
+        message: `尚未配置 ${provider.name} 的 API Key，无法调用模型压缩上下文`,
+        usage: currentUsage,
+      };
     }
 
-    return {
-      modelContextWindow: model.contextWindowTokens,
-      systemAndToolsTokens: 14_000,
-      historyTokens: 12_000,
-      attachmentsTokens: 0,
-      cacheHitRatio: 0.82,
-    };
+    try {
+      const adapter = registry.get(provider.protocol);
+      const outcome = await compactConversationHistory({
+        conversationId,
+        items,
+        provider,
+        model,
+        credentials: { mode: provider.authMode, apiKey },
+        adapter,
+        systemPrompt: BASE_SYSTEM_PROMPT,
+        tools: MVP_WORKSPACE_TOOLS,
+        automatic: false,
+      });
+
+      if (outcome.status === 'limit') {
+        return {
+          status: 'limit',
+          message: outcome.message,
+          usage: outcome.usage,
+        };
+      }
+
+      storage.replaceConversationItems(conversationId, outcome.nextItems);
+      return {
+        status: 'ok',
+        usage: outcome.usage,
+        compactionItem: outcome.compactionItem,
+        items: outcome.nextItems,
+      };
+    } catch (err) {
+      return {
+        status: 'error',
+        message: err instanceof Error ? err.message : '上下文压缩失败，请稍后重试',
+        usage: currentUsage,
+      };
+    }
   });
 
   ipcMain.handle('sandbox:capabilities', () => detectSandboxCapabilities());
@@ -422,8 +488,7 @@ function registerIpcHandlers(): void {
           model,
           credentials: { mode: provider.authMode, apiKey },
           adapter,
-          systemPrompt:
-            'You are Quiet Agent, a calm, precise local-first engineering & writing assistant. Use workspace tools carefully and answer in clear Markdown.',
+          systemPrompt: BASE_SYSTEM_PROMPT,
           initialHistory,
           thinkingEffort: input.thinkingEffort,
           permissionPreset: input.permissionPreset,
@@ -441,6 +506,7 @@ function registerIpcHandlers(): void {
           },
           signal: controller.signal,
           onPersistItem: (item) => storage.appendConversationItem(input.conversationId, item),
+          onReplaceHistory: (nextItems) => storage.replaceConversationItems(input.conversationId, nextItems),
         })) {
           if (ev.type === 'artifact.upserted') {
             storage.upsertArtifact(input.conversationId, ev.artifact);

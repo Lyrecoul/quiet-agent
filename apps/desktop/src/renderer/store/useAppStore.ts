@@ -154,6 +154,7 @@ interface AppState {
   conversations: Conversation[];
   activeProjectId: string;
   activeConvId: string | null; // null => Empty State ("+ 新对话")
+  loadingConvId: string | null;
   turnsByConv: Record<string, ChatTurn[]>;
   models: ModelDefinition[];
   providers: ProviderConfig[];
@@ -263,7 +264,8 @@ interface AppState {
   setDraft: (text: string) => void;
   addAttachment: (att: AttachmentItem) => void;
   removeAttachment: (id: string) => void;
-  compactContext: () => Promise<'ok' | 'limit'>;
+  refreshContextUsage: (convId?: string | null, modelId?: string) => Promise<void>;
+  compactContext: () => Promise<{ status: 'ok' | 'limit' | 'error'; message?: string }>;
 
   resolveTurnApproval: (
     convId: string,
@@ -290,7 +292,8 @@ interface AppState {
   showToast: (msg: string) => void;
 
   sendMessage: (overridePrompt?: string) => Promise<void>;
-  regenerateTurn: (convId: string, turnId: string) => Promise<void>;
+  regenerateTurn: (convId: string, turnId: string, overridePrompt?: string) => Promise<void>;
+  editTurnPrompt: (convId: string, turnId: string, nextPrompt: string) => Promise<void>;
   stopGeneration: () => Promise<void>;
   handleRunEvent: (ev: RunEvent) => void;
 }
@@ -309,6 +312,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   conversations: [],
   activeProjectId: INITIAL_PROJECTS[0]!.id,
   activeConvId: null,
+  loadingConvId: null,
   turnsByConv: {},
   models: DEFAULT_MODEL_CATALOG,
   providers: INITIAL_PROVIDERS,
@@ -605,11 +609,22 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectProject: (projectId) => {
     const s = get();
     const firstConv = s.conversations.find((c) => c.projectId === projectId && !c.archived);
+    if (firstConv) {
+      get().selectConversation(firstConv.id);
+      return;
+    }
     set({
       activeProjectId: projectId,
-      activeConvId: firstConv ? firstConv.id : null,
+      activeConvId: null,
+      loadingConvId: null,
       activePopover: null,
       collapsedProjects: { ...s.collapsedProjects, [projectId]: false },
+      contextUsage: {
+        ...s.contextUsage,
+        systemAndToolsTokens: 0,
+        historyTokens: 0,
+        cacheHitRatio: 0,
+      },
     });
   },
 
@@ -690,25 +705,35 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectConversation: (convId) => {
     const conv = get().conversations.find((c) => c.id === convId);
     if (!conv) return;
+    const needsLoad = Boolean(
+      window.quietAgent?.getConversationItems && get().turnsByConv[convId] === undefined
+    );
     set((s) => ({
       activeConvId: conv.id,
       activeProjectId: conv.projectId,
+      loadingConvId: needsLoad ? conv.id : null,
       activePopover: null,
       collapsedProjects: { ...s.collapsedProjects, [conv.projectId]: false },
     }));
 
     // Load persisted items & artifacts from Electron Main when switching conversations
-    if (window.quietAgent?.getConversationItems && !get().turnsByConv[convId]) {
-      void window.quietAgent.getConversationItems(convId).then((items) => {
-        if (items.length > 0) {
+    if (needsLoad && window.quietAgent?.getConversationItems) {
+      void window.quietAgent
+        .getConversationItems(convId)
+        .then((items) => {
           set((s) => ({
             turnsByConv: {
               ...s.turnsByConv,
               [convId]: conversationItemsToTurns(items),
             },
+            loadingConvId: s.loadingConvId === convId ? null : s.loadingConvId,
           }));
-        }
-      });
+        })
+        .catch(() => {
+          set((s) => ({
+            loadingConvId: s.loadingConvId === convId ? null : s.loadingConvId,
+          }));
+        });
     }
     if (window.quietAgent?.listArtifacts) {
       void window.quietAgent.listArtifacts(convId).then((docs) => {
@@ -722,9 +747,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
     }
     void get().refreshSessionAllowRules(convId);
+    void get().refreshContextUsage(convId);
   },
 
-  startNewConversation: () => set({ activeConvId: null, activePopover: null, artifactPaneOpen: false }),
+  startNewConversation: () => {
+    set((s) => ({
+      activeConvId: null,
+      activePopover: null,
+      artifactPaneOpen: false,
+      contextUsage: {
+        ...s.contextUsage,
+        systemAndToolsTokens: 0,
+        historyTokens: 0,
+        cacheHitRatio: 0,
+      },
+    }));
+  },
 
   startNewConversationInProject: (projectId) =>
     set((s) => ({
@@ -733,6 +771,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       activePopover: null,
       artifactPaneOpen: false,
       collapsedProjects: { ...s.collapsedProjects, [projectId]: false },
+      contextUsage: {
+        ...s.contextUsage,
+        systemAndToolsTokens: 0,
+        historyTokens: 0,
+        cacheHitRatio: 0,
+      },
     })),
 
   renameConversation: (convId, newTitle) => {
@@ -822,6 +866,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeThinkingEffort: nextEffort,
       modelEfforts: nextModelEfforts,
     });
+    void get().refreshContextUsage(s.activeConvId, model.id);
   },
 
   togglePinModel: (modelId) => {
@@ -1170,19 +1215,78 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     }),
 
-  compactContext: async () => {
-    const { contextUsage } = get();
-    await new Promise((r) => setTimeout(r, 750));
-    if (contextUsage.historyTokens <= 14_000) {
-      return 'limit';
+  refreshContextUsage: async (convId, modelId) => {
+    const s = get();
+    const targetConvId = convId !== undefined ? convId : s.activeConvId;
+    const targetModelId = modelId ?? s.settings.activeModelId;
+    if (!targetConvId) {
+      const model = s.models.find((m) => m.id === targetModelId);
+      set((prev) => ({
+        contextUsage: {
+          ...prev.contextUsage,
+          modelContextWindow: model?.contextWindowTokens ?? prev.contextUsage.modelContextWindow,
+          systemAndToolsTokens: 0,
+          historyTokens: 0,
+          cacheHitRatio: 0,
+        },
+      }));
+      return;
     }
-    set((s) => ({
+    if (!window.quietAgent?.getContextUsage) return;
+    try {
+      const usage = await window.quietAgent.getContextUsage(targetConvId, targetModelId);
+      set((prev) => ({
+        contextUsage: {
+          ...usage,
+          attachmentsTokens: prev.contextUsage.attachmentsTokens,
+        },
+      }));
+    } catch {
+      // Ignore transient IPC error
+    }
+  },
+
+  compactContext: async () => {
+    const s = get();
+    if (!s.activeConvId) {
+      return { status: 'limit', message: '当前尚无对话历史可压缩' };
+    }
+    if (s.runningId) {
+      return { status: 'error', message: '模型正在输出中，请等待本轮结束后再压缩' };
+    }
+
+    if (window.quietAgent?.compactContext) {
+      const targetConvId = s.activeConvId;
+      const res = await window.quietAgent.compactContext(targetConvId);
+      set((prev) => ({
+        contextUsage: {
+          ...res.usage,
+          attachmentsTokens: prev.contextUsage.attachmentsTokens,
+        },
+        ...(res.status === 'ok' && res.items
+          ? {
+              turnsByConv: {
+                ...prev.turnsByConv,
+                [targetConvId]: conversationItemsToTurns(res.items),
+              },
+            }
+          : {}),
+      }));
+      return { status: res.status, message: res.message };
+    }
+
+    // Browser preview fallback (no Electron IPC)
+    await new Promise((r) => setTimeout(r, 450));
+    if (s.contextUsage.historyTokens <= 1_000) {
+      return { status: 'limit', message: '当前上下文已处于精简状态' };
+    }
+    set((prev) => ({
       contextUsage: {
-        ...s.contextUsage,
-        historyTokens: Math.max(12_000, Math.round(s.contextUsage.historyTokens * 0.42)),
+        ...prev.contextUsage,
+        historyTokens: Math.max(800, Math.round(prev.contextUsage.historyTokens * 0.42)),
       },
     }));
-    return 'ok';
+    return { status: 'ok' };
   },
 
   resolveTurnApproval: (convId, turnId, approvalId, resolutionInput) => {
@@ -1539,11 +1643,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         patchTurn((t) => {
           const steps = t.traceSteps ? [...t.traceSteps] : [];
           const hasStep = steps.some((st) => st.id === ev.callId);
+          const dur = ev.durationMs !== undefined ? `${(ev.durationMs / 1000).toFixed(2)}s` : undefined;
           if (hasStep) {
             return {
               ...t,
               traceSteps: steps.map((st) =>
-                st.id === ev.callId ? { ...st, status: 'error', detail: ev.errorMessage } : st
+                st.id === ev.callId
+                  ? {
+                      ...st,
+                      label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '执行失败 '),
+                      status: 'error',
+                      detail: ev.errorMessage,
+                      durationLabel: dur ?? st.durationLabel,
+                    }
+                  : st
               ),
             };
           }
@@ -1551,7 +1664,13 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...t,
             traceSteps: [
               ...steps,
-              { id: ev.callId, label: '工具调用未执行', status: 'error', detail: ev.errorMessage },
+              {
+                id: ev.callId,
+                label: ev.summaryLabel ?? '工具调用未执行',
+                status: 'error',
+                detail: ev.errorMessage,
+                durationLabel: dur,
+              },
             ],
           };
         });
@@ -1571,7 +1690,26 @@ export const useAppStore = create<AppState>((set, get) => ({
         break;
       case 'text.delta':
         patchTurn((t) => {
-          const nextChunks = [...(t.streamChunks ?? []), ev.delta];
+          const prevChunks = t.streamChunks ?? [];
+          let nextChunks: string[];
+          if (t.lastTextItemId && t.lastTextItemId !== ev.itemId && prevChunks.length > 0) {
+            const tail = prevChunks.slice(-2).join('');
+            const endsTwo = tail.endsWith('\n\n');
+            const endsOne = !endsTwo && tail.endsWith('\n');
+            const startsTwo = ev.delta.startsWith('\n\n');
+            const startsOne = !startsTwo && ev.delta.startsWith('\n');
+            const sep =
+              endsTwo || startsTwo
+                ? ''
+                : endsOne && startsOne
+                  ? ''
+                  : endsOne || startsOne
+                    ? '\n'
+                    : '\n\n';
+            nextChunks = sep ? [...prevChunks, sep, ev.delta] : [...prevChunks, ev.delta];
+          } else {
+            nextChunks = [...prevChunks, ev.delta];
+          }
           const toolCount = (t.traceSteps ?? []).filter(
             (st) => st.label !== '推理过程' && st.label !== '思考过程'
           ).length;
@@ -1582,14 +1720,61 @@ export const useAppStore = create<AppState>((set, get) => ({
             traceOpen: false,
             traceSummary: toolCount > 0 ? `已完成思考 · 调用 ${toolCount} 项工具` : '已完成思考',
             streamChunks: nextChunks,
+            lastTextItemId: ev.itemId,
           };
         });
         break;
       case 'usage.updated':
-        set({ contextUsage: ev.usage });
+        set((s) => ({
+          contextUsage: {
+            ...ev.usage,
+            attachmentsTokens: s.contextUsage.attachmentsTokens,
+          },
+        }));
+        break;
+      case 'context.compacted':
+        set((s) => {
+          const nextUsage = {
+            ...ev.usage,
+            attachmentsTokens: s.contextUsage.attachmentsTokens,
+          };
+          if (!ev.items || ev.items.length === 0) {
+            return { contextUsage: nextUsage };
+          }
+          const existingTurns = s.turnsByConv[convId] ?? [];
+          const liveTurn = existingTurns.find((t) => t.id === turnId);
+          const rebuilt = conversationItemsToTurns(ev.items);
+          const mergedTurns =
+            liveTurn && rebuilt.length > 0 && rebuilt[rebuilt.length - 1]?.id === turnId
+              ? [
+                  ...rebuilt.slice(0, -1),
+                  {
+                    ...liveTurn,
+                    compactionsBefore:
+                      rebuilt[rebuilt.length - 1]?.compactionsBefore ?? liveTurn.compactionsBefore,
+                  },
+                ]
+              : rebuilt;
+          return {
+            contextUsage: nextUsage,
+            turnsByConv: {
+              ...s.turnsByConv,
+              [convId]: mergedTurns,
+            },
+          };
+        });
         break;
       case 'run.completed':
-        patchTurn((t) => ({ ...t, status: 'completed', traceRunning: false }));
+        patchTurn((t) => ({
+          ...t,
+          status: 'completed',
+          finishReason: ev.finishReason,
+          traceRunning: false,
+          traceSummary:
+            ev.finishReason === 'tool_limit'
+              ? `${t.traceSummary ?? '已完成思考'} · 已达单轮工具上限`
+              : t.traceSummary,
+        }));
         set({ runningId: null, runningConvId: null, pendingApprovalConvId: null });
         activeStreamConvId = null;
         activeStreamTurnId = null;
@@ -1628,6 +1813,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!prompt || s.runningId) return;
 
     let convId = s.activeConvId;
+    let newlyCreatedConv: Conversation | null = null;
     if (!convId) {
       const title = prompt.slice(0, 18) + (prompt.length > 18 ? '…' : '');
       if (window.quietAgent?.createConversation) {
@@ -1636,14 +1822,11 @@ export const useAppStore = create<AppState>((set, get) => ({
           title,
         });
         convId = created.id;
-        set((prev) => ({
-          conversations: [created, ...prev.conversations],
-          activeConvId: created.id,
-        }));
+        newlyCreatedConv = created;
       } else {
         convId = `conv_${Date.now()}`;
         const now = new Date().toISOString();
-        const newConv: Conversation = {
+        newlyCreatedConv = {
           id: convId,
           projectId: s.activeProjectId,
           title,
@@ -1654,10 +1837,6 @@ export const useAppStore = create<AppState>((set, get) => ({
           createdAt: now,
           updatedAt: now,
         };
-        set((prev) => ({
-          conversations: [newConv, ...prev.conversations],
-          activeConvId: convId,
-        }));
       }
     }
 
@@ -1680,13 +1859,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     set((prev) => ({
       draft: '',
+      activeConvId: convId,
+      loadingConvId: null,
       turnsByConv: {
         ...prev.turnsByConv,
         [convId]: [...(prev.turnsByConv[convId] ?? []), newTurn],
       },
-      conversations: prev.conversations.map((c) =>
-        c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
-      ),
+      conversations: newlyCreatedConv
+        ? [newlyCreatedConv, ...prev.conversations]
+        : prev.conversations.map((c) =>
+            c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
+          ),
     }));
 
     if (window.quietAgent?.startRun) {
@@ -1749,13 +1932,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  regenerateTurn: async (convId, targetTurnId) => {
+  regenerateTurn: async (convId, targetTurnId, overridePrompt) => {
     const s = get();
     if (s.runningId) return;
     const convTurns = s.turnsByConv[convId] ?? [];
     const targetIdx = convTurns.findIndex((t) => t.id === targetTurnId);
     if (targetIdx === -1) return;
     const targetTurn = convTurns[targetIdx]!;
+    const nextPrompt = (overridePrompt ?? targetTurn.userText).trim();
+    if (!nextPrompt) return;
 
     // Roll back persisted backend history before this turn (removing its old reply & any later turns)
     if (window.quietAgent?.truncateConversationBeforeTurn) {
@@ -1765,11 +1950,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const freshLocalId = `turn_${Date.now()}`;
     const resetTurn: ChatTurn = {
       id: freshLocalId,
-      userText: targetTurn.userText,
+      userText: nextPrompt,
       timestamp: '刚刚',
       traceRunning: true,
       traceOpen: true,
-      traceSummary: '正在重新生成…',
+      traceSummary: overridePrompt !== undefined ? '正在分析修改后的请求…' : '正在重新生成…',
       traceSteps: [],
       streamChunks: [],
       waterfall: s.settings.outputMode === 'waterfall',
@@ -1793,7 +1978,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (window.quietAgent?.startRun) {
       const res = await window.quietAgent.startRun({
         conversationId: convId,
-        prompt: targetTurn.userText,
+        prompt: nextPrompt,
         attachmentIds: s.attachments.map((a) => a.id),
         modelId: s.settings.activeModelId,
         thinkingEffort: s.settings.activeThinkingEffort,
@@ -1847,6 +2032,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     } finally {
       activeBrowserAbort = null;
     }
+  },
+
+  editTurnPrompt: async (convId, targetTurnId, nextPrompt) => {
+    await get().regenerateTurn(convId, targetTurnId, nextPrompt);
   },
 
   stopGeneration: async () => {

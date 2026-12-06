@@ -1,5 +1,5 @@
 import type { ArtifactDoc, ContextUsageSnapshot } from './domain.js';
-import type { ConversationItem } from './items.js';
+import type { CompactionItem, ConversationItem } from './items.js';
 import type { ApprovalRule, SandboxBackend } from './models.js';
 import type { ToolRiskLevel } from '../tools/types.js';
 
@@ -161,6 +161,8 @@ export type RunEvent =
       itemId: string;
       callId: string;
       errorMessage: string;
+      summaryLabel?: string;
+      durationMs?: number;
     }
   | {
       type: 'artifact.upserted';
@@ -171,6 +173,15 @@ export type RunEvent =
       type: 'usage.updated';
       runId: string;
       usage: ContextUsageSnapshot;
+    }
+  | {
+      type: 'context.compacted';
+      runId: string;
+      conversationId: string;
+      item: CompactionItem;
+      usage: ContextUsageSnapshot;
+      automatic: boolean;
+      items?: ConversationItem[];
     }
   | {
       type: 'run.completed';

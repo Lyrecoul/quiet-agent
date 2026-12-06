@@ -149,6 +149,7 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
         <button
           type="button"
           className="approval-resolved-head"
+          aria-expanded={expandedResolved}
           onClick={() => setExpandedResolved((v) => !v)}
         >
           <div className="approval-resolved-left">
@@ -191,34 +192,42 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
           </div>
         </button>
 
-        {expandedResolved && (
-          <div className="approval-resolved-body">
-            {approval.reason && (
-              <div className="approval-meta-line">
-                <span className="approval-meta-k">策略说明</span>
-                <span>{approval.reason}</span>
-              </div>
-            )}
-            {approval.decisionModel && (
-              <div className="approval-meta-line">
-                <span className="approval-meta-k">决策模型</span>
-                <span>
-                  {approval.decisionModel.modelName}
-                  {approval.decisionModel.confidence > 0
-                    ? `（置信度 ${Math.round(approval.decisionModel.confidence * 100)}%）`
-                    : ''}
-                  {approval.decisionModel.reason ? ` · ${approval.decisionModel.reason}` : ''}
-                </span>
-              </div>
-            )}
-            {approval.feedback && (
-              <div className="approval-meta-line">
-                <span className="approval-meta-k">拒绝说明</span>
-                <span>{approval.feedback}</span>
-              </div>
-            )}
+        <div className="approval-resolved-shell" aria-hidden={!expandedResolved}>
+          <div className="approval-resolved-inner">
+            <div className="approval-resolved-body">
+              {approval.reason && (
+                <div className="approval-meta-line">
+                  <span className="approval-meta-k">策略说明</span>
+                  <span>{approval.reason}</span>
+                </div>
+              )}
+              {approval.decisionModel && (
+                <div className="approval-meta-line">
+                  <span className="approval-meta-k">决策模型</span>
+                  <span>
+                    {approval.decisionModel.modelName}
+                    {approval.decisionModel.confidence > 0
+                      ? `（置信度 ${Math.round(approval.decisionModel.confidence * 100)}%）`
+                      : ''}
+                    {approval.decisionModel.reason ? ` · ${approval.decisionModel.reason}` : ''}
+                  </span>
+                </div>
+              )}
+              {approval.feedback && (
+                <div className="approval-meta-line">
+                  <span className="approval-meta-k">拒绝说明</span>
+                  <span>{approval.feedback}</span>
+                </div>
+              )}
+              {!approval.reason && !approval.decisionModel && !approval.feedback && (
+                <div className="approval-meta-line">
+                  <span className="approval-meta-k">执行目标</span>
+                  <span className="mono">{approval.command}</span>
+                </div>
+              )}
+            </div>
           </div>
-        )}
+        </div>
       </div>
     );
   }

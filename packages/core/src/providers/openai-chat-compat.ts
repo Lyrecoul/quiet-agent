@@ -238,6 +238,9 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
           parameters: t.parameters,
         },
       }));
+      if (request.toolChoice) {
+        payload.tool_choice = request.toolChoice;
+      }
     }
 
     const res = await this.fetchImpl(`${base}/chat/completions`, {

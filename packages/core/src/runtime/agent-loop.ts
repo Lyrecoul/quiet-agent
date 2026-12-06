@@ -1,4 +1,11 @@
 import {
+  buildContextUsageSnapshot,
+  compactConversationHistory,
+  DEFAULT_AUTO_COMPACT_THRESHOLD,
+  shouldAutoCompact,
+  sliceEffectiveContextItems,
+} from '../context/compaction.js';
+import {
   analyzeCommandRisk,
   evaluateToolPermission,
   formatSessionRuleKey,
@@ -105,9 +112,15 @@ export interface AgentLoopParams {
   decisionModelConfig?: DecisionModelConfig;
   decisionModelTarget?: DecisionModelTarget;
   onAddApprovalRule?: (rule: ApprovalRule) => void;
+  /** Automatically compact older turns when effective context crosses threshold (default: true). */
+  autoCompact?: boolean;
+  /** Fraction of model context window that triggers auto-compaction (default: 0.80). */
+  autoCompactThreshold?: number;
   maxSteps?: number;
   signal: AbortSignal;
   onPersistItem?: (item: ConversationItem) => void;
+  /** Called when auto-compaction inserts a CompactionItem into the conversation history. */
+  onReplaceHistory?: (items: ConversationItem[]) => void;
 }
 
 function formatApprovalTarget(toolName: string, args: Record<string, unknown>): string {
@@ -124,6 +137,21 @@ function getLatestUserIntent(history: readonly ConversationItem[]): string | und
     }
   }
   return undefined;
+}
+
+const LEAKED_DSML_START_RE = /<[｜|]\s*(?:DSML|tool_calls_section_begin)\b/i;
+const PARTIAL_DSML_TAIL_RE = /<[｜|]?(?:\s*D(?:S(?:M(?:L(?:[｜|]?)?)?)?)?)?$/i;
+
+function computeSafeStreamFlushEnd(raw: string): { end: number; hitLeakedMarkup: boolean } {
+  const leakMatch = LEAKED_DSML_START_RE.exec(raw);
+  if (leakMatch) {
+    return { end: leakMatch.index, hitLeakedMarkup: true };
+  }
+  const partialMatch = PARTIAL_DSML_TAIL_RE.exec(raw);
+  if (partialMatch && partialMatch[0].length > 0) {
+    return { end: partialMatch.index, hitLeakedMarkup: false };
+  }
+  return { end: raw.length, hitLeakedMarkup: false };
 }
 
 /**
@@ -152,8 +180,11 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     decisionModelConfig,
     decisionModelTarget,
     onAddApprovalRule,
+    autoCompact = true,
+    autoCompactThreshold = DEFAULT_AUTO_COMPACT_THRESHOLD,
     signal,
     onPersistItem,
+    onReplaceHistory,
   } = params;
 
   const tools = params.tools ?? MVP_WORKSPACE_TOOLS;
@@ -161,8 +192,9 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   const sessionAllowedTools = params.sessionAllowedTools ?? new Set<string>();
   const persistentRules: ApprovalRule[] = [...(params.persistentRules ?? [])];
   const sandboxCaps = params.sandboxCapabilities ?? detectSandboxCapabilities();
-  const maxSteps = params.maxSteps ?? 8;
+  const maxSteps = params.maxSteps ?? 24;
   const history: ConversationItem[] = [...params.initialHistory];
+  let autoCompactionsThisRun = 0;
 
   const persist = (item: ConversationItem) => {
     const idx = history.findIndex((i) => i.id === item.id);
@@ -176,6 +208,54 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     const stepToolCalls = new Map<string, ToolCallItem>();
     const stepItemsById = new Map<string, ConversationItem>();
     let emittedCompleted = false;
+    let providerEmittedUsage = false;
+
+    // Auto-compact older history when approaching the active model's context window
+    if (autoCompact && autoCompactionsThisRun < 2) {
+      const preUsage = buildContextUsageSnapshot({
+        items: history,
+        modelContextWindow: model.contextWindowTokens,
+        systemPrompt,
+        tools,
+      });
+      if (shouldAutoCompact(preUsage, autoCompactThreshold)) {
+        try {
+          const outcome = await compactConversationHistory({
+            conversationId,
+            items: history,
+            provider,
+            model,
+            credentials,
+            adapter,
+            systemPrompt,
+            tools,
+            preserveRecentTurns: 2,
+            minTokensToCompact: 1_200,
+            automatic: true,
+            signal,
+          });
+          if (outcome.status === 'ok') {
+            autoCompactionsThisRun++;
+            history.splice(0, history.length, ...outcome.nextItems);
+            onReplaceHistory?.([...history]);
+            yield {
+              type: 'context.compacted',
+              runId,
+              conversationId,
+              item: outcome.compactionItem,
+              usage: outcome.usage,
+              automatic: true,
+              items: [...history],
+            };
+            yield { type: 'usage.updated', runId, usage: outcome.usage };
+          }
+        } catch {
+          // Never abort the main agent turn if background auto-compaction fails
+        }
+      }
+    }
+
+    const effectiveItems = sliceEffectiveContextItems(history);
 
     for await (const ev of adapter.stream({
       runId,
@@ -185,7 +265,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       model,
       credentials,
       systemPrompt,
-      items: history,
+      items: effectiveItems,
       tools,
       thinkingEffort,
       signal,
@@ -238,6 +318,12 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         continue;
       }
 
+      if (ev.type === 'usage.updated') {
+        providerEmittedUsage = true;
+        yield ev;
+        continue;
+      }
+
       if (ev.type === 'run.completed') {
         emittedCompleted = true;
         // Delay emitting final run.completed until we know whether tool calls need another turn
@@ -250,6 +336,19 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       }
 
       yield ev;
+    }
+
+    if (!providerEmittedUsage) {
+      yield {
+        type: 'usage.updated',
+        runId,
+        usage: buildContextUsageSnapshot({
+          items: history,
+          modelContextWindow: model.contextWindowTokens,
+          systemPrompt,
+          tools,
+        }),
+      };
     }
 
     // If the model didn't emit any tool calls (or fixture already ran synthetic tools), we are done!
@@ -583,6 +682,8 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           itemId: tc.id,
           callId: tc.callId,
           errorMessage: res.outputText,
+          summaryLabel: res.summaryLabel,
+          durationMs,
         };
       } else {
         persist({
@@ -624,6 +725,142 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       };
       persist(toolResultItem);
     }
+  }
+
+  // Reached maxSteps while still calling tools: run one final wrap-up turn with
+  // `tools` still declared + `toolChoice: 'none'` (keeps provider tool-schema templates
+  // valid so DeepSeek / chat-compat relays do NOT leak raw `<｜DSML｜calls>` tokens)
+  // plus an ephemeral trailing user directive telling the model to stop and summarize.
+  const wrapUpTurnId = `${turnId}_wrapup`;
+  const wrapItemsById = new Map<string, ConversationItem>();
+  const wrapUpDirective: ConversationItem = {
+    id: `${wrapUpTurnId}_directive`,
+    conversationId,
+    turnId: wrapUpTurnId,
+    createdAt: new Date().toISOString(),
+    type: 'user_message',
+    text: `[系统提示] 本轮已达到单轮工具调用步数上限（${maxSteps} 步），当前已禁止继续调用任何工具。请直接用清晰的 Markdown 向用户总结：1）已完成的工作与关键结果；2）尚未完成的部分与建议的下一步。不要输出任何工具调用指令或 DSML/XML 标签。`,
+    attachmentIds: [],
+  };
+  const wrapUpItems = [...sliceEffectiveContextItems(history), wrapUpDirective];
+
+  let wrapRawText = '';
+  let wrapEmittedLen = 0;
+  let wrapHitLeak = false;
+  let wrapAssistantItemId: string | null = null;
+  let wrapEmittedProse = '';
+
+  for await (const ev of adapter.stream({
+    runId,
+    conversationId,
+    turnId: wrapUpTurnId,
+    provider,
+    model,
+    credentials,
+    systemPrompt: `${systemPrompt}\n\n[System Note] Tool step limit (${maxSteps}) reached. Tool calling is disabled for this turn; summarize completed work and next steps in plain Markdown.`,
+    items: wrapUpItems,
+    tools,
+    toolChoice: 'none',
+    thinkingEffort,
+    signal,
+  })) {
+    if (ev.type === 'run.started' || ev.type === 'run.completed') {
+      continue;
+    }
+    if (ev.type === 'tool_call.arguments_delta') {
+      continue;
+    }
+    if (ev.type === 'item.added') {
+      if (ev.item.type === 'tool_call') {
+        continue;
+      }
+      wrapItemsById.set(ev.item.id, ev.item);
+      if (ev.item.type === 'assistant_message') {
+        wrapAssistantItemId = ev.item.id;
+      }
+      persist(ev.item);
+      yield ev;
+      continue;
+    }
+    if (ev.type === 'reasoning.delta') {
+      const cur = wrapItemsById.get(ev.itemId);
+      if (cur?.type === 'reasoning') {
+        const updated = { ...cur, text: cur.text + ev.delta };
+        wrapItemsById.set(ev.itemId, updated);
+        persist(updated);
+      }
+      yield ev;
+      continue;
+    }
+    if (ev.type === 'text.delta') {
+      wrapAssistantItemId = ev.itemId;
+      if (wrapHitLeak) {
+        continue;
+      }
+      wrapRawText += ev.delta;
+      const { end, hitLeakedMarkup } = computeSafeStreamFlushEnd(wrapRawText);
+      if (hitLeakedMarkup) {
+        wrapHitLeak = true;
+      }
+      if (end > wrapEmittedLen) {
+        const cleanDelta = wrapRawText.slice(wrapEmittedLen, end);
+        wrapEmittedLen = end;
+        wrapEmittedProse += cleanDelta;
+        const cur = wrapItemsById.get(ev.itemId);
+        if (cur?.type === 'assistant_message') {
+          const updated = { ...cur, text: cur.text + cleanDelta };
+          wrapItemsById.set(ev.itemId, updated);
+          persist(updated);
+        }
+        yield { ...ev, delta: cleanDelta };
+      }
+      continue;
+    }
+    if (ev.type === 'run.error' || ev.type === 'run.cancelled') {
+      yield ev;
+      return;
+    }
+    yield ev;
+  }
+
+  // Flush any safe tail held back during partial `<` check
+  if (!wrapHitLeak && wrapAssistantItemId && wrapRawText.length > wrapEmittedLen) {
+    const tailDelta = wrapRawText.slice(wrapEmittedLen);
+    wrapEmittedProse += tailDelta;
+    const cur = wrapItemsById.get(wrapAssistantItemId);
+    if (cur?.type === 'assistant_message') {
+      const updated = { ...cur, text: cur.text + tailDelta };
+      wrapItemsById.set(wrapAssistantItemId, updated);
+      persist(updated);
+    }
+    yield { type: 'text.delta', runId, itemId: wrapAssistantItemId, delta: tailDelta };
+  }
+
+  // If the model still produced no usable summary (e.g. relay emitted only leaked DSML),
+  // emit a clean human-readable wrap-up notice so the user never sees blank/broken output.
+  if (wrapEmittedProse.trim().length === 0) {
+    const fallbackText = `已达到本轮工具调用步数上限（${maxSteps} 步），以上工具步骤均已执行完毕。如需继续执行剩余检查或操作，请回复「继续」。`;
+    const fallbackItemId = wrapAssistantItemId ?? `${wrapUpTurnId}_fallback`;
+    if (!wrapItemsById.has(fallbackItemId)) {
+      const fallbackItem: ConversationItem = {
+        id: fallbackItemId,
+        conversationId,
+        turnId: wrapUpTurnId,
+        createdAt: new Date().toISOString(),
+        type: 'assistant_message',
+        text: fallbackText,
+        status: 'completed',
+        modelId: model.id,
+      };
+      persist(fallbackItem);
+      yield { type: 'item.added', runId, item: fallbackItem };
+    } else {
+      const cur = wrapItemsById.get(fallbackItemId);
+      if (cur?.type === 'assistant_message') {
+        persist({ ...cur, text: fallbackText, status: 'completed' });
+      }
+    }
+    yield { type: 'text.delta', runId, itemId: fallbackItemId, delta: fallbackText };
   }
 
   yield { type: 'run.completed', runId, conversationId, finishReason: 'tool_limit' };

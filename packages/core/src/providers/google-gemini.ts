@@ -268,6 +268,9 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
           })),
         },
       ];
+      if (request.toolChoice === 'none') {
+        body.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
+      }
     }
 
     const url = `${base}/v1beta/models/${encodeURIComponent(model.id)}:streamGenerateContent?alt=sse`;

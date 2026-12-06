@@ -80,6 +80,8 @@ const bridge: Partial<QuietAgentBridge> = {
     ipcRenderer.invoke('conversations:truncateBeforeTurn', conversationId, turnId),
   listArtifacts: (conversationId: string) => ipcRenderer.invoke('artifacts:list', conversationId),
 
+  getContextUsage: (conversationId: string, modelId?: string) =>
+    ipcRenderer.invoke('context:usage', conversationId, modelId),
   compactContext: (conversationId: string) => ipcRenderer.invoke('context:compact', conversationId),
 
   getSandboxCapabilities: () => ipcRenderer.invoke('sandbox:capabilities'),

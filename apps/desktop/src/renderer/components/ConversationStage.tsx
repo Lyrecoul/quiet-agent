@@ -4,6 +4,8 @@ import {
   FileText,
   Globe,
   Lightbulb,
+  Minimize2,
+  Pencil,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -17,7 +19,8 @@ import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
 import { ApprovalCard } from './ApprovalCard';
 import { HighlightedCode } from './HighlightedCode';
-import type { ChatTurn } from '../data/seedData';
+import type { ChatTurn, CompactionBannerState } from '../data/seedData';
+import { formatTokensCompact } from '../utils/time';
 
 const QUICK_PROMPTS = [
   {
@@ -39,6 +42,8 @@ const QUICK_PROMPTS = [
 
 export function ConversationStage() {
   const activeConvId = useAppStore((s) => s.activeConvId);
+  const loadingConvId = useAppStore((s) => s.loadingConvId);
+  const runningId = useAppStore((s) => s.runningId);
   const turnsByConv = useAppStore((s) => s.turnsByConv);
   const agentMode = useAppStore((s) => s.settings.activeAgentMode);
   const setAgentMode = useAppStore((s) => s.setAgentMode);
@@ -47,34 +52,100 @@ export function ConversationStage() {
   const resolveTurnApproval = useAppStore((s) => s.resolveTurnApproval);
   const toggleTurnTrace = useAppStore((s) => s.toggleTurnTrace);
   const regenerateTurn = useAppStore((s) => s.regenerateTurn);
+  const editTurnPrompt = useAppStore((s) => s.editTurnPrompt);
   const showToast = useAppStore((s) => s.showToast);
 
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
+  const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editComposingRef = useRef(false);
   const prevTurnStateRef = useRef<{
     convId: string | null;
     count: number;
     lastId: string | null;
     lastStatus: ChatTurn['status'] | null;
+    wasWorking: boolean;
     lastHasProse: boolean;
-  }>({ convId: null, count: 0, lastId: null, lastStatus: null, lastHasProse: false });
+  }>({
+    convId: null,
+    count: 0,
+    lastId: null,
+    lastStatus: null,
+    wasWorking: false,
+    lastHasProse: false,
+  });
   const userPausedTraceFollowRef = useRef(false);
   const proseAnchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
+  const [copiedUserId, setCopiedUserId] = useState<string | null>(null);
+  const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
+  const [editingInitialText, setEditingInitialText] = useState('');
+  const [editingHasText, setEditingHasText] = useState(false);
   const [expandedTraceCmds, setExpandedTraceCmds] = useState<Record<string, boolean>>({});
+  const [expandedCompactions, setExpandedCompactions] = useState<Record<string, boolean>>({});
 
   useSmoothWheelScroll(stageScrollRef);
 
-  const turns: ChatTurn[] = activeConvId ? (turnsByConv[activeConvId] ?? []) : [];
-  const isEmpty = !activeConvId || turns.length === 0;
+  const loadedTurns = activeConvId ? turnsByConv[activeConvId] : undefined;
+  const turns: ChatTurn[] = loadedTurns ?? [];
+  const isLoadingConv = Boolean(
+    activeConvId &&
+      (loadingConvId === activeConvId ||
+        (loadedTurns === undefined && Boolean(window.quietAgent?.getConversationItems)))
+  );
+  const isEmpty = !activeConvId || (!isLoadingConv && turns.length === 0);
   const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
   const lastHasProse = Boolean(
     lastTurn &&
       ((lastTurn.streamChunks && lastTurn.streamChunks.length > 0) ||
         (lastTurn.proseParagraphs && lastTurn.proseParagraphs.length > 0))
   );
-  const isWorkingPhase = Boolean(lastTurn && lastTurn.status === 'streaming' && !lastHasProse);
+  const hasActiveApproval = Boolean(
+    lastTurn?.approvals?.some((a) => a.phase === 'pending' || a.phase === 'evaluating')
+  );
+  const isWorkingPhase = Boolean(
+    lastTurn &&
+      lastTurn.status === 'streaming' &&
+      (Boolean(lastTurn.traceRunning) || hasActiveApproval)
+  );
+
+  const getWorkingTailBottom = useCallback((el: HTMLElement): { workingBottom: number; safeBottom: number } | null => {
+    const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
+    if (!lastTurnEl) return null;
+    const traceEl = lastTurnEl.querySelector<HTMLElement>('.trace-block');
+    const approvalEl = lastTurnEl.querySelector<HTMLElement>('.approval-stack');
+    if (!traceEl && !approvalEl) return null;
+
+    const workingBottom = Math.max(
+      traceEl ? traceEl.getBoundingClientRect().bottom : -Infinity,
+      approvalEl ? approvalEl.getBoundingClientRect().bottom : -Infinity
+    );
+    const scRect = el.getBoundingClientRect();
+    const dockEl = document.getElementById('composerIsland') ?? document.getElementById('composerDock');
+    const dockTop = dockEl ? dockEl.getBoundingClientRect().top : scRect.bottom - 190;
+    const safeBottom = Math.min(scRect.bottom - 24, dockTop - 22);
+    return { workingBottom, safeBottom };
+  }, []);
+
+  const followWorkingTail = useCallback(
+    (smooth = false) => {
+      const el = stageScrollRef.current;
+      if (!el || userPausedTraceFollowRef.current) return;
+      const metrics = getWorkingTailBottom(el);
+      if (!metrics) return;
+      const delta = metrics.workingBottom - metrics.safeBottom;
+      if (delta > 1) {
+        const targetTop = Math.min(el.scrollHeight - el.clientHeight, el.scrollTop + delta);
+        if (smooth) {
+          el.scrollTo({ top: targetTop, behavior: 'smooth' });
+        } else {
+          el.scrollTop = targetTop;
+        }
+      }
+    },
+    [getWorkingTailBottom]
+  );
 
   const updateScrollDownCue = useCallback(() => {
     const el = stageScrollRef.current;
@@ -92,15 +163,9 @@ export function ConversationStage() {
         userPausedTraceFollowRef.current = true;
       } else if (e.deltaY > 4 && userPausedTraceFollowRef.current) {
         // Resume trace auto-follow if the user scrolls back down near the working tail
-        const tailEl =
-          el.querySelector<HTMLElement>('.turn:last-child .approval-stack') ??
-          el.querySelector<HTMLElement>('.turn:last-child .trace-block');
-        if (tailEl) {
-          const scRect = el.getBoundingClientRect();
-          const tailRect = tailEl.getBoundingClientRect();
-          if (tailRect.bottom <= scRect.bottom - 130) {
-            userPausedTraceFollowRef.current = false;
-          }
+        const metrics = getWorkingTailBottom(el);
+        if (metrics && metrics.workingBottom <= metrics.safeBottom + 60) {
+          userPausedTraceFollowRef.current = false;
         }
       }
     };
@@ -111,7 +176,7 @@ export function ConversationStage() {
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', onWheel);
     };
-  }, [updateScrollDownCue, turns.length, activeConvId]);
+  }, [updateScrollDownCue, getWorkingTailBottom, turns.length, activeConvId]);
 
   useEffect(() => {
     return () => {
@@ -141,8 +206,6 @@ export function ConversationStage() {
       if (proseEl) {
         const turnRect = lastTurnEl.getBoundingClientRect();
         const proseRect = proseEl.getBoundingClientRect();
-        // If approvals/trace header push prose far down, anchor directly to prose top;
-        // otherwise anchor cleanly to the turn header so prompt + collapsed trace + prose top all sit in view.
         if (proseRect.top - turnRect.top > 220) {
           scrollElementToTop(proseEl, 'smooth');
           return;
@@ -155,10 +218,10 @@ export function ConversationStage() {
 
   // Scroll discipline:
   // 1) Anchor to the top of `.turn:last-child` ONCE when sending a new message OR clicking Regenerate.
-  // 2) During thinking / tool-calling / approval (before final prose starts), gently auto-follow the
-  //    working tail above the composer dock unless the user manually scrolls up to inspect history.
-  // 3) The moment final prose begins (and trace collapses), smoothly scroll back to the top of the
-  //    answer, then NEVER hijack scroll while prose tokens stream in.
+  // 2) During thinking / tool-calling / approval (`isWorkingPhase`), continuously follow the bottom of
+  //    the working content right above the composer island via ResizeObserver unless user scrolls up.
+  // 3) The moment working finishes and final prose begins (trace collapses), smoothly glide back to
+  //    the top of the answer, then NEVER hijack scroll while prose tokens stream in.
   useEffect(() => {
     const prev = prevTurnStateRef.current;
     const next = {
@@ -166,6 +229,7 @@ export function ConversationStage() {
       count: turns.length,
       lastId: lastTurn?.id ?? null,
       lastStatus: lastTurn?.status ?? null,
+      wasWorking: isWorkingPhase,
       lastHasProse,
     };
     prevTurnStateRef.current = next;
@@ -178,11 +242,12 @@ export function ConversationStage() {
       lastTurn.status === 'streaming' &&
       (!sameConv || prev.lastStatus !== 'streaming' || turns.length !== prev.count);
 
-    const proseJustStarted =
+    const transitionedToFinalProse =
       sameConv &&
       prev.lastId === lastTurn.id &&
-      !prev.lastHasProse &&
-      lastHasProse;
+      lastHasProse &&
+      !isWorkingPhase &&
+      (prev.wasWorking || !prev.lastHasProse);
 
     const finishedWaterfallTurn =
       sameConv &&
@@ -197,7 +262,7 @@ export function ConversationStage() {
         const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
         if (lastTurnEl) scrollElementToTop(lastTurnEl, 'smooth');
       });
-    } else if (proseJustStarted || finishedWaterfallTurn) {
+    } else if (transitionedToFinalProse || finishedWaterfallTurn) {
       if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
       requestAnimationFrame(() => {
         const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
@@ -206,15 +271,13 @@ export function ConversationStage() {
         const turnRect = lastTurnEl.getBoundingClientRect();
         // Only anchor if user hasn't scrolled far up into earlier turns
         if (turnRect.top <= scRect.bottom + 160) {
-          // Immediately glide to the turn top as the trace begins its 300ms collapse (avoids double-jump)
           scrollElementToTop(lastTurnEl, 'smooth');
-          // Fine-align once after the 300ms trace-collapse grid transition completes
           proseAnchorTimerRef.current = setTimeout(() => {
             if (!userPausedTraceFollowRef.current) {
               anchorToProseTop(el);
             }
             updateScrollDownCue();
-          }, 330);
+          }, 340);
         }
         updateScrollDownCue();
       });
@@ -225,48 +288,48 @@ export function ConversationStage() {
     lastTurn?.id,
     lastTurn?.status,
     lastTurn?.waterfall,
+    isWorkingPhase,
     lastHasProse,
     scrollElementToTop,
     anchorToProseTop,
     updateScrollDownCue,
   ]);
 
-  // Auto-follow the growing thinking/tool/approval tail while Agent is working (before prose starts)
-  const traceSteps = lastTurn?.traceSteps;
-  const lastTraceStep = traceSteps && traceSteps.length > 0 ? traceSteps[traceSteps.length - 1] : null;
-  const approvals = lastTurn?.approvals;
-  const lastApproval = approvals && approvals.length > 0 ? approvals[approvals.length - 1] : null;
-  const workingSignal = `${traceSteps?.length ?? 0}:${lastTraceStep?.detail?.length ?? 0}:${lastTraceStep?.status ?? ''}:${approvals?.length ?? 0}:${lastApproval?.phase ?? ''}`;
+  // Continuous ResizeObserver-driven auto-follow during thinking / tool-calling / approval
+  const traceCount = lastTurn?.traceSteps?.length ?? 0;
+  const approvalSig = (lastTurn?.approvals ?? []).map((a) => `${a.id}:${a.phase}`).join(',');
 
   useEffect(() => {
-    if (!isWorkingPhase || userPausedTraceFollowRef.current) return;
+    if (!isWorkingPhase) return;
     const el = stageScrollRef.current;
     if (!el) return;
 
-    const rafId = requestAnimationFrame(() => {
-      if (userPausedTraceFollowRef.current) return;
-      const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
-      if (!lastTurnEl) return;
-      const tailEl =
-        lastTurnEl.querySelector<HTMLElement>('.approval-stack') ??
-        lastTurnEl.querySelector<HTMLElement>('.trace-block');
-      if (!tailEl) return;
+    const tick = () => {
+      followWorkingTail(false);
+      updateScrollDownCue();
+    };
 
-      const scRect = el.getBoundingClientRect();
-      const tailRect = tailEl.getBoundingClientRect();
-      const safeBottom = scRect.bottom - 185;
-      if (tailRect.bottom > safeBottom) {
-        const delta = tailRect.bottom - safeBottom;
-        el.scrollTo({
-          top: el.scrollTop + delta,
-          behavior: delta > 140 ? 'smooth' : 'auto',
-        });
-      }
+    const rafId = requestAnimationFrame(tick);
+    const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
+    if (!lastTurnEl || typeof ResizeObserver === 'undefined') {
+      return () => cancelAnimationFrame(rafId);
+    }
+
+    const ro = new ResizeObserver(() => {
+      followWorkingTail(false);
       updateScrollDownCue();
     });
+    ro.observe(lastTurnEl);
+    const traceInner = lastTurnEl.querySelector<HTMLElement>('.trace-timeline');
+    const approvalStack = lastTurnEl.querySelector<HTMLElement>('.approval-stack');
+    if (traceInner) ro.observe(traceInner);
+    if (approvalStack) ro.observe(approvalStack);
 
-    return () => cancelAnimationFrame(rafId);
-  }, [isWorkingPhase, workingSignal, updateScrollDownCue]);
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [isWorkingPhase, traceCount, approvalSig, followWorkingTail, updateScrollDownCue]);
 
   const scrollToLatest = () => {
     const el = stageScrollRef.current;
@@ -275,12 +338,18 @@ export function ConversationStage() {
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
-  const copyText = async (text: string, mode: { kind: 'code'; id: string } | { kind: 'turn'; id: string }) => {
+  const copyText = async (
+    text: string,
+    mode: { kind: 'code'; id: string } | { kind: 'turn'; id: string } | { kind: 'user'; id: string }
+  ) => {
     try {
       await navigator.clipboard.writeText(text);
       if (mode.kind === 'code') {
         setCopiedCodeId(mode.id);
         setTimeout(() => setCopiedCodeId((cur) => (cur === mode.id ? null : cur)), 1600);
+      } else if (mode.kind === 'user') {
+        setCopiedUserId(mode.id);
+        setTimeout(() => setCopiedUserId((cur) => (cur === mode.id ? null : cur)), 1600);
       } else {
         setCopiedTurnId(mode.id);
         setTimeout(() => setCopiedTurnId((cur) => (cur === mode.id ? null : cur)), 1600);
@@ -288,6 +357,111 @@ export function ConversationStage() {
     } catch {
       showToast('复制失败，请检查剪贴板权限');
     }
+  };
+
+  const syncEditTextareaHeight = useCallback((growOnly = false) => {
+    const ta = editTextareaRef.current;
+    if (!ta) return;
+    if (growOnly) {
+      if (ta.scrollHeight > ta.clientHeight) {
+        ta.style.height = `${Math.min(240, Math.max(44, ta.scrollHeight))}px`;
+      }
+      return;
+    }
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(240, Math.max(44, ta.scrollHeight))}px`;
+  }, []);
+
+  const startEditTurn = useCallback((turn: ChatTurn) => {
+    if (runningId) return;
+    editComposingRef.current = false;
+    setEditingInitialText(turn.userText);
+    setEditingHasText(Boolean(turn.userText.trim()));
+    setEditingTurnId(turn.id);
+  }, [runningId]);
+
+  const cancelEditTurn = useCallback(() => {
+    editComposingRef.current = false;
+    setEditingTurnId(null);
+  }, []);
+
+  const submitEditTurn = useCallback(async () => {
+    if (!activeConvId || !editingTurnId || runningId) return;
+    const nextText = (editTextareaRef.current?.value ?? editingInitialText).trim();
+    if (!nextText) return;
+    const targetId = editingTurnId;
+    editComposingRef.current = false;
+    setEditingTurnId(null);
+    await editTurnPrompt(activeConvId, targetId, nextText);
+  }, [activeConvId, editingTurnId, editingInitialText, editTurnPrompt, runningId]);
+
+  useEffect(() => {
+    setEditingTurnId(null);
+  }, [activeConvId]);
+
+  useEffect(() => {
+    if (!editingTurnId) return;
+    const rafId = requestAnimationFrame(() => {
+      const ta = editTextareaRef.current;
+      if (!ta) return;
+      syncEditTextareaHeight(false);
+      ta.focus({ preventScroll: true });
+      const len = ta.value.length;
+      ta.setSelectionRange(len, len);
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [editingTurnId, syncEditTextareaHeight]);
+
+  const renderCompactionBanner = (banner: CompactionBannerState) => {
+    const open = Boolean(expandedCompactions[banner.id]);
+    const saved = Math.max(0, banner.tokensBefore - banner.tokensAfter);
+    const titlePrefix = banner.automatic ? '已自动压缩较早上下文' : '已压缩较早上下文';
+    const metaParts: string[] = [];
+    if (banner.compactedTurns && banner.compactedTurns > 0) {
+      metaParts.push(`${banner.compactedTurns} 轮对话`);
+    }
+    if (saved > 0) {
+      metaParts.push(`节省 ${formatTokensCompact(saved)} tokens`);
+    }
+    return (
+      <div key={banner.id} className={`compaction-divider${open ? ' open' : ''}`}>
+        <div className="compaction-divider-bar">
+          <span className="compaction-divider-rule" aria-hidden="true" />
+          <button
+            type="button"
+            className="compaction-divider-pill"
+            aria-expanded={open}
+            title="点击展开或收起上下文压缩摘要"
+            onClick={() =>
+              setExpandedCompactions((prev) => ({ ...prev, [banner.id]: !prev[banner.id] }))
+            }
+          >
+            <Minimize2 size={12} strokeWidth={1.7} />
+            <span>{titlePrefix}</span>
+            {metaParts.length > 0 && (
+              <span className="compaction-divider-meta">· {metaParts.join(' · ')}</span>
+            )}
+            <ChevronDown size={12.5} strokeWidth={1.6} className="compaction-divider-chevron" />
+          </button>
+          <span className="compaction-divider-rule" aria-hidden="true" />
+        </div>
+        <div className="compaction-summary-shell" aria-hidden={!open}>
+          <div className="compaction-summary-inner">
+            <div className="compaction-summary-card">
+              <div className="compaction-summary-head">
+                <span>上下文摘要快照</span>
+                <span className="mono">
+                  {formatTokensCompact(banner.tokensBefore)} → {formatTokensCompact(banner.tokensAfter)} tokens
+                </span>
+              </div>
+              <div className="compaction-summary-prose">
+                <MarkdownProse content={banner.summaryText} streaming={false} mode="stream" />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
   };
 
   const renderTurnProseText = (turn: ChatTurn): string => {
@@ -337,7 +511,17 @@ export function ConversationStage() {
                     key={item.label}
                     type="button"
                     className="quick-prompt-item"
-                    onClick={() => setDraft(item.prompt)}
+                    onClick={() => {
+                      setDraft(item.prompt);
+                      requestAnimationFrame(() => {
+                        const ta = document.querySelector<HTMLTextAreaElement>('.composer-textarea');
+                        if (ta) {
+                          ta.focus({ preventScroll: true });
+                          const len = ta.value.length;
+                          ta.setSelectionRange(len, len);
+                        }
+                      });
+                    }}
                   >
                     <Icon size={15} strokeWidth={1.5} />
                     {item.label}
@@ -346,13 +530,108 @@ export function ConversationStage() {
               })}
             </div>
           </>
+        ) : isLoadingConv ? (
+          <div className="reading-container" id="chatStream" aria-busy="true" />
         ) : (
           <div key={activeConvId} className="reading-container stage-slide-in" id="chatStream">
-            {turns.map((turn) => (
+            {turns.map((turn) => {
+              const isEditing = editingTurnId === turn.id;
+              return (
               <div key={turn.id} className="turn">
-                <div className="user-row">
-                  <div className="user-bubble-wrap">
-                    <div className="user-bubble">{turn.userText}</div>
+                {turn.compactionsBefore?.map((banner) => renderCompactionBanner(banner))}
+                <div className={`user-row${isEditing ? ' is-editing' : ''}`}>
+                  <div className={`user-bubble-wrap${isEditing ? ' is-editing' : ''}`}>
+                    {isEditing ? (
+                      <div className="user-edit-card">
+                        <textarea
+                          key={turn.id}
+                          ref={editTextareaRef}
+                          className="user-edit-textarea"
+                          rows={2}
+                          defaultValue={editingInitialText}
+                          placeholder="修改消息内容…"
+                          onCompositionStart={() => {
+                            editComposingRef.current = true;
+                          }}
+                          onCompositionEnd={(e) => {
+                            editComposingRef.current = false;
+                            setEditingHasText(Boolean(e.currentTarget.value.trim()));
+                            syncEditTextareaHeight(false);
+                          }}
+                          onBlur={() => {
+                            editComposingRef.current = false;
+                          }}
+                          onChange={(e) => {
+                            const nativeComposing = Boolean(
+                              (e.nativeEvent as InputEvent | undefined)?.isComposing
+                            );
+                            if (editComposingRef.current || nativeComposing) {
+                              syncEditTextareaHeight(true);
+                              return;
+                            }
+                            setEditingHasText(Boolean(e.target.value.trim()));
+                            syncEditTextareaHeight(false);
+                          }}
+                          onKeyDown={(e) => {
+                            const composing =
+                              editComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
+                            if (e.key === 'Escape' && !composing) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              cancelEditTurn();
+                              return;
+                            }
+                            if (e.key === 'Enter' && !e.shiftKey && !composing) {
+                              e.preventDefault();
+                              void submitEditTurn();
+                            }
+                          }}
+                        />
+                        <div className="user-edit-footer">
+                          <span className="user-edit-hint">Enter 发送 · Shift+Enter 换行 · Esc 取消</span>
+                          <div className="user-edit-actions">
+                            <button
+                              type="button"
+                              className="btn-ghost user-edit-cancel"
+                              onClick={cancelEditTurn}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-primary user-edit-submit"
+                              disabled={!editingHasText || Boolean(runningId)}
+                              onClick={() => void submitEditTurn()}
+                            >
+                              保存并发送
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="user-bubble">{turn.userText}</div>
+                        <div className={`user-bubble-actions${copiedUserId === turn.id ? ' is-copied' : ''}`}>
+                          <button
+                            type="button"
+                            className="msg-action-btn"
+                            title={copiedUserId === turn.id ? '已复制' : '复制消息'}
+                            onClick={() => void copyText(turn.userText, { kind: 'user', id: turn.id })}
+                          >
+                            <CopyIconMorph copied={copiedUserId === turn.id} size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="msg-action-btn"
+                            title={runningId ? '输出中暂不可编辑' : '编辑并重新发送'}
+                            disabled={Boolean(runningId)}
+                            onClick={() => startEditTurn(turn)}
+                          >
+                            <Pencil size={13.5} strokeWidth={1.6} />
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -454,6 +733,7 @@ export function ConversationStage() {
                         key={appr.id}
                         approval={appr}
                         onResolve={(resolution) => {
+                          userPausedTraceFollowRef.current = false;
                           if (activeConvId) {
                             resolveTurnApproval(activeConvId, turn.id, appr.id, resolution);
                           }
@@ -572,8 +852,11 @@ export function ConversationStage() {
                     </button>
                   </div>
                 )}
+
+                {turn.compactionsAfter?.map((banner) => renderCompactionBanner(banner))}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

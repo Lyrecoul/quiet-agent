@@ -107,6 +107,12 @@ export interface CompactionItem extends BaseConversationItem {
   summaryText: string;
   tokensBefore: number;
   tokensAfter: number;
+  /** Number of older user turns folded into this compaction boundary. */
+  compactedTurns?: number;
+  /** Strategy used to produce this compaction summary. */
+  strategy?: 'native' | 'model_summary' | 'extractive';
+  /** True when triggered automatically by context-window threshold during an agent run. */
+  automatic?: boolean;
 }
 
 export type ConversationItem =
