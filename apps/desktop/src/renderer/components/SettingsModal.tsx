@@ -10,19 +10,28 @@ import {
   RefreshCw,
   Search,
   Shield,
+  ShieldCheck,
+  ShieldOff,
+  Sparkles,
   Trash2,
   Type,
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_DECISION_MODEL_CONFIG,
+  DEFAULT_SANDBOX_POLICY,
   PERMISSION_PRESET_META,
+  type DecisionModelMode,
+  type LinkOpenPolicy,
   type ModelsDevProviderPreset,
   type OutputMode,
+  type PermissionPresetId,
   type PlanReviewPolicy,
   type ProseFontId,
   type ProviderProtocol,
   type QueueBehavior,
   type ReadingMeasureId,
+  type SandboxMode,
   type ThemeId,
 } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
@@ -100,12 +109,41 @@ function formatSyncErrorDisplay(message: string): string {
   return message;
 }
 
+const PERMISSION_PRESET_OPTIONS: QuietSelectOption<PermissionPresetId>[] = (
+  ['review', 'default', 'auto', 'turbo'] as PermissionPresetId[]
+).map((id) => {
+  const m = PERMISSION_PRESET_META[id];
+  return {
+    value: id,
+    label: m.suffix ? `${m.label} (${m.suffix})` : m.label,
+    desc: m.description,
+  };
+});
+
+const RULE_ACTION_OPTIONS: QuietSelectOption<'allow' | 'deny'>[] = [
+  { value: 'allow', label: '允许', desc: '自动放行匹配的调用' },
+  { value: 'deny', label: '拒绝', desc: '直接拦截并阻止执行' },
+];
+
+const RULE_TOOL_OPTIONS: QuietSelectOption<string>[] = [
+  { value: 'run_command', label: '终端命令', desc: 'run_command · 按命令前缀匹配，如 pnpm test' },
+  { value: 'write_file', label: '写入文件', desc: 'write_file · 按路径前缀匹配，留空匹配全部' },
+  { value: 'edit_file', label: '编辑文件', desc: 'edit_file · 按路径前缀匹配，留空匹配全部' },
+  { value: 'read_file', label: '读取文件', desc: 'read_file · 按路径前缀匹配，留空匹配全部' },
+  { value: '*', label: '全部工具', desc: '* · 适用于所有工作区工具' },
+];
+
 type ModelFilter = 'all' | 'enabled' | 'vision' | 'reasoning' | 'tools';
 
 export function SettingsModal() {
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const settingsTab = useAppStore((s) => s.settingsTab);
   const settings = useAppStore((s) => s.settings);
+  const sandboxSettings = settings.sandbox ?? DEFAULT_SANDBOX_POLICY;
+  const decisionModelSettings = settings.decisionModel ?? DEFAULT_DECISION_MODEL_CONFIG;
+  const approvalRules = settings.approvalRules ?? [];
+  const linkOpenPolicy = settings.linkOpenPolicy ?? 'ask';
+  const trustedLinkDomains = settings.trustedLinkDomains ?? [];
   const providers = useAppStore((s) => s.providers);
   const models = useAppStore((s) => s.models);
   const modelsDevPresets = useAppStore((s) => s.modelsDevPresets);
@@ -118,10 +156,17 @@ export function SettingsModal() {
   const setReadingMeasure = useAppStore((s) => s.setReadingMeasure);
   const setStickyPromptMode = useAppStore((s) => s.setStickyPromptMode);
   const setOutputMode = useAppStore((s) => s.setOutputMode);
+  const setPermissionPreset = useAppStore((s) => s.setPermissionPreset);
+  const updateSandboxPolicy = useAppStore((s) => s.updateSandboxPolicy);
+  const updateDecisionModelConfig = useAppStore((s) => s.updateDecisionModelConfig);
+  const addApprovalRule = useAppStore((s) => s.addApprovalRule);
+  const removeApprovalRule = useAppStore((s) => s.removeApprovalRule);
+  const sandboxCapabilities = useAppStore((s) => s.sandboxCapabilities);
   const setPlanReviewPolicy = useAppStore((s) => s.setPlanReviewPolicy);
   const setQueueBehavior = useAppStore((s) => s.setQueueBehavior);
   const setShowEnvBar = useAppStore((s) => s.setShowEnvBar);
-  const setActivePopover = useAppStore((s) => s.setActivePopover);
+  const setLinkOpenPolicy = useAppStore((s) => s.setLinkOpenPolicy);
+  const removeTrustedLinkDomain = useAppStore((s) => s.removeTrustedLinkDomain);
   const updateProviderDraft = useAppStore((s) => s.updateProviderDraft);
   const saveProviderToDesktop = useAppStore((s) => s.saveProviderToDesktop);
   const addCustomProvider = useAppStore((s) => s.addCustomProvider);
@@ -156,6 +201,11 @@ export function SettingsModal() {
   const [creatingProvider, setCreatingProvider] = useState(false);
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
   const [catalogNotice, setCatalogNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Persistent approval rule draft inputs
+  const [newRuleAction, setNewRuleAction] = useState<'allow' | 'deny'>('allow');
+  const [newRuleTool, setNewRuleTool] = useState<string>('run_command');
+  const [newRulePattern, setNewRulePattern] = useState('');
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const pmListScrollRef = useRef<HTMLDivElement | null>(null);
@@ -195,6 +245,38 @@ export function SettingsModal() {
   }, [providerModels, modelSearch, modelFilter]);
 
   const enabledProvidersCount = providers.filter((p) => p.enabled).length;
+
+  const decisionModelOptions = useMemo<QuietSelectOption<string>[]>(() => {
+    const enabledProviderMap = new Map(providers.filter((p) => p.enabled).map((p) => [p.id, p]));
+    const modelOpts: QuietSelectOption<string>[] = models
+      .filter((m) => m.enabled !== false && enabledProviderMap.has(m.providerId))
+      .map((m) => {
+        const prov = enabledProviderMap.get(m.providerId);
+        return {
+          value: m.id,
+          label: m.displayName,
+          desc: `${prov?.name ?? m.providerId} · ${m.capabilitiesSummary}`,
+        };
+      });
+    return [
+      {
+        value: 'follow_active',
+        label: '跟随当前对话模型',
+        desc: '自动复用当前会话选中的推理模型（关闭深度思考以提速）',
+      },
+      ...modelOpts,
+    ];
+  }, [models, providers]);
+
+  const handleAddRule = () => {
+    if (newRuleTool === 'run_command' && !newRulePattern.trim()) return;
+    addApprovalRule({
+      action: newRuleAction,
+      toolName: newRuleTool,
+      pattern: newRulePattern.trim() || undefined,
+    });
+    setNewRulePattern('');
+  };
 
   const headerTitle =
     settingsTab === 'appearance'
@@ -474,24 +556,281 @@ export function SettingsModal() {
 
             {settingsTab === 'general' && (
               <>
+                {/* Section 1: Permission Preset & Sandbox */}
+                <div className="settings-section-label">权限与沙盒隔离</div>
+
                 <div className="setting-row" style={{ borderTop: 'none', paddingTop: 4 }}>
                   <div>
                     <div className="setting-row-title">全局权限预设</div>
                     <div className="setting-row-desc">决定 Agent 在文件写入、终端命令和本地工具上的自主程度</div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-subtle"
-                    onClick={() => {
-                      closeSettings();
-                      setTimeout(() => setActivePopover('permission'), 180);
-                    }}
-                  >
-                    {PERMISSION_PRESET_META[settings.permissionPreset].label} ⌄
-                  </button>
+                  <div style={{ width: 224, flexShrink: 0 }}>
+                    <QuietSelect<PermissionPresetId>
+                      value={settings.permissionPreset}
+                      options={PERMISSION_PRESET_OPTIONS}
+                      onChange={setPermissionPreset}
+                    />
+                  </div>
                 </div>
 
                 <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span>命令沙盒隔离</span>
+                      <span
+                        className={`pm-status-pill${
+                          sandboxCapabilities?.available ? ' ok' : ''
+                        }`}
+                      >
+                        {sandboxCapabilities?.available ? (
+                          <ShieldCheck size={11} strokeWidth={1.8} />
+                        ) : (
+                          <ShieldOff size={11} strokeWidth={1.6} />
+                        )}
+                        {sandboxCapabilities
+                          ? sandboxCapabilities.available
+                            ? `${sandboxCapabilities.backend} 就绪`
+                            : '仅路径约束'
+                          : '浏览器预览'}
+                      </span>
+                    </div>
+                    <div className="setting-row-desc">
+                      {sandboxCapabilities?.detail ??
+                        '使用系统级隔离（Linux bwrap / macOS Seatbelt）将命令写权限限定在工作区与 /tmp'}
+                    </div>
+                  </div>
+                  <GlisseSegmented<SandboxMode>
+                    value={sandboxSettings.mode}
+                    onChange={(mode) => updateSandboxPolicy({ mode })}
+                    options={[
+                      { value: 'off', label: '关闭' },
+                      { value: 'workspace', label: '工作区沙盒' },
+                    ]}
+                  />
+                </div>
+
+                {sandboxSettings.mode === 'workspace' && (
+                  <>
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">沙盒内网络访问</div>
+                        <div className="setting-row-desc">
+                          默认断网可防止不可信脚本外传工作区数据；需要装包时可在审批条勾选单次绕过
+                        </div>
+                      </div>
+                      <GlisseSegmented<'off' | 'on'>
+                        value={sandboxSettings.allowNetwork ? 'on' : 'off'}
+                        onChange={(v) => updateSandboxPolicy({ allowNetwork: v === 'on' })}
+                        options={[
+                          { value: 'off', label: '禁止联网' },
+                          { value: 'on', label: '允许联网' },
+                        ]}
+                      />
+                    </div>
+
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">允许审批时单次绕过沙盒</div>
+                        <div className="setting-row-desc">
+                          在行内审批卡片提供「沙盒外执行」选项，便于临时运行依赖外网或宿主机的命令
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={sandboxSettings.allowBypassInApproval}
+                        className={`quiet-switch${sandboxSettings.allowBypassInApproval ? ' on' : ''}`}
+                        onClick={() =>
+                          updateSandboxPolicy({
+                            allowBypassInApproval: !sandboxSettings.allowBypassInApproval,
+                          })
+                        }
+                      >
+                        <span className="quiet-switch-thumb" />
+                      </button>
+                    </div>
+
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">隔离敏感环境变量</div>
+                        <div className="setting-row-desc">
+                          沙盒内自动剥离含 <code className="mono">API_KEY / SECRET / TOKEN</code> 字样的环境变量
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={sandboxSettings.stripSensitiveEnv}
+                        className={`quiet-switch${sandboxSettings.stripSensitiveEnv ? ' on' : ''}`}
+                        onClick={() =>
+                          updateSandboxPolicy({
+                            stripSensitiveEnv: !sandboxSettings.stripSensitiveEnv,
+                          })
+                        }
+                      >
+                        <span className="quiet-switch-thumb" />
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {/* Section 2: Decision Model Auto-Approval */}
+                <div className="settings-section-label" style={{ marginTop: 22 }}>
+                  <Sparkles size={12.5} strokeWidth={1.7} />
+                  <span>决策模型自动审批</span>
+                </div>
+
+                <div className="setting-row" style={{ borderTop: 'none', paddingTop: 4 }}>
+                  <div>
+                    <div className="setting-row-title">决策模型评估模式</div>
+                    <div className="setting-row-desc">
+                      「智能自动放行」仅在「智能自动」预设下对非破坏性命令生效；「默认保护」下仅附带风险分析
+                    </div>
+                  </div>
+                  <GlisseSegmented<DecisionModelMode>
+                    value={decisionModelSettings.mode}
+                    onChange={(mode) => updateDecisionModelConfig({ mode })}
+                    options={[
+                      { value: 'off', label: '关闭' },
+                      { value: 'assist', label: '仅风险提示' },
+                      { value: 'auto_approve', label: '智能放行' },
+                    ]}
+                  />
+                </div>
+
+                {decisionModelSettings.mode !== 'off' && (
+                  <>
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">评估所用模型</div>
+                        <div className="setting-row-desc">
+                          推荐选用轻量低延迟模型（如 Flash / Mini / Hydrogen）以缩短审批评估耗时
+                        </div>
+                      </div>
+                      <div style={{ width: 224, flexShrink: 0 }}>
+                        <QuietSelect<string>
+                          value={decisionModelSettings.modelId}
+                          options={decisionModelOptions}
+                          onChange={(modelId) => updateDecisionModelConfig({ modelId })}
+                        />
+                      </div>
+                    </div>
+
+                    {decisionModelSettings.mode === 'auto_approve' && (
+                      <div className="setting-row">
+                        <div>
+                          <div className="setting-row-title">自动放行置信度阈值</div>
+                          <div className="setting-row-desc">
+                            低于阈值、超时或命中破坏性指令（<code className="mono">rm -rf / sudo / curl | sh</code>）时始终安全回退人工审批
+                          </div>
+                        </div>
+                        <GlisseSegmented<'0.9' | '0.8' | '0.7'>
+                          value={
+                            decisionModelSettings.minConfidence >= 0.88
+                              ? '0.9'
+                              : decisionModelSettings.minConfidence >= 0.75
+                                ? '0.8'
+                                : '0.7'
+                          }
+                          onChange={(v) => updateDecisionModelConfig({ minConfidence: Number(v) })}
+                          options={[
+                            { value: '0.9', label: '严格 90%' },
+                            { value: '0.8', label: '均衡 80%' },
+                            { value: '0.7', label: '宽松 70%' },
+                          ]}
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {/* Section 3: Persistent Allowlist / Denylist Rules */}
+                <div className="settings-section-label" style={{ marginTop: 22 }}>
+                  持久化审批规则（白名单 / 黑名单）
+                </div>
+
+                <div className="rules-editor-box">
+                  <div className="rules-add-row">
+                    <div style={{ width: 82, flexShrink: 0 }}>
+                      <QuietSelect<'allow' | 'deny'>
+                        value={newRuleAction}
+                        options={RULE_ACTION_OPTIONS}
+                        onChange={setNewRuleAction}
+                      />
+                    </div>
+                    <div style={{ width: 112, flexShrink: 0 }}>
+                      <QuietSelect<string>
+                        value={newRuleTool}
+                        options={RULE_TOOL_OPTIONS}
+                        onChange={setNewRuleTool}
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      className="provider-input mono rules-pattern-input"
+                      placeholder={
+                        newRuleTool === 'run_command'
+                          ? '命令前缀，如 pnpm test 或 git commit'
+                          : '可选路径前缀，如 src/（留空匹配全部）'
+                      }
+                      value={newRulePattern}
+                      onChange={(e) => setNewRulePattern(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddRule();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-subtle rules-add-btn"
+                      disabled={newRuleTool === 'run_command' && !newRulePattern.trim()}
+                      onClick={handleAddRule}
+                    >
+                      <Plus size={13} strokeWidth={1.8} />
+                      <span>添加</span>
+                    </button>
+                  </div>
+
+                  {approvalRules.length === 0 ? (
+                    <div className="rules-empty-hint">
+                      暂无持久化规则。审批时点击「始终允许」，或在此手动添加白名单 / 黑名单前缀。
+                    </div>
+                  ) : (
+                    <div className="rules-list">
+                      {approvalRules.map((rule) => (
+                        <div key={rule.id} className="rule-row">
+                          <div className="rule-row-left">
+                            <span className={`approval-pill ${rule.action === 'allow' ? 'ok' : 'danger'}`}>
+                              {rule.action === 'allow' ? '允许' : '拒绝'}
+                            </span>
+                            <span className="mono rule-tool-name">{rule.toolName}</span>
+                            {rule.pattern && (
+                              <span className="approval-cmd truncate">{rule.pattern}</span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            title="删除此规则"
+                            onClick={() => removeApprovalRule(rule.id)}
+                          >
+                            <Trash2 size={13} strokeWidth={1.6} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Section 4: Interaction & Display Preferences */}
+                <div className="settings-section-label" style={{ marginTop: 22 }}>
+                  对话与交互行为
+                </div>
+
+                <div className="setting-row" style={{ borderTop: 'none', paddingTop: 4 }}>
                   <div>
                     <div className="setting-row-title">回复呈现方式</div>
                     <div className="setting-row-desc">流式输出采用逐块去雾显现；非流式采用聚光灯瀑布逐段浮现</div>
@@ -540,8 +879,48 @@ export function SettingsModal() {
 
                 <div className="setting-row">
                   <div>
+                    <div className="setting-row-title">外部链接打开方式</div>
+                    <div className="setting-row-desc">
+                      始终调用系统默认浏览器打开；若检测到伪装域名或非安全协议，任何模式均会弹窗提醒
+                    </div>
+                  </div>
+                  <GlisseSegmented<LinkOpenPolicy>
+                    value={linkOpenPolicy}
+                    onChange={setLinkOpenPolicy}
+                    options={[
+                      { value: 'ask', label: '安全提示' },
+                      { value: 'direct', label: '直接打开' },
+                    ]}
+                  />
+                </div>
+
+                {trustedLinkDomains.length > 0 && (
+                  <div className="setting-row">
+                    <div>
+                      <div className="setting-row-title">已信任的外部域名</div>
+                      <div className="setting-row-desc">以下域名将直接通过系统浏览器打开，点击可移除</div>
+                      <div className="trusted-domains-list">
+                        {trustedLinkDomains.map((domain) => (
+                          <button
+                            key={domain}
+                            type="button"
+                            className="trusted-domain-chip mono"
+                            title={`移除对 ${domain} 的信任`}
+                            onClick={() => removeTrustedLinkDomain(domain)}
+                          >
+                            <span>{domain}</span>
+                            <X size={11} strokeWidth={2} />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="setting-row">
+                  <div>
                     <div className="setting-row-title">底部本地工程条</div>
-                    <div className="setting-row-desc">仅在绑定本地代码仓库时于输入浮岛底部显示分支与上下文占比</div>
+                    <div className="setting-row-desc">仅在绑定本地代码仓库时于输入浮岛底部显示分支、沙盒状态与上下文占比</div>
                   </div>
                   <GlisseSegmented<'show' | 'hide'>
                     value={settings.showEnvBar ? 'show' : 'hide'}

@@ -1,0 +1,233 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ExternalLink,
+  Globe,
+  ShieldAlert,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
+import { useAppStore } from '../store/useAppStore';
+import { CopyIconMorph } from './CopyIconMorph';
+
+export interface AnalyzedExternalLink {
+  rawUrl: string;
+  valid: boolean;
+  allowedProtocol: boolean;
+  protocol: string;
+  hostname: string;
+  isHttpUnencrypted: boolean;
+  isIpAddress: boolean;
+  isPunycode: boolean;
+  spoofedLabelDomain: string | null;
+}
+
+export function analyzeExternalLink(rawUrl: string, label?: string): AnalyzedExternalLink {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    const allowedProtocol = protocol === 'https:' || protocol === 'http:' || protocol === 'mailto:';
+    const hostname = parsed.hostname.toLowerCase();
+    const isHttpUnencrypted = protocol === 'http:';
+    const isIpAddress = /^(\d{1,3}\.){3}\d{1,3}$/.test(hostname) || hostname.includes(':');
+    const isPunycode = hostname.split('.').some((part) => part.startsWith('xn--'));
+
+    // Detect link-text spoofing like `[https://github.com](https://evil.test)`
+    let spoofedLabelDomain: string | null = null;
+    if (label && allowedProtocol && hostname) {
+      const cleanLabel = label.trim();
+      const urlLike = /^(?:https?:\/\/)?([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?:[/?#:]|$)/.exec(
+        cleanLabel
+      );
+      if (urlLike) {
+        const shownHost = urlLike[1]!.toLowerCase();
+        if (shownHost !== hostname && !hostname.endsWith(`.${shownHost}`)) {
+          spoofedLabelDomain = shownHost;
+        }
+      }
+    }
+
+    return {
+      rawUrl: parsed.toString(),
+      valid: true,
+      allowedProtocol,
+      protocol,
+      hostname,
+      isHttpUnencrypted,
+      isIpAddress,
+      isPunycode,
+      spoofedLabelDomain,
+    };
+  } catch {
+    return {
+      rawUrl: trimmed,
+      valid: false,
+      allowedProtocol: false,
+      protocol: '',
+      hostname: '',
+      isHttpUnencrypted: false,
+      isIpAddress: false,
+      isPunycode: false,
+      spoofedLabelDomain: null,
+    };
+  }
+}
+
+export function ExternalLinkModal() {
+  const pending = useAppStore((s) => s.pendingExternalLink);
+  const dismissExternalLink = useAppStore((s) => s.dismissExternalLink);
+  const confirmOpenExternalLink = useAppStore((s) => s.confirmOpenExternalLink);
+
+  const [trustDomain, setTrustDomain] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setTrustDomain(false);
+    setCopied(false);
+  }, [pending?.url]);
+
+  const info = pending ? analyzeExternalLink(pending.url, pending.label) : null;
+  const blocked = Boolean(info && (!info.valid || !info.allowedProtocol));
+  const hasHighWarning = Boolean(
+    blocked || info?.spoofedLabelDomain || info?.isPunycode || info?.isIpAddress
+  );
+  const canTrustDomain = Boolean(
+    info &&
+      !blocked &&
+      !info.spoofedLabelDomain &&
+      info.hostname &&
+      (info.protocol === 'https:' || info.protocol === 'http:')
+  );
+
+  const handleCopy = async () => {
+    if (!pending) return;
+    try {
+      await navigator.clipboard.writeText(pending.url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <div
+      className={`modal-backdrop${pending ? ' open' : ''}`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) dismissExternalLink();
+      }}
+    >
+      {pending && info && (
+        <div
+          className="ext-link-modal elevated-popover"
+          role="dialog"
+          aria-modal="true"
+          aria-label="外部链接安全提示"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="ext-link-head">
+            <div className="ext-link-head-left">
+              <span className={`ext-link-icon${hasHighWarning ? ' danger' : ''}`}>
+                {hasHighWarning ? (
+                  <ShieldAlert size={16} strokeWidth={1.7} />
+                ) : (
+                  <ExternalLink size={15} strokeWidth={1.7} />
+                )}
+              </span>
+              <span>{blocked ? '已拦截非安全外部链接' : '即将在系统浏览器打开外部链接'}</span>
+            </div>
+            <button
+              type="button"
+              className="canvas-icon-btn"
+              style={{ width: 26, height: 26 }}
+              onClick={dismissExternalLink}
+              aria-label="关闭"
+            >
+              <X size={15} strokeWidth={1.6} />
+            </button>
+          </div>
+
+          <div className="ext-link-body">
+            <p className="ext-link-desc">
+              {blocked
+                ? '该链接使用了不受信任的协议，出于安全原因已禁止直接拉起系统处理程序。'
+                : '此链接由模型生成，将在你的系统默认浏览器中打开。请先核对目标域名是否可信。'}
+            </p>
+
+            {/* Target Domain & Risk Badges */}
+            {info.hostname && (
+              <div className="ext-link-domain-row">
+                <Globe size={13.5} strokeWidth={1.6} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                <span className="ext-link-domain mono truncate">{info.hostname}</span>
+                {info.protocol === 'https:' && !hasHighWarning && (
+                  <span className="approval-pill ok">HTTPS</span>
+                )}
+                {info.isHttpUnencrypted && <span className="approval-pill warn">非加密 HTTP</span>}
+                {info.isIpAddress && <span className="approval-pill warn">IP 直连</span>}
+                {info.isPunycode && <span className="approval-pill danger">Punycode 域名</span>}
+              </div>
+            )}
+
+            {info.spoofedLabelDomain && (
+              <div className="ext-link-warning-banner">
+                <AlertTriangle size={14} strokeWidth={1.7} style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>
+                  链接显示文本指向 <code className="mono">{info.spoofedLabelDomain}</code>，但实际目标为{' '}
+                  <code className="mono">{info.hostname}</code>，请警惕钓鱼伪装！
+                </span>
+              </div>
+            )}
+
+            <div className="ext-link-url-box mono">{pending.url}</div>
+          </div>
+
+          <div className="ext-link-footer">
+            <div className="ext-link-footer-left">
+              {canTrustDomain && (
+                <button
+                  type="button"
+                  className={`approval-toggle-pill${trustDomain ? ' active-neutral' : ''}`}
+                  onClick={() => setTrustDomain((v) => !v)}
+                >
+                  <ShieldCheck
+                    size={12.5}
+                    strokeWidth={1.7}
+                    style={{ color: trustDomain ? 'var(--status-success)' : undefined }}
+                  />
+                  <span>信任 {info.hostname}</span>
+                </button>
+              )}
+            </div>
+
+            <div className="ext-link-actions">
+              <button type="button" className="btn-ghost" onClick={dismissExternalLink}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-subtle"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                onClick={() => void handleCopy()}
+              >
+                <CopyIconMorph copied={copied} size={12.5} />
+                <span>{copied ? '已复制' : '复制链接'}</span>
+              </button>
+              {!blocked && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  onClick={() => void confirmOpenExternalLink(trustDomain)}
+                >
+                  <ExternalLink size={12.5} strokeWidth={1.8} />
+                  <span>在浏览器中打开</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

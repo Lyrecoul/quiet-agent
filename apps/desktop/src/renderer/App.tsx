@@ -8,6 +8,8 @@ import { ArtifactPane } from './components/ArtifactPane';
 import { ContextMenu } from './components/ContextMenu';
 import { SettingsModal } from './components/SettingsModal';
 import { CommandPalette } from './components/CommandPalette';
+import { ExternalLinkModal } from './components/ExternalLinkModal';
+import { installMathSelectionHandlers } from './utils/mathSelection';
 
 const FONT_MAP = {
   serif: 'var(--font-serif)',
@@ -29,6 +31,7 @@ export function App() {
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
   const closeSettings = useAppStore((s) => s.closeSettings);
+  const dismissExternalLink = useAppStore((s) => s.dismissExternalLink);
   const handleRunEvent = useAppStore((s) => s.handleRunEvent);
   const hydrateFromDesktop = useAppStore((s) => s.hydrateFromDesktop);
   const applyModelsCatalogPayload = useAppStore((s) => s.applyModelsCatalogPayload);
@@ -36,6 +39,8 @@ export function App() {
   useEffect(() => {
     void hydrateFromDesktop();
   }, [hydrateFromDesktop]);
+
+  useEffect(() => installMathSelectionHandlers(), []);
 
   useEffect(() => {
     if (!window.quietAgent?.onModelsCatalogUpdated) return;
@@ -77,12 +82,13 @@ export function App() {
       } else if (e.key === 'Escape') {
         closeAllOverlays();
         closeSettings();
+        dismissExternalLink();
         setCommandPaletteOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [closeAllOverlays, closeSettings, setCommandPaletteOpen, toggleZenMode]);
+  }, [closeAllOverlays, closeSettings, dismissExternalLink, setCommandPaletteOpen, toggleZenMode]);
 
   return (
     <>
@@ -106,6 +112,7 @@ export function App() {
       <ContextMenu />
       <SettingsModal />
       <CommandPalette />
+      <ExternalLinkModal />
 
       <div className={`toast glass-surface${toastMessage ? ' show' : ''}`}>
         {toastMessage ?? ''}

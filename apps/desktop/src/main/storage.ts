@@ -5,9 +5,12 @@ import {
   buildPresetModelsFromModelsDev,
   buildProviderPresetsFromModelsDev,
   DEFAULT_BUILTIN_PROVIDERS,
+  DEFAULT_DECISION_MODEL_CONFIG,
   DEFAULT_MODEL_CATALOG,
+  DEFAULT_SANDBOX_POLICY,
   DEFAULT_USER_SETTINGS,
   enrichModelWithModelsDev,
+  type ApprovalRule,
   type ArtifactDoc,
   type Conversation,
   type ConversationItem,
@@ -107,9 +110,25 @@ export class LocalHarnessStorage {
     this.modelsDevPath = join(this.dir, 'models-dev.json');
     this.workspacePath = join(this.dir, 'workspace.json');
 
+    const storedSettings = readJsonSafe<Partial<UserSettings>>(this.settingsPath, {});
     this.settings = {
       ...DEFAULT_USER_SETTINGS,
-      ...readJsonSafe<Partial<UserSettings>>(this.settingsPath, {}),
+      ...storedSettings,
+      sandbox: {
+        ...DEFAULT_SANDBOX_POLICY,
+        ...(storedSettings.sandbox ?? {}),
+      },
+      decisionModel: {
+        ...DEFAULT_DECISION_MODEL_CONFIG,
+        ...(storedSettings.decisionModel ?? {}),
+      },
+      approvalRules: Array.isArray(storedSettings.approvalRules)
+        ? storedSettings.approvalRules
+        : [],
+      linkOpenPolicy: storedSettings.linkOpenPolicy ?? DEFAULT_USER_SETTINGS.linkOpenPolicy,
+      trustedLinkDomains: Array.isArray(storedSettings.trustedLinkDomains)
+        ? storedSettings.trustedLinkDomains
+        : [],
     };
     this.secrets = readJsonSafe<Record<string, SecretEnvelope>>(this.secretsPath, {});
     const storedProviders = readJsonSafe<ProviderConfig[]>(this.providersPath, DEFAULT_PROVIDERS);
@@ -181,7 +200,33 @@ export class LocalHarnessStorage {
   }
 
   updateSettings(patch: Partial<UserSettings>): UserSettings {
-    this.settings = { ...this.settings, ...patch };
+    this.settings = {
+      ...this.settings,
+      ...patch,
+      sandbox: patch.sandbox
+        ? { ...this.settings.sandbox, ...patch.sandbox }
+        : this.settings.sandbox,
+      decisionModel: patch.decisionModel
+        ? { ...this.settings.decisionModel, ...patch.decisionModel }
+        : this.settings.decisionModel,
+      approvalRules: patch.approvalRules ?? this.settings.approvalRules,
+    };
+    atomicWriteJson(this.settingsPath, this.settings);
+    return this.settings;
+  }
+
+  addApprovalRule(rule: ApprovalRule): UserSettings {
+    const exists = this.settings.approvalRules.some(
+      (r) =>
+        r.action === rule.action &&
+        r.toolName === rule.toolName &&
+        (r.pattern ?? '') === (rule.pattern ?? '')
+    );
+    if (exists) return this.settings;
+    this.settings = {
+      ...this.settings,
+      approvalRules: [rule, ...this.settings.approvalRules],
+    };
     atomicWriteJson(this.settingsPath, this.settings);
     return this.settings;
   }

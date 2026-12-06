@@ -7,11 +7,14 @@ import {
   GitBranch,
   Monitor,
   Plus,
+  ShieldCheck,
+  ShieldOff,
   Sparkles,
   Square,
   Terminal,
   X,
 } from 'lucide-react';
+import { DEFAULT_SANDBOX_POLICY } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useOfficeCaret } from '../hooks/useOfficeCaret';
 import { ModelSelector } from './ModelSelector';
@@ -55,7 +58,10 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   const addAttachment = useAppStore((s) => s.addAttachment);
   const removeAttachment = useAppStore((s) => s.removeAttachment);
   const showEnvBar = useAppStore((s) => s.settings.showEnvBar);
+  const sandboxPolicy = useAppStore((s) => s.settings.sandbox) ?? DEFAULT_SANDBOX_POLICY;
+  const sandboxCaps = useAppStore((s) => s.sandboxCapabilities);
   const setShowEnvBar = useAppStore((s) => s.setShowEnvBar);
+  const openSettings = useAppStore((s) => s.openSettings);
   const projects = useAppStore((s) => s.projects);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
   const runningId = useAppStore((s) => s.runningId);
@@ -423,6 +429,31 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                     <span>{activeProject.gitBranch}</span>
                   </span>
                 )}
+                <button
+                  type="button"
+                  className="env-item env-item-btn"
+                  title={
+                    sandboxPolicy.mode === 'off'
+                      ? '命令沙盒已关闭，点击配置'
+                      : sandboxCaps?.available
+                        ? `${sandboxCaps.detail}（点击配置）`
+                        : `${sandboxCaps?.detail ?? '点击配置命令沙盒与审批策略'}`
+                  }
+                  onClick={() => openSettings('general')}
+                >
+                  {sandboxPolicy.mode === 'workspace' && sandboxCaps?.available ? (
+                    <ShieldCheck size={12.5} strokeWidth={1.6} style={{ color: 'var(--status-success)' }} />
+                  ) : (
+                    <ShieldOff size={12.5} strokeWidth={1.5} />
+                  )}
+                  <span>
+                    {sandboxPolicy.mode === 'off'
+                      ? '无沙盒'
+                      : sandboxCaps?.available
+                        ? `沙盒 · ${sandboxPolicy.allowNetwork ? '联网' : '断网'}`
+                        : '路径约束'}
+                  </span>
+                </button>
               </div>
               <div className="env-right">
                 <ContextMeterTrigger

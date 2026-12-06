@@ -561,17 +561,18 @@ export function ModelSelector() {
                         key={level}
                         type="button"
                         className={`effort-option${isCurrent ? ' active' : ''}`}
+                        title={`${meta.label} — ${meta.hint}`}
                         onClick={() => {
                           selectModel(renderedDrilledModel.id, level);
                           triggerQuietConfirm();
                           setActivePopover(null);
                         }}
                       >
-                        <span>
-                          {meta.shortLabel}
-                          <span className="effort-option-sub">· {meta.hint}</span>
+                        <span className="effort-option-main">
+                          <span className="effort-option-label">{meta.shortLabel}</span>
+                          <span className="effort-option-sub truncate">{meta.hint}</span>
                         </span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', color: 'var(--accent)' }}>
+                        <span className="effort-option-check">
                           {isCurrent && <Check size={13.5} strokeWidth={2.2} />}
                         </span>
                       </button>

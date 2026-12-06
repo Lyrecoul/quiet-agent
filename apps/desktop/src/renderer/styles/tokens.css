@@ -90,6 +90,17 @@
   --status-danger: #c6433e;
   --status-pdf: #d64e4a;
   --status-pptx: #d4722c;
+
+  /* ---------- Editorial Syntax Highlighting (Quiet Paper Ink Palette) ---------- */
+  --syn-comment: #8a929a;
+  --syn-keyword: #6f42c1;
+  --syn-string: #2b6f4b;
+  --syn-number: #b35c1e;
+  --syn-fn: #1f5c87;
+  --syn-type: #256e75;
+  --syn-attr: #9a4b2a;
+  --syn-operator: #5a6570;
+  --syn-punct: #76808a;
 }
 
 /* ==========================================================================
@@ -367,6 +378,16 @@
   --status-success: #55b583;
   --status-warning: #dca04a;
   --status-danger: #e26863;
+
+  --syn-comment: #76736a;
+  --syn-keyword: #c49df0;
+  --syn-string: #89c79b;
+  --syn-number: #e0a366;
+  --syn-fn: #82b8e2;
+  --syn-type: #7ec7c3;
+  --syn-attr: #df9476;
+  --syn-operator: #aba69b;
+  --syn-punct: #868278;
 
   --shadow-canvas: 0 1px 0 rgba(255, 250, 240, 0.04), 0 8px 28px rgba(0, 0, 0, 0.35);
   --shadow-island: 0 8px 28px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.3);

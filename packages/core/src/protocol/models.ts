@@ -38,6 +38,75 @@ export type PermissionPresetId = 'review' | 'default' | 'auto' | 'turbo';
 
 export type AgentMode = 'chat' | 'task';
 
+export type SandboxMode = 'off' | 'workspace';
+
+export type SandboxBackend = 'bwrap' | 'seatbelt' | 'none';
+
+export interface SandboxPolicyConfig {
+  mode: SandboxMode;
+  /** Whether outbound network access is allowed inside the OS sandbox. Default false. */
+  allowNetwork: boolean;
+  /** Whether the user can choose to bypass the sandbox for a single command in the approval UI. */
+  allowBypassInApproval: boolean;
+  /** Strip sensitive credential-like environment variables when running sandboxed commands. */
+  stripSensitiveEnv: boolean;
+}
+
+export interface SandboxCapabilities {
+  platform: string;
+  backend: SandboxBackend;
+  available: boolean;
+  supportsNetworkIsolation: boolean;
+  supportsPidIsolation?: boolean;
+  supportsReadIsolation?: boolean;
+  binaryPath?: string;
+  version?: string;
+  detail: string;
+}
+
+export type DecisionModelMode = 'off' | 'assist' | 'auto_approve';
+
+export interface DecisionModelConfig {
+  /**
+   * - `off`: Static policy rules + manual approval only
+   * - `assist`: Calls decision model to annotate risk on manual approval cards (never auto-approves)
+   * - `auto_approve`: In `auto` preset, auto-approves safe medium-risk calls above `minConfidence`;
+   *   hard-blocked destructive commands ALWAYS require manual approval
+   */
+  mode: DecisionModelMode;
+  /** `'follow_active'` reuses the conversation's active model, or specify a dedicated fast model ID. */
+  modelId: 'follow_active' | (string & {});
+  /** Minimum confidence score in [0, 1] required for auto-approval (default 0.8). */
+  minConfidence: number;
+  /** Timeout in milliseconds before failing closed to manual approval (default 10000). */
+  timeoutMs: number;
+}
+
+export interface ApprovalRule {
+  id: string;
+  action: 'allow' | 'deny';
+  /** Tool name (`run_command`, `write_file`, `edit_file`, `read_file`, or `*`). */
+  toolName: string;
+  /** Optional command prefix (for `run_command`) or path prefix (for file tools). */
+  pattern?: string;
+  createdAt: string;
+  note?: string;
+}
+
+export const DEFAULT_SANDBOX_POLICY: SandboxPolicyConfig = {
+  mode: 'workspace',
+  allowNetwork: false,
+  allowBypassInApproval: true,
+  stripSensitiveEnv: true,
+};
+
+export const DEFAULT_DECISION_MODEL_CONFIG: DecisionModelConfig = {
+  mode: 'auto_approve',
+  modelId: 'follow_active',
+  minConfidence: 0.8,
+  timeoutMs: 10_000,
+};
+
 export interface ModelCapabilities {
   vision: boolean;
   tools: boolean;
@@ -92,12 +161,12 @@ export const THINKING_EFFORT_META: Record<
   ThinkingEffort,
   { shortLabel: string; label: string; hint: string }
 > = {
-  auto: { shortLabel: '自动', label: '自动 · 自适应思考', hint: '由模型按任务复杂度动态决定推理深度' },
-  none: { shortLabel: '无', label: '无 · 直出最快', hint: '关闭深度思考，最低延迟' },
-  low: { shortLabel: '低', label: '低 · 轻度推理', hint: '快速校对与轻量任务' },
-  medium: { shortLabel: '中', label: '中 · 均衡', hint: '日常问答与工程协作' },
-  high: { shortLabel: '高', label: '高 · 推荐', hint: '复杂架构与多步工具流' },
-  xhigh: { shortLabel: '极致', label: '极致 · 深度思考', hint: '长链条推理与疑难排错' },
+  auto: { shortLabel: '自动', label: '自动 · 自适应思考', hint: '按任务动态调节' },
+  none: { shortLabel: '无', label: '无 · 直出最快', hint: '关闭思考，最低延迟' },
+  low: { shortLabel: '低', label: '低 · 轻度推理', hint: '轻量校对与问答' },
+  medium: { shortLabel: '中', label: '中 · 均衡', hint: '日常协作与均衡' },
+  high: { shortLabel: '高', label: '高 · 推荐', hint: '复杂架构与工具流' },
+  xhigh: { shortLabel: '极致', label: '极致 · 深度思考', hint: '长链推理与排错' },
 };
 
 export const PERMISSION_PRESET_META: Record<

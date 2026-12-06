@@ -1,8 +1,32 @@
 import type { ArtifactDoc, ContextUsageSnapshot } from './domain.js';
 import type { ConversationItem } from './items.js';
+import type { ApprovalRule, SandboxBackend } from './models.js';
 import type { ToolRiskLevel } from '../tools/types.js';
 
-export type ApprovalDecision = 'reject' | 'allow_once' | 'allow_session';
+export type ApprovalDecision = 'reject' | 'allow_once' | 'allow_session' | 'allow_always';
+
+export interface ApprovalResolution {
+  decision: ApprovalDecision;
+  /** Optional explanation supplied by the user when rejecting, fed back into the agent loop. */
+  feedback?: string;
+  /** When true, executes this run_command outside the OS sandbox (if permitted). */
+  bypassSandbox?: boolean;
+  /** Optional rule pattern remembered when `allow_session` or `allow_always` is chosen. */
+  rulePattern?: string;
+}
+
+export type DecisionModelVerdict = 'approve' | 'ask' | 'deny';
+
+export interface DecisionModelAssessment {
+  verdict: DecisionModelVerdict;
+  confidence: number;
+  riskCategory: string;
+  reason: string;
+  modelId: string;
+  modelName: string;
+  latencyMs: number;
+  fallback?: boolean;
+}
 
 export interface ApprovalRequestPayload {
   approvalId: string;
@@ -13,6 +37,21 @@ export interface ApprovalRequestPayload {
   /** Human-readable preview shown in the inline paper approval strip. */
   commandOrTarget: string;
   reason: string;
+  /** Parsed tool arguments for structured diff/file/command preview. */
+  args?: Record<string, unknown>;
+  /** Bound workspace directory where the tool will operate. */
+  workspaceRoot?: string;
+  /** Suggested command or path prefix for session / persistent allow rules. */
+  suggestedRulePattern?: string;
+  /** Detected static risk flags (e.g. `shell_chain`, `network`, `destructive`). */
+  riskFlags?: string[];
+  /** Whether execution is planned inside the OS sandbox if approved. */
+  sandboxPlanned?: boolean;
+  sandboxBackend?: SandboxBackend;
+  sandboxNetworkAllowed?: boolean;
+  canBypassSandbox?: boolean;
+  /** Optional AI risk evaluation from the Decision Model. */
+  decisionModel?: DecisionModelAssessment;
 }
 
 /**
@@ -59,6 +98,14 @@ export type RunEvent =
       delta: string;
     }
   | {
+      type: 'approval.evaluating';
+      runId: string;
+      callId: string;
+      toolName: string;
+      commandOrTarget: string;
+      modelName: string;
+    }
+  | {
       type: 'approval.required';
       runId: string;
       approval: ApprovalRequestPayload;
@@ -68,6 +115,22 @@ export type RunEvent =
       runId: string;
       approvalId: string;
       decision: ApprovalDecision;
+      feedback?: string;
+      bypassSandbox?: boolean;
+      ruleAdded?: ApprovalRule;
+    }
+  | {
+      type: 'approval.auto_resolved';
+      runId: string;
+      callId: string;
+      toolName: string;
+      riskLevel: ToolRiskLevel;
+      commandOrTarget: string;
+      source: 'decision_model' | 'rule';
+      reason: string;
+      sandboxPlanned?: boolean;
+      sandboxBackend?: SandboxBackend;
+      decisionModel?: DecisionModelAssessment;
     }
   | {
       type: 'tool_call.started';
@@ -76,6 +139,9 @@ export type RunEvent =
       callId: string;
       toolName: string;
       summaryLabel: string;
+      fullCommand?: string;
+      sandboxed?: boolean;
+      sandboxBackend?: SandboxBackend;
     }
   | {
       type: 'tool_call.completed';
@@ -84,7 +150,10 @@ export type RunEvent =
       callId: string;
       durationMs: number;
       outputPreview: string;
+      summaryLabel?: string;
       artifactId?: string;
+      sandboxed?: boolean;
+      sandboxBackend?: SandboxBackend;
     }
   | {
       type: 'tool_call.failed';

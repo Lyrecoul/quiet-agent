@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  ApprovalDecision,
+  ApprovalResolution,
   Conversation,
   ModelDefinition,
   ModelsDevProviderPreset,
@@ -80,10 +82,20 @@ const bridge: Partial<QuietAgentBridge> = {
 
   compactContext: (conversationId: string) => ipcRenderer.invoke('context:compact', conversationId),
 
+  getSandboxCapabilities: () => ipcRenderer.invoke('sandbox:capabilities'),
+  listSessionAllowRules: (conversationId: string) =>
+    ipcRenderer.invoke('approval:listSessionRules', conversationId),
+  clearSessionAllowRules: (conversationId: string) =>
+    ipcRenderer.invoke('approval:clearSessionRules', conversationId),
+  openExternalUrl: (url: string) => ipcRenderer.invoke('shell:openExternal', url),
+
   startRun: (input: StartRunInput) => ipcRenderer.invoke('run:start', input),
   cancelRun: (runId: string) => ipcRenderer.invoke('run:cancel', runId),
-  resolveApproval: (runId: string, approvalId: string, decision: 'reject' | 'allow_once' | 'allow_session') =>
-    ipcRenderer.invoke('run:resolveApproval', runId, approvalId, decision),
+  resolveApproval: (
+    runId: string,
+    approvalId: string,
+    resolution: ApprovalDecision | ApprovalResolution
+  ) => ipcRenderer.invoke('run:resolveApproval', runId, approvalId, resolution),
   onRunEvent: (listener: (event: RunEvent) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: RunEvent) => listener(payload);
     ipcRenderer.on('run:event', handler);

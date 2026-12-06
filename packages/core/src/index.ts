@@ -5,6 +5,7 @@ export * from './protocol/domain.js';
 export * from './protocol/ipc.js';
 export * from './tools/types.js';
 export * from './policy/permissions.js';
+export * from './policy/decision-model.js';
 export * from './providers/adapter.js';
 export * from './providers/sse.js';
 export * from './providers/fixture.js';

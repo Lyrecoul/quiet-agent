@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import {
   DEFAULT_MODEL_CATALOG,
+  detectSandboxCapabilities,
   fetchModelsDevCatalog,
   listWorkspaceFiles,
   MVP_WORKSPACE_TOOLS,
@@ -10,8 +11,10 @@ import {
   ProviderRegistry,
   runAgentLoop,
   type ApprovalDecision,
+  type ApprovalResolution,
   type Conversation,
   type ConversationItem,
+  type DecisionModelTarget,
   type ModelDefinition,
   type ModelsDevRefreshResult,
   type ProviderConfig,
@@ -50,6 +53,22 @@ function createWindow(): BrowserWindow {
   } else {
     void win.loadFile(join(__dirname, '../renderer/index.html'));
   }
+
+  // Prevent Electron from ever opening untrusted web popups or navigating away from the local app shell
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    const devUrl = process.env.ELECTRON_RENDERER_URL;
+    if (devUrl) {
+      try {
+        if (new URL(targetUrl).origin === new URL(devUrl).origin) return;
+      } catch {
+        // fall through to deny
+      }
+    } else if (targetUrl.startsWith('file://')) {
+      return;
+    }
+    event.preventDefault();
+  });
 
   return win;
 }
@@ -272,6 +291,32 @@ function registerIpcHandlers(): void {
     };
   });
 
+  ipcMain.handle('sandbox:capabilities', () => detectSandboxCapabilities());
+  ipcMain.handle('approval:listSessionRules', (_e, conversationId: string) =>
+    Array.from(sessionAllowedByConv.get(conversationId) ?? [])
+  );
+  ipcMain.handle('approval:clearSessionRules', (_e, conversationId: string) => {
+    sessionAllowedByConv.delete(conversationId);
+  });
+  ipcMain.handle('shell:openExternal', async (_e, rawUrl: string) => {
+    try {
+      const parsed = new URL(String(rawUrl ?? '').trim());
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:' && parsed.protocol !== 'mailto:') {
+        return {
+          ok: false,
+          error: `已拦截非安全协议（${parsed.protocol}），仅允许打开 http / https / mailto 链接`,
+        };
+      }
+      await shell.openExternal(parsed.toString());
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '无法解析或打开该链接',
+      };
+    }
+  });
+
   ipcMain.handle('run:start', async (event, input: StartRunInput) => {
     const runId = randomUUID();
     const turnId = randomUUID();
@@ -334,6 +379,40 @@ function registerIpcHandlers(): void {
 
         const adapter = registry.get(provider.protocol);
         const initialHistory = storage.getConversationItems(input.conversationId);
+        const settings = storage.getSettings();
+        const sandboxCaps = detectSandboxCapabilities();
+
+        // Resolve optional Decision Model target (dedicated fast model or follow active model)
+        let decisionModelTarget: DecisionModelTarget | undefined;
+        if (settings.decisionModel.mode !== 'off') {
+          const requestedModelId = settings.decisionModel.modelId;
+          if (requestedModelId && requestedModelId !== 'follow_active') {
+            const dmModel = allModels.find((m) => m.id === requestedModelId);
+            const dmProvider = dmModel
+              ? storage.listProviders().find((p) => p.id === dmModel.providerId && p.enabled)
+              : undefined;
+            const dmApiKey =
+              dmProvider && dmProvider.protocol !== 'fixture'
+                ? storage.getDecryptedApiKey(dmProvider.id)
+                : undefined;
+            if (dmModel && dmProvider && (dmProvider.authMode === 'none' || dmApiKey)) {
+              decisionModelTarget = {
+                provider: dmProvider,
+                model: dmModel,
+                credentials: { mode: dmProvider.authMode, apiKey: dmApiKey },
+                adapter: registry.get(dmProvider.protocol),
+              };
+            }
+          }
+          if (!decisionModelTarget && provider.protocol !== 'fixture') {
+            decisionModelTarget = {
+              provider,
+              model,
+              credentials: { mode: provider.authMode, apiKey },
+              adapter,
+            };
+          }
+        }
 
         for await (const ev of runAgentLoop({
           runId,
@@ -352,6 +431,14 @@ function registerIpcHandlers(): void {
           tools: MVP_WORKSPACE_TOOLS,
           approvalGate,
           sessionAllowedTools: sessionAllowed,
+          persistentRules: settings.approvalRules,
+          sandboxPolicy: settings.sandbox,
+          sandboxCapabilities: sandboxCaps,
+          decisionModelConfig: settings.decisionModel,
+          decisionModelTarget,
+          onAddApprovalRule: (rule) => {
+            storage.addApprovalRule(rule);
+          },
           signal: controller.signal,
           onPersistItem: (item) => storage.appendConversationItem(input.conversationId, item),
         })) {
@@ -387,8 +474,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'run:resolveApproval',
-    (_e, _runId: string, approvalId: string, decision: ApprovalDecision) => {
-      approvalGate.resolve(approvalId, decision);
+    (_e, _runId: string, approvalId: string, resolution: ApprovalDecision | ApprovalResolution) => {
+      approvalGate.resolve(approvalId, resolution);
     }
   );
 }

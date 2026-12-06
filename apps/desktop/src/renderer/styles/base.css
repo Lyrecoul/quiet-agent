@@ -16,6 +16,49 @@ html, body, #root {
   -moz-osx-font-smoothing: grayscale;
   transition: background var(--duration-base) var(--ease-out), color var(--duration-base) var(--ease-out);
   overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Native Desktop Selection Discipline:
+   UI chrome is non-selectable by default; ONLY actual user-readable/editable content opts in. */
+input,
+textarea,
+[contenteditable="true"],
+.user-bubble,
+.agent-prose,
+.code-card pre,
+.mermaid-source,
+.trace-timeline,
+.trace-full-cmd,
+.approval-code-preview,
+.approval-diff-box,
+.approval-payload .approval-cmd,
+.approval-dm-reason,
+.approval-resolved-body,
+.artifact-doc,
+.ext-link-url-box,
+.pm-sync-error {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Keep interactive chrome & non-content headers inside readable containers non-selectable */
+button,
+::placeholder,
+.code-header,
+.mermaid-header,
+.mermaid-drafting,
+.trace-step-meta,
+.trace-sandbox-tag,
+.file-pill,
+.approval-card-head,
+.approval-card-footer,
+.approval-resolved-head,
+.approval-pill,
+.approval-meta-k {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 button, input, textarea {

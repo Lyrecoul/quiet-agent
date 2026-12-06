@@ -5,16 +5,18 @@ import {
   Globe,
   Lightbulb,
   RotateCcw,
-  ShieldAlert,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import type { AgentMode, ApprovalDecision } from '@quiet-agent/core';
+import type { AgentMode } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { GlisseSegmented } from './GlisseSegmented';
 import { ComposerIsland } from './ComposerIsland';
 import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
+import { ApprovalCard } from './ApprovalCard';
+import { HighlightedCode } from './HighlightedCode';
 import type { ChatTurn } from '../data/seedData';
 
 const QUICK_PROMPTS = [
@@ -35,12 +37,6 @@ const QUICK_PROMPTS = [
   },
 ];
 
-const APPROVAL_LABELS: Record<ApprovalDecision, string> = {
-  reject: '已拒绝执行',
-  allow_once: '已允许本次执行',
-  allow_session: '已本会话放行',
-};
-
 export function ConversationStage() {
   const activeConvId = useAppStore((s) => s.activeConvId);
   const turnsByConv = useAppStore((s) => s.turnsByConv);
@@ -59,15 +55,26 @@ export function ConversationStage() {
     count: number;
     lastId: string | null;
     lastStatus: ChatTurn['status'] | null;
-  }>({ convId: null, count: 0, lastId: null, lastStatus: null });
+    lastHasProse: boolean;
+  }>({ convId: null, count: 0, lastId: null, lastStatus: null, lastHasProse: false });
+  const userPausedTraceFollowRef = useRef(false);
+  const proseAnchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
+  const [expandedTraceCmds, setExpandedTraceCmds] = useState<Record<string, boolean>>({});
 
   useSmoothWheelScroll(stageScrollRef);
 
   const turns: ChatTurn[] = activeConvId ? (turnsByConv[activeConvId] ?? []) : [];
   const isEmpty = !activeConvId || turns.length === 0;
+  const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+  const lastHasProse = Boolean(
+    lastTurn &&
+      ((lastTurn.streamChunks && lastTurn.streamChunks.length > 0) ||
+        (lastTurn.proseParagraphs && lastTurn.proseParagraphs.length > 0))
+  );
+  const isWorkingPhase = Boolean(lastTurn && lastTurn.status === 'streaming' && !lastHasProse);
 
   const updateScrollDownCue = useCallback(() => {
     const el = stageScrollRef.current;
@@ -80,12 +87,39 @@ export function ConversationStage() {
     const el = stageScrollRef.current;
     if (!el) return;
     const onScroll = () => updateScrollDownCue();
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < -2) {
+        userPausedTraceFollowRef.current = true;
+      } else if (e.deltaY > 4 && userPausedTraceFollowRef.current) {
+        // Resume trace auto-follow if the user scrolls back down near the working tail
+        const tailEl =
+          el.querySelector<HTMLElement>('.turn:last-child .approval-stack') ??
+          el.querySelector<HTMLElement>('.turn:last-child .trace-block');
+        if (tailEl) {
+          const scRect = el.getBoundingClientRect();
+          const tailRect = tailEl.getBoundingClientRect();
+          if (tailRect.bottom <= scRect.bottom - 130) {
+            userPausedTraceFollowRef.current = false;
+          }
+        }
+      }
+    };
     el.addEventListener('scroll', onScroll, { passive: true });
+    el.addEventListener('wheel', onWheel, { passive: true });
     updateScrollDownCue();
-    return () => el.removeEventListener('scroll', onScroll);
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('wheel', onWheel);
+    };
   }, [updateScrollDownCue, turns.length, activeConvId]);
 
-  const scrollTurnToTop = useCallback((turnEl: HTMLElement) => {
+  useEffect(() => {
+    return () => {
+      if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
+    };
+  }, []);
+
+  const scrollElementToTop = useCallback((targetEl: HTMLElement, behavior: ScrollBehavior = 'smooth') => {
     const el = stageScrollRef.current;
     if (!el) return;
     const topbarH =
@@ -94,16 +128,37 @@ export function ConversationStage() {
     // Clear the full topbar + progressive blur feather skirt (44 + 26 = 70px) in normal mode
     const topOffset = isSticky ? topbarH + 4 : topbarH + 28;
     const scRect = el.getBoundingClientRect();
-    const turnRect = turnEl.getBoundingClientRect();
-    const targetTop = Math.max(0, el.scrollTop + (turnRect.top - scRect.top) - topOffset);
-    el.scrollTo({ top: targetTop, behavior: 'smooth' });
+    const targetRect = targetEl.getBoundingClientRect();
+    const targetTop = Math.max(0, el.scrollTop + (targetRect.top - scRect.top) - topOffset);
+    el.scrollTo({ top: targetTop, behavior });
   }, []);
 
-  // Reader-first scroll discipline (DESIGN_SPEC Module 5):
+  const anchorToProseTop = useCallback(
+    (el: HTMLElement) => {
+      const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
+      if (!lastTurnEl) return;
+      const proseEl = lastTurnEl.querySelector<HTMLElement>('.agent-prose');
+      if (proseEl) {
+        const turnRect = lastTurnEl.getBoundingClientRect();
+        const proseRect = proseEl.getBoundingClientRect();
+        // If approvals/trace header push prose far down, anchor directly to prose top;
+        // otherwise anchor cleanly to the turn header so prompt + collapsed trace + prose top all sit in view.
+        if (proseRect.top - turnRect.top > 220) {
+          scrollElementToTop(proseEl, 'smooth');
+          return;
+        }
+      }
+      scrollElementToTop(lastTurnEl, 'smooth');
+    },
+    [scrollElementToTop]
+  );
+
+  // Scroll discipline:
   // 1) Anchor to the top of `.turn:last-child` ONCE when sending a new message OR clicking Regenerate.
-  // 2) For non-streaming (Waterfall) replies, re-align once when the full reply materializes.
-  // 3) NEVER hijack scroll during streaming tokens.
-  const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+  // 2) During thinking / tool-calling / approval (before final prose starts), gently auto-follow the
+  //    working tail above the composer dock unless the user manually scrolls up to inspect history.
+  // 3) The moment final prose begins (and trace collapses), smoothly scroll back to the top of the
+  //    answer, then NEVER hijack scroll while prose tokens stream in.
   useEffect(() => {
     const prev = prevTurnStateRef.current;
     const next = {
@@ -111,6 +166,7 @@ export function ConversationStage() {
       count: turns.length,
       lastId: lastTurn?.id ?? null,
       lastStatus: lastTurn?.status ?? null,
+      lastHasProse,
     };
     prevTurnStateRef.current = next;
 
@@ -122,6 +178,12 @@ export function ConversationStage() {
       lastTurn.status === 'streaming' &&
       (!sameConv || prev.lastStatus !== 'streaming' || turns.length !== prev.count);
 
+    const proseJustStarted =
+      sameConv &&
+      prev.lastId === lastTurn.id &&
+      !prev.lastHasProse &&
+      lastHasProse;
+
     const finishedWaterfallTurn =
       sameConv &&
       Boolean(lastTurn.waterfall) &&
@@ -129,28 +191,87 @@ export function ConversationStage() {
       lastTurn.status === 'completed';
 
     if (startedNewOrRegeneratedTurn) {
+      userPausedTraceFollowRef.current = false;
+      if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
       requestAnimationFrame(() => {
         const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
-        if (lastTurnEl) scrollTurnToTop(lastTurnEl);
+        if (lastTurnEl) scrollElementToTop(lastTurnEl, 'smooth');
       });
-    } else if (finishedWaterfallTurn) {
+    } else if (proseJustStarted || finishedWaterfallTurn) {
+      if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
       requestAnimationFrame(() => {
         const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
         if (!lastTurnEl) return;
         const scRect = el.getBoundingClientRect();
         const turnRect = lastTurnEl.getBoundingClientRect();
-        // Only re-anchor if user hasn't manually scrolled far up into earlier turns
+        // Only anchor if user hasn't scrolled far up into earlier turns
         if (turnRect.top <= scRect.bottom + 160) {
-          scrollTurnToTop(lastTurnEl);
+          // Immediately glide to the turn top as the trace begins its 300ms collapse (avoids double-jump)
+          scrollElementToTop(lastTurnEl, 'smooth');
+          // Fine-align once after the 300ms trace-collapse grid transition completes
+          proseAnchorTimerRef.current = setTimeout(() => {
+            if (!userPausedTraceFollowRef.current) {
+              anchorToProseTop(el);
+            }
+            updateScrollDownCue();
+          }, 330);
         }
         updateScrollDownCue();
       });
     }
-  }, [activeConvId, turns.length, lastTurn?.id, lastTurn?.status, lastTurn?.waterfall, scrollTurnToTop, updateScrollDownCue]);
+  }, [
+    activeConvId,
+    turns.length,
+    lastTurn?.id,
+    lastTurn?.status,
+    lastTurn?.waterfall,
+    lastHasProse,
+    scrollElementToTop,
+    anchorToProseTop,
+    updateScrollDownCue,
+  ]);
+
+  // Auto-follow the growing thinking/tool/approval tail while Agent is working (before prose starts)
+  const traceSteps = lastTurn?.traceSteps;
+  const lastTraceStep = traceSteps && traceSteps.length > 0 ? traceSteps[traceSteps.length - 1] : null;
+  const approvals = lastTurn?.approvals;
+  const lastApproval = approvals && approvals.length > 0 ? approvals[approvals.length - 1] : null;
+  const workingSignal = `${traceSteps?.length ?? 0}:${lastTraceStep?.detail?.length ?? 0}:${lastTraceStep?.status ?? ''}:${approvals?.length ?? 0}:${lastApproval?.phase ?? ''}`;
+
+  useEffect(() => {
+    if (!isWorkingPhase || userPausedTraceFollowRef.current) return;
+    const el = stageScrollRef.current;
+    if (!el) return;
+
+    const rafId = requestAnimationFrame(() => {
+      if (userPausedTraceFollowRef.current) return;
+      const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
+      if (!lastTurnEl) return;
+      const tailEl =
+        lastTurnEl.querySelector<HTMLElement>('.approval-stack') ??
+        lastTurnEl.querySelector<HTMLElement>('.trace-block');
+      if (!tailEl) return;
+
+      const scRect = el.getBoundingClientRect();
+      const tailRect = tailEl.getBoundingClientRect();
+      const safeBottom = scRect.bottom - 185;
+      if (tailRect.bottom > safeBottom) {
+        const delta = tailRect.bottom - safeBottom;
+        el.scrollTo({
+          top: el.scrollTop + delta,
+          behavior: delta > 140 ? 'smooth' : 'auto',
+        });
+      }
+      updateScrollDownCue();
+    });
+
+    return () => cancelAnimationFrame(rafId);
+  }, [isWorkingPhase, workingSignal, updateScrollDownCue]);
 
   const scrollToLatest = () => {
     const el = stageScrollRef.current;
     if (!el) return;
+    userPausedTraceFollowRef.current = false;
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
@@ -250,84 +371,95 @@ export function ConversationStage() {
                     <div className="trace-timeline-shell">
                       <div className="trace-timeline-inner">
                         <div className="trace-timeline">
-                          {(turn.traceSteps ?? []).map((step) => (
-                            <div key={step.id} className="trace-step">
-                              <div className="trace-step-label">
-                                <span>{step.label}</span>
-                                {step.durationLabel && (
-                                  <span className="mono" style={{ marginLeft: 8, fontSize: 11, color: 'var(--text-muted)' }}>
-                                    {step.durationLabel}
-                                  </span>
+                          {(turn.traceSteps ?? []).map((step) => {
+                            const hasTruncatedCmd = Boolean(
+                              step.fullCommand && (step.label.endsWith('…') || step.fullCommand.includes('\n'))
+                            );
+                            const cmdExpanded = Boolean(expandedTraceCmds[step.id]);
+                            return (
+                              <div key={step.id} className="trace-step">
+                                <div className="trace-step-label">
+                                  {hasTruncatedCmd ? (
+                                    <button
+                                      type="button"
+                                      className="trace-step-title trace-step-expandable"
+                                      title="点击展开/收起完整命令"
+                                      onClick={() =>
+                                        setExpandedTraceCmds((prev) => ({
+                                          ...prev,
+                                          [step.id]: !prev[step.id],
+                                        }))
+                                      }
+                                    >
+                                      <span>{step.label}</span>
+                                      <ChevronDown
+                                        size={12}
+                                        strokeWidth={1.6}
+                                        className={`trace-cmd-chevron${cmdExpanded ? ' open' : ''}`}
+                                      />
+                                    </button>
+                                  ) : (
+                                    <span className="trace-step-title" title={step.fullCommand}>
+                                      {step.label}
+                                    </span>
+                                  )}
+                                  {(step.sandboxed || step.durationLabel) && (
+                                    <span className="trace-step-meta">
+                                      {step.sandboxed && (
+                                        <span
+                                          className="trace-sandbox-tag"
+                                          title={`运行于 ${step.sandboxBackend ?? 'OS'} 隔离沙盒`}
+                                        >
+                                          <ShieldCheck size={10.5} strokeWidth={1.8} />
+                                          <span>沙盒</span>
+                                        </span>
+                                      )}
+                                      {step.durationLabel && (
+                                        <span className="mono trace-step-duration">{step.durationLabel}</span>
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                                {hasTruncatedCmd && cmdExpanded && step.fullCommand && (
+                                  <HighlightedCode
+                                    code={step.fullCommand}
+                                    language="bash"
+                                    className="trace-full-cmd"
+                                  />
                                 )}
+                                {step.detail && <div>{step.detail}</div>}
+                                {step.filePills?.map((pill) => (
+                                  <span
+                                    key={pill.artifactId}
+                                    className="file-pill"
+                                    onClick={() => openArtifact(pill.artifactId)}
+                                  >
+                                    {pill.label}
+                                  </span>
+                                ))}
                               </div>
-                              {step.detail && <div>{step.detail}</div>}
-                              {step.filePills?.map((pill) => (
-                                <span
-                                  key={pill.artifactId}
-                                  className="file-pill"
-                                  onClick={() => openArtifact(pill.artifactId)}
-                                >
-                                  {pill.label}
-                                </span>
-                              ))}
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
                   </div>
                 )}
 
-                {/* Inline Minimalist Paper Approval Strip */}
-                {turn.approval && (
-                  <div className="approval-strip">
-                    <div className="approval-left">
-                      <ShieldAlert size={16} strokeWidth={1.6} style={{ color: 'var(--status-warning)', flexShrink: 0 }} />
-                      <div style={{ fontSize: 13 }}>
-                        <span style={{ color: 'var(--text-secondary)' }}>请求执行命令</span>
-                        <span className="approval-cmd">{turn.approval.command}</span>
-                      </div>
-                    </div>
-                    <div className="approval-actions">
-                      {turn.approval.decision ? (
-                        <span
-                          className="mono"
-                          style={{
-                            fontSize: 12,
-                            color:
-                              turn.approval.decision === 'reject'
-                                ? 'var(--status-danger)'
-                                : 'var(--status-success)',
-                          }}
-                        >
-                          {APPROVAL_LABELS[turn.approval.decision]}
-                        </span>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className="btn-ghost"
-                            onClick={() => activeConvId && resolveTurnApproval(activeConvId, turn.id, 'reject')}
-                          >
-                            拒绝
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-subtle"
-                            onClick={() => activeConvId && resolveTurnApproval(activeConvId, turn.id, 'allow_once')}
-                          >
-                            允许一次
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-primary"
-                            onClick={() => activeConvId && resolveTurnApproval(activeConvId, turn.id, 'allow_session')}
-                          >
-                            本会话放行
-                          </button>
-                        </>
-                      )}
-                    </div>
+                {/* Inline Minimalist Paper Approval Cards (supports multi-tool turns & Decision Model evaluation) */}
+                {turn.approvals && turn.approvals.length > 0 && (
+                  <div className="approval-stack">
+                    {turn.approvals.map((appr) => (
+                      <ApprovalCard
+                        key={appr.id}
+                        approval={appr}
+                        onResolve={(resolution) => {
+                          if (activeConvId) {
+                            resolveTurnApproval(activeConvId, turn.id, appr.id, resolution);
+                          }
+                        }}
+                      />
+                    ))}
                   </div>
                 )}
 
@@ -386,7 +518,11 @@ export function ConversationStage() {
                           <span>{copiedCodeId === turn.id ? '已复制' : '复制'}</span>
                         </button>
                       </div>
-                      <pre>{turn.codeBlock.code}</pre>
+                      <HighlightedCode
+                        code={turn.codeBlock.code}
+                        language={turn.codeBlock.language}
+                        streaming={turn.codeBlock.streaming}
+                      />
                     </div>
                   )}
 

@@ -4,6 +4,7 @@ import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
+import { HighlightedCode } from './HighlightedCode';
 
 export function ArtifactPane() {
   const artifacts = useAppStore((s) => s.artifacts);
@@ -205,7 +206,7 @@ export function ArtifactPane() {
                         {activeDoc.language ?? 'text'}
                       </span>
                     </div>
-                    <pre>{activeDoc.content}</pre>
+                    <HighlightedCode code={activeDoc.content} language={activeDoc.language ?? ''} />
                   </div>
                 ) : (
                   <div className="agent-prose">

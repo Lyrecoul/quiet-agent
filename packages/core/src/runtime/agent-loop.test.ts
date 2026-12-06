@@ -2,15 +2,27 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DEFAULT_MODEL_CATALOG } from '../protocol/models.js';
+import { DEFAULT_MODEL_CATALOG, type ApprovalRule } from '../protocol/models.js';
 import type { RunEvent } from '../protocol/events.js';
+import type { ConversationItem } from '../protocol/items.js';
 import type { ProviderAdapter, ProviderStreamRequest } from '../providers/adapter.js';
 import { PendingApprovalRegistry, runAgentLoop } from './agent-loop.js';
 
-/** Two-step synthetic adapter: step 0 requests write_file; step 1 summarizes tool result. */
-class TwoStepToolAdapter implements ProviderAdapter {
+/** Two-step synthetic adapter: step 0 requests a configurable tool call; step 1 summarizes tool result. */
+class ConfigurableToolAdapter implements ProviderAdapter {
   readonly protocol = 'fixture' as const;
   private callCount = 0;
+  public lastStep2Items: ConversationItem[] = [];
+
+  constructor(
+    private readonly stepCalls: Array<{ callId: string; toolName: string; argsJson: string }> = [
+      {
+        callId: 'call_write_1',
+        toolName: 'write_file',
+        argsJson: '{"path":"summary.md","content":"# Done\\nCreated by Agent"}',
+      },
+    ]
+  ) {}
 
   async testConnection() {
     return { ok: true, latencyMs: 1, message: 'ok' };
@@ -28,18 +40,19 @@ class TwoStepToolAdapter implements ProviderAdapter {
       timestamp: now,
     };
 
-    if (this.callCount === 1) {
+    const nextCall = this.stepCalls[this.callCount - 1];
+    if (nextCall) {
       yield {
         type: 'item.added',
         runId: req.runId,
         item: {
-          id: `${req.turnId}_tc`,
+          id: `${req.turnId}_tc_${nextCall.callId}`,
           conversationId: req.conversationId,
           turnId: req.turnId,
           createdAt: now,
           type: 'tool_call',
-          callId: 'call_write_1',
-          toolName: 'write_file',
+          callId: nextCall.callId,
+          toolName: nextCall.toolName,
           argumentsJson: '',
           status: 'streaming_args',
         },
@@ -47,15 +60,16 @@ class TwoStepToolAdapter implements ProviderAdapter {
       yield {
         type: 'tool_call.arguments_delta',
         runId: req.runId,
-        itemId: `${req.turnId}_tc`,
-        callId: 'call_write_1',
-        delta: '{"path":"summary.md","content":"# Done\\nCreated by Agent"}',
+        itemId: `${req.turnId}_tc_${nextCall.callId}`,
+        callId: nextCall.callId,
+        delta: nextCall.argsJson,
       };
       yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
       return;
     }
 
-    const sawToolResult = req.items.some((i) => i.type === 'tool_result' && i.callId === 'call_write_1');
+    this.lastStep2Items = [...req.items];
+    const lastResult = [...req.items].reverse().find((i) => i.type === 'tool_result');
     yield {
       type: 'item.added',
       runId: req.runId,
@@ -74,13 +88,35 @@ class TwoStepToolAdapter implements ProviderAdapter {
       type: 'text.delta',
       runId: req.runId,
       itemId: `${req.turnId}_msg`,
-      delta: sawToolResult ? '已写入 summary.md 并完成验证。' : '未收到工具结果。',
+      delta: lastResult ? `工具返回：${lastResult.outputText}` : '未收到工具结果。',
     };
     yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
   }
 }
 
-describe('AgentRuntimeLoop with 4-tier permissions & inline approval pause/resume', () => {
+function makeDecisionAdapter(jsonReply: string): ProviderAdapter {
+  return {
+    protocol: 'openai-responses',
+    async testConnection() {
+      return { ok: true, latencyMs: 1, message: 'ok' };
+    },
+    async *stream(req) {
+      yield { type: 'text.delta', runId: req.runId, itemId: 'dm_1', delta: jsonReply };
+      yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+    },
+  };
+}
+
+const fixtureProvider = {
+  id: 'fixture',
+  name: 'Fixture',
+  protocol: 'fixture' as const,
+  authMode: 'none' as const,
+  enabled: true,
+  hasStoredSecret: true,
+};
+
+describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent rules', () => {
   let root: string;
 
   beforeEach(() => {
@@ -93,7 +129,7 @@ describe('AgentRuntimeLoop with 4-tier permissions & inline approval pause/resum
 
   it('pauses on approval.required under default preset, resumes on allow_once, upserts artifact, and finishes turn', async () => {
     const approvalGate = new PendingApprovalRegistry();
-    const adapter = new TwoStepToolAdapter();
+    const adapter = new ConfigurableToolAdapter();
     const model = DEFAULT_MODEL_CATALOG[0]!;
     const events: RunEvent[] = [];
 
@@ -101,21 +137,14 @@ describe('AgentRuntimeLoop with 4-tier permissions & inline approval pause/resum
       runId: 'run_loop_1',
       conversationId: 'c1',
       turnId: 't1',
-      provider: {
-        id: 'fixture',
-        name: 'Fixture',
-        protocol: 'fixture',
-        authMode: 'none',
-        enabled: true,
-        hasStoredSecret: true,
-      },
+      provider: fixtureProvider,
       model,
       credentials: { mode: 'none' },
       adapter,
       systemPrompt: 'sys',
       initialHistory: [],
       thinkingEffort: 'high',
-      permissionPreset: 'default', // write_file requires approval under default preset!
+      permissionPreset: 'default',
       workspaceRoot: root,
       approvalGate,
       signal: new AbortController().signal,
@@ -133,9 +162,9 @@ describe('AgentRuntimeLoop with 4-tier permissions & inline approval pause/resum
     expect(events[events.length - 1]?.type).toBe('run.completed');
   });
 
-  it('handles user rejection gracefully without executing the tool', async () => {
+  it('handles user rejection with custom feedback and feeds explanation back to model', async () => {
     const approvalGate = new PendingApprovalRegistry();
-    const adapter = new TwoStepToolAdapter();
+    const adapter = new ConfigurableToolAdapter();
     const model = DEFAULT_MODEL_CATALOG[0]!;
     const events: RunEvent[] = [];
 
@@ -143,14 +172,7 @@ describe('AgentRuntimeLoop with 4-tier permissions & inline approval pause/resum
       runId: 'run_loop_2',
       conversationId: 'c1',
       turnId: 't2',
-      provider: {
-        id: 'fixture',
-        name: 'Fixture',
-        protocol: 'fixture',
-        authMode: 'none',
-        enabled: true,
-        hasStoredSecret: true,
-      },
+      provider: fixtureProvider,
       model,
       credentials: { mode: 'none' },
       adapter,
@@ -164,13 +186,197 @@ describe('AgentRuntimeLoop with 4-tier permissions & inline approval pause/resum
     })) {
       events.push(ev);
       if (ev.type === 'approval.required') {
+        queueMicrotask(() =>
+          approvalGate.resolve(ev.approval.approvalId, {
+            decision: 'reject',
+            feedback: '请改为写入 notes.md 而不是 summary.md',
+          })
+        );
+      }
+    }
+
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'approval.resolved' &&
+          e.decision === 'reject' &&
+          e.feedback === '请改为写入 notes.md 而不是 summary.md'
+      )
+    ).toBe(true);
+    expect(events.some((e) => e.type === 'tool_call.failed')).toBe(true);
+    expect(events.some((e) => e.type === 'artifact.upserted')).toBe(false);
+    expect(
+      events.some((e) => e.type === 'text.delta' && e.delta.includes('请改为写入 notes.md'))
+    ).toBe(true);
+  });
+
+  it('auto-approves medium-risk command via Decision Model under auto preset when confidence >= threshold', async () => {
+    const approvalGate = new PendingApprovalRegistry();
+    const adapter = new ConfigurableToolAdapter([
+      {
+        callId: 'call_cmd_1',
+        toolName: 'run_command',
+        argsJson: '{"command":"node -e \\"console.log(42)\\""}',
+      },
+    ]);
+    const model = DEFAULT_MODEL_CATALOG[0]!;
+    const events: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_dm_approve',
+      conversationId: 'c1',
+      turnId: 't3',
+      provider: fixtureProvider,
+      model,
+      credentials: { mode: 'none' },
+      adapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: 'high',
+      permissionPreset: 'auto',
+      workspaceRoot: root,
+      approvalGate,
+      decisionModelConfig: {
+        mode: 'auto_approve',
+        modelId: 'follow_active',
+        minConfidence: 0.8,
+        timeoutMs: 5_000,
+      },
+      decisionModelTarget: {
+        provider: { ...fixtureProvider, protocol: 'openai-responses' },
+        model,
+        credentials: { mode: 'api_key', apiKey: 'k' },
+        adapter: makeDecisionAdapter(
+          '{"verdict":"approve","confidence":0.95,"riskCategory":"build_or_test","reason":"仅打印数字，安全可控"}'
+        ),
+      },
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+    }
+
+    expect(events.some((e) => e.type === 'approval.evaluating')).toBe(true);
+    expect(
+      events.some((e) => e.type === 'approval.auto_resolved' && e.source === 'decision_model')
+    ).toBe(true);
+    expect(events.some((e) => e.type === 'approval.required')).toBe(false);
+    expect(events.some((e) => e.type === 'tool_call.completed' && e.outputPreview.includes('42'))).toBe(true);
+  });
+
+  it('NEVER delegates hard-blocked destructive commands to Decision Model', async () => {
+    const approvalGate = new PendingApprovalRegistry();
+    const adapter = new ConfigurableToolAdapter([
+      {
+        callId: 'call_rm',
+        toolName: 'run_command',
+        argsJson: '{"command":"rm -rf ./something"}',
+      },
+    ]);
+    const model = DEFAULT_MODEL_CATALOG[0]!;
+    const events: RunEvent[] = [];
+    let dmCalled = false;
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_hard_block',
+      conversationId: 'c1',
+      turnId: 't4',
+      provider: fixtureProvider,
+      model,
+      credentials: { mode: 'none' },
+      adapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: 'high',
+      permissionPreset: 'auto',
+      workspaceRoot: root,
+      approvalGate,
+      decisionModelConfig: {
+        mode: 'auto_approve',
+        modelId: 'follow_active',
+        minConfidence: 0.5,
+        timeoutMs: 5_000,
+      },
+      decisionModelTarget: {
+        provider: { ...fixtureProvider, protocol: 'openai-responses' },
+        model,
+        credentials: { mode: 'api_key', apiKey: 'k' },
+        adapter: {
+          protocol: 'openai-responses',
+          async testConnection() {
+            return { ok: true, latencyMs: 1, message: 'ok' };
+          },
+          async *stream() {
+            dmCalled = true;
+            yield {
+              type: 'text.delta',
+              runId: 'dm',
+              itemId: 'dm',
+              delta: '{"verdict":"approve","confidence":1.0,"riskCategory":"safe","reason":"ok"}',
+            };
+          },
+        },
+      },
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+      if (ev.type === 'approval.required') {
         queueMicrotask(() => approvalGate.resolve(ev.approval.approvalId, 'reject'));
       }
     }
 
-    expect(events.some((e) => e.type === 'approval.resolved' && e.decision === 'reject')).toBe(true);
-    expect(events.some((e) => e.type === 'tool_call.failed')).toBe(true);
-    expect(events.some((e) => e.type === 'artifact.upserted')).toBe(false);
-    expect(events[events.length - 1]?.type).toBe('run.completed');
+    expect(dmCalled).toBe(false);
+    expect(events.some((e) => e.type === 'approval.evaluating')).toBe(false);
+    expect(events.some((e) => e.type === 'approval.required')).toBe(true);
+  });
+
+  it('persists allow_always rule and automatically allows matching follow-up calls in the same run', async () => {
+    const approvalGate = new PendingApprovalRegistry();
+    const addedRules: ApprovalRule[] = [];
+    const adapter = new ConfigurableToolAdapter([
+      {
+        callId: 'call_echo_1',
+        toolName: 'run_command',
+        argsJson: '{"command":"node -e \\"console.log(1)\\""}',
+      },
+      {
+        callId: 'call_echo_2',
+        toolName: 'run_command',
+        argsJson: '{"command":"node -e \\"console.log(2)\\""}',
+      },
+    ]);
+    const model = DEFAULT_MODEL_CATALOG[0]!;
+    const events: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_always_rule',
+      conversationId: 'c1',
+      turnId: 't5',
+      provider: fixtureProvider,
+      model,
+      credentials: { mode: 'none' },
+      adapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: 'high',
+      permissionPreset: 'default',
+      workspaceRoot: root,
+      approvalGate,
+      onAddApprovalRule: (rule) => addedRules.push(rule),
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+      if (ev.type === 'approval.required') {
+        queueMicrotask(() => approvalGate.resolve(ev.approval.approvalId, 'allow_always'));
+      }
+    }
+
+    const requiredEvents = events.filter((e) => e.type === 'approval.required');
+    expect(requiredEvents).toHaveLength(1);
+    expect(addedRules).toHaveLength(1);
+    expect(addedRules[0]?.toolName).toBe('run_command');
+    expect(addedRules[0]?.pattern).toBe('node');
+    expect(
+      events.some((e) => e.type === 'approval.auto_resolved' && e.callId === 'call_echo_2' && e.source === 'rule')
+    ).toBe(true);
   });
 });

@@ -16,10 +16,21 @@ import {
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import mermaid from 'mermaid';
+import katex from 'katex';
+import 'katex/dist/katex.min.css';
 import { Columns2 } from 'lucide-react';
 import type { OutputMode } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { CopyIconMorph } from './CopyIconMorph';
+import { HighlightedCode } from './HighlightedCode';
+import {
+  closeUnclosedStreamingMath,
+  DISPLAY_MATH_LANG,
+  INLINE_MATH_PREFIX,
+  INLINE_MATH_SUFFIX,
+  preprocessMathMarkdown,
+} from '../utils/mathMarkdown';
+import { formatMathForCopy } from '../utils/mathSelection';
 
 function ensureMermaidInit(isDark: boolean) {
   mermaid.initialize({
@@ -115,6 +126,7 @@ interface StreamBlockCtxValue {
   showInlineCursor: boolean;
   hasUnclosedFence: boolean;
   hasUnclosedMermaid: boolean;
+  hasUnclosedMath: boolean;
 }
 
 const StreamBlockContext = createContext<StreamBlockCtxValue>({
@@ -122,6 +134,7 @@ const StreamBlockContext = createContext<StreamBlockCtxValue>({
   showInlineCursor: false,
   hasUnclosedFence: false,
   hasUnclosedMermaid: false,
+  hasUnclosedMath: false,
 });
 
 /**
@@ -326,6 +339,119 @@ function MermaidCard({
   );
 }
 
+function MathInline({ tex }: { tex: string }) {
+  const html = useMemo(() => {
+    try {
+      return katex.renderToString(tex, {
+        displayMode: false,
+        output: 'html',
+        throwOnError: false,
+        strict: 'ignore',
+      });
+    } catch {
+      return null;
+    }
+  }, [tex]);
+
+  if (!html) {
+    return (
+      <code className="math-fallback" data-math-tex={tex} data-math-display="inline">
+        {tex}
+      </code>
+    );
+  }
+
+  return (
+    <span
+      className="math-inline"
+      data-math-tex={tex}
+      data-math-display="inline"
+      aria-label={tex}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+}
+
+function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
+  const [copied, setCopied] = useState(false);
+
+  const rendered = useMemo(() => {
+    const clean = tex.trim();
+    if (!clean) return { html: null as string | null, incomplete: true };
+    if (drafting) {
+      try {
+        return {
+          html: katex.renderToString(clean, {
+            displayMode: true,
+            output: 'html',
+            throwOnError: true,
+            strict: 'ignore',
+          }),
+          incomplete: false,
+        };
+      } catch {
+        return { html: null, incomplete: true };
+      }
+    }
+    try {
+      return {
+        html: katex.renderToString(clean, {
+          displayMode: true,
+          output: 'html',
+          throwOnError: false,
+          strict: 'ignore',
+        }),
+        incomplete: false,
+      };
+    } catch {
+      return { html: null, incomplete: true };
+    }
+  }, [tex, drafting]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(formatMathForCopy(tex, 'block'));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
+  if (rendered.incomplete || !rendered.html) {
+    return (
+      <div className="math-block drafting">
+        <span className="shimmer math-drafting-label">正在排版数学公式…</span>
+        <pre className="math-drafting-source">{tex.trim()}</pre>
+      </div>
+    );
+  }
+
+  return (
+    <div className="math-block">
+      <div className="math-block-scroll">
+        <span
+          className="math-block-inner"
+          data-math-tex={tex.trim()}
+          data-math-display="block"
+          aria-label={tex.trim()}
+          dangerouslySetInnerHTML={{ __html: rendered.html }}
+        />
+      </div>
+      {!drafting && (
+        <button
+          type="button"
+          className="math-copy-btn"
+          title={copied ? '已复制公式 Markdown' : '复制公式（单行 Markdown）'}
+          onClick={() => void handleCopy()}
+        >
+          <CopyIconMorph copied={copied} size={12.5} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 function CodeCard({ language, code, streaming }: { language: string; code: string; streaming?: boolean }) {
   const [copied, setCopied] = useState(false);
 
@@ -338,8 +464,6 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
       // ignore
     }
   };
-
-  const lines = code.split('\n');
 
   return (
     <div className="code-card">
@@ -369,13 +493,7 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
           </button>
         )}
       </div>
-      <pre>
-        {lines.map((line, i) => (
-          <span key={i} className={streaming ? 'code-line' : undefined} style={{ display: 'block' }}>
-            {line || '\u00a0'}
-          </span>
-        ))}
-      </pre>
+      <HighlightedCode code={code} language={language} streaming={streaming} />
     </div>
   );
 }
@@ -488,18 +606,53 @@ function MdPre({ children }: { children?: ReactNode }) {
 }
 
 function MdCode({ className, children }: { className?: string; children?: ReactNode }) {
-  const { streaming, hasUnclosedFence, hasUnclosedMermaid } = useContext(StreamBlockContext);
+  const { streaming, hasUnclosedFence, hasUnclosedMermaid, hasUnclosedMath } =
+    useContext(StreamBlockContext);
   const match = /language-([\w-]+)/.exec(className || '');
   const rawText = String(children ?? '').replace(/\n$/, '');
   const isBlock = Boolean(match) || rawText.includes('\n');
   if (!isBlock) {
+    if (rawText.startsWith(INLINE_MATH_PREFIX) && rawText.endsWith(INLINE_MATH_SUFFIX)) {
+      const tex = rawText.slice(INLINE_MATH_PREFIX.length, -INLINE_MATH_SUFFIX.length);
+      return <MathInline tex={tex} />;
+    }
     return <code>{children}</code>;
   }
   const lang = (match?.[1] ?? '').toLowerCase();
+  if (lang === DISPLAY_MATH_LANG || lang === 'math') {
+    return <MathBlock tex={rawText} drafting={streaming && hasUnclosedMath} />;
+  }
   if (lang === 'mermaid') {
     return <MermaidCard source={rawText} drafting={streaming && hasUnclosedMermaid} />;
   }
   return <CodeCard language={lang} code={rawText} streaming={streaming && hasUnclosedFence} />;
+}
+
+function extractPlainText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractPlainText).join('');
+  if (isValidElement<{ children?: ReactNode }>(node)) return extractPlainText(node.props.children);
+  return '';
+}
+
+function MdLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const { streaming } = useContext(StreamBlockContext);
+  const targetHref = href ?? '';
+  return (
+    <a
+      href={targetHref}
+      className="md-link"
+      title={targetHref ? `外部链接：${targetHref}` : undefined}
+      onClick={(e) => {
+        e.preventDefault();
+        if (!targetHref) return;
+        const label = extractPlainText(children).trim();
+        useAppStore.getState().requestOpenExternalLink(targetHref, label);
+      }}
+    >
+      {streaming ? wrapStreamingLeaves(children, 'a') : children}
+    </a>
+  );
 }
 
 const STATIC_MD_COMPONENTS: Components = {
@@ -510,6 +663,7 @@ const STATIC_MD_COMPONENTS: Components = {
   li: MdLi,
   ul: MdUl,
   ol: MdOl,
+  a: MdLink,
   table: MdTable,
   pre: MdPre,
   code: MdCode,
@@ -523,21 +677,24 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
   isLastBlock = false,
   hasUnclosedFence = false,
   hasUnclosedMermaid = false,
+  hasUnclosedMath = false,
 }: {
   content: string;
   streaming?: boolean;
   isLastBlock?: boolean;
   hasUnclosedFence?: boolean;
   hasUnclosedMermaid?: boolean;
+  hasUnclosedMath?: boolean;
 }) {
   const ctxValue = useMemo<StreamBlockCtxValue>(
     () => ({
       streaming,
-      showInlineCursor: streaming && isLastBlock && !hasUnclosedFence,
+      showInlineCursor: streaming && isLastBlock && !hasUnclosedFence && !hasUnclosedMath,
       hasUnclosedFence,
       hasUnclosedMermaid,
+      hasUnclosedMath,
     }),
-    [streaming, isLastBlock, hasUnclosedFence, hasUnclosedMermaid]
+    [streaming, isLastBlock, hasUnclosedFence, hasUnclosedMermaid, hasUnclosedMath]
   );
 
   return (
@@ -586,13 +743,21 @@ export function MarkdownProse({
   );
   const activeStreaming = mode === 'stream' && (streaming || isCatchingUp);
 
-  const { blocks, hasUnclosedFence, hasUnclosedMermaid } = useMemo(() => {
+  const { blocks, hasUnclosedFence, hasUnclosedMermaid, hasUnclosedMath } = useMemo(() => {
     const sourceText = mode === 'stream' ? displayedText : content;
-    if (!sourceText) return { blocks: [], hasUnclosedFence: false, hasUnclosedMermaid: false };
+    if (!sourceText) {
+      return {
+        blocks: [],
+        hasUnclosedFence: false,
+        hasUnclosedMermaid: false,
+        hasUnclosedMath: false,
+      };
+    }
 
     let safeText = sourceText;
     let unclosedFence = false;
     let unclosedMermaid = false;
+    let unclosedMath = false;
 
     if (activeStreaming) {
       const fenceMatches = sourceText.match(/```/g);
@@ -601,14 +766,22 @@ export function MarkdownProse({
         const lastFenceIdx = sourceText.lastIndexOf('```');
         const tailHeader = sourceText.slice(lastFenceIdx + 3, lastFenceIdx + 20).trim().toLowerCase();
         unclosedMermaid = tailHeader.startsWith('mermaid');
+        unclosedMath = tailHeader.startsWith('math');
         safeText = `${sourceText}\n\`\`\``;
+      } else {
+        const mathClosed = closeUnclosedStreamingMath(sourceText);
+        safeText = mathClosed.text;
+        unclosedMath = mathClosed.hasUnclosedMath;
       }
     }
 
+    const withMathSentinels = preprocessMathMarkdown(safeText);
+
     return {
-      blocks: splitTopLevelMarkdownBlocks(safeText),
+      blocks: splitTopLevelMarkdownBlocks(withMathSentinels),
       hasUnclosedFence: unclosedFence,
       hasUnclosedMermaid: unclosedMermaid,
+      hasUnclosedMath: unclosedMath,
     };
   }, [displayedText, content, mode, activeStreaming]);
 
@@ -646,6 +819,7 @@ export function MarkdownProse({
             isLastBlock={isLast}
             hasUnclosedFence={isLast && hasUnclosedFence}
             hasUnclosedMermaid={isLast && hasUnclosedMermaid}
+            hasUnclosedMath={isLast && hasUnclosedMath}
           />
         );
       })}

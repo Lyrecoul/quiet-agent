@@ -1,4 +1,5 @@
-import type { ProviderProtocol } from './models.js';
+import type { ProviderProtocol, SandboxBackend } from './models.js';
+import type { ToolRiskLevel } from '../tools/types.js';
 
 /**
  * Opaque provider-specific state that MUST be echoed verbatim during multi-turn tool loops
@@ -58,6 +59,16 @@ export type ToolExecutionStatus =
   | 'rejected'
   | 'failed';
 
+export interface ToolApprovalAudit {
+  decision: 'reject' | 'allow_once' | 'allow_session' | 'allow_always' | 'auto_approved';
+  source: 'user' | 'decision_model' | 'rule' | 'policy';
+  reason?: string;
+  feedback?: string;
+  bypassSandbox?: boolean;
+  modelName?: string;
+  confidence?: number;
+}
+
 export interface ToolCallItem extends BaseConversationItem {
   type: 'tool_call';
   callId: string;
@@ -68,6 +79,10 @@ export interface ToolCallItem extends BaseConversationItem {
   summaryLabel?: string;
   durationMs?: number;
   artifactId?: string;
+  riskLevel?: ToolRiskLevel;
+  sandboxed?: boolean;
+  sandboxBackend?: SandboxBackend;
+  approvalAudit?: ToolApprovalAudit;
 }
 
 export interface ToolResultItem extends BaseConversationItem {

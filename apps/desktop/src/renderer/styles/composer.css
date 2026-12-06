@@ -328,6 +328,15 @@
   color: var(--text-secondary);
   white-space: nowrap;
 }
+.env-item-btn {
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.env-item-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
 .env-right {
   display: flex;
   align-items: center;

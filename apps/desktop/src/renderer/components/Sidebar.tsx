@@ -31,6 +31,7 @@ interface HoverCardState {
   updatedAt: string;
   pinned: boolean;
   working: boolean;
+  awaitingApproval: boolean;
   top: number;
   left: number;
 }
@@ -49,6 +50,7 @@ export function Sidebar() {
   const activeProjectId = useAppStore((s) => s.activeProjectId);
   const activeConvId = useAppStore((s) => s.activeConvId);
   const runningConvId = useAppStore((s) => s.runningConvId);
+  const pendingApprovalConvId = useAppStore((s) => s.pendingApprovalConvId);
   const collapsedProjects = useAppStore((s) => s.collapsedProjects);
   const sidebarRenameTarget = useAppStore((s) => s.sidebarRenameTarget);
 
@@ -465,6 +467,7 @@ export function Sidebar() {
                       <div className="conv-active-pill" aria-hidden="true" />
                       {projConvs.map((conv) => {
                         const isRunning = runningConvId === conv.id;
+                        const isAwaitingApproval = pendingApprovalConvId === conv.id;
                         const isRenamingConv =
                           sidebarRenameTarget?.kind === 'conv' && sidebarRenameTarget.id === conv.id;
                         return (
@@ -472,7 +475,9 @@ export function Sidebar() {
                             key={conv.id}
                             className={`conv-item${conv.id === activeConvId ? ' active' : ''}${
                               isRunning ? ' is-working' : ''
-                            }${conv.pinned ? ' is-pinned' : ''}`}
+                            }${isAwaitingApproval ? ' is-awaiting-approval' : ''}${
+                              conv.pinned ? ' is-pinned' : ''
+                            }`}
                             data-conv={conv.id}
                             onClick={() => {
                               if (!isRenamingConv) {
@@ -489,6 +494,7 @@ export function Sidebar() {
                                   updatedAt: conv.updatedAt,
                                   pinned: conv.pinned,
                                   working: isRunning,
+                                  awaitingApproval: isAwaitingApproval,
                                 });
                               }
                             }}
@@ -524,7 +530,9 @@ export function Sidebar() {
                                 <span className="conv-title truncate">{conv.title}</span>
 
                                 <div className="conv-meta-rest">
-                                  {isRunning ? (
+                                  {isAwaitingApproval ? (
+                                    <span className="conv-approval-dot" title="等待工具调用审批" />
+                                  ) : isRunning ? (
                                     <span className="conv-working-dot" title="正在执行作业" />
                                   ) : (
                                     <>
@@ -646,7 +654,12 @@ export function Sidebar() {
               <Clock size={12} strokeWidth={1.6} />
               <span>{formatExactTime(hoverCard.updatedAt)}</span>
             </div>
-            {hoverCard.working && (
+            {hoverCard.awaitingApproval ? (
+              <div className="conv-hover-meta approval">
+                <span className="conv-approval-dot" />
+                <span>等待工具审批 · Action Required</span>
+              </div>
+            ) : hoverCard.working && (
               <div className="conv-hover-meta working">
                 <span className="conv-working-dot" />
                 <span>进行中 · Working</span>

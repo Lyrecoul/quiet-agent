@@ -10,11 +10,19 @@ import {
 } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import type { ArtifactDoc } from '../protocol/domain.js';
+import type { SandboxBackend, SandboxCapabilities, SandboxPolicyConfig } from '../protocol/models.js';
+import {
+  buildCommandSpawnSpec,
+  isLikelySandboxRestrictionError,
+} from '../sandbox/sandbox.js';
 
 export interface ToolExecutionContext {
   workspaceRoot?: string;
   conversationId: string;
   signal: AbortSignal;
+  sandboxPolicy?: SandboxPolicyConfig;
+  sandboxCapabilities?: SandboxCapabilities;
+  bypassSandbox?: boolean;
 }
 
 export interface ToolExecutionOutput {
@@ -22,6 +30,8 @@ export interface ToolExecutionOutput {
   isError: boolean;
   summaryLabel: string;
   artifact?: ArtifactDoc;
+  sandboxed?: boolean;
+  sandboxBackend?: SandboxBackend;
 }
 
 const IGNORED_DIRS = new Set([
@@ -135,14 +145,41 @@ function runShellCommand(
   command: string,
   cwd: string,
   signal: AbortSignal,
-  timeoutMs = DEFAULT_CMD_TIMEOUT_MS
-): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean }> {
+  options?: {
+    timeoutMs?: number;
+    sandboxPolicy?: SandboxPolicyConfig;
+    sandboxCapabilities?: SandboxCapabilities;
+    bypassSandbox?: boolean;
+  }
+): Promise<{
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  sandboxed: boolean;
+  sandboxBackend: SandboxBackend;
+}> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS;
+  const spec = buildCommandSpawnSpec({
+    command,
+    workspaceRoot: cwd,
+    policy: options?.sandboxPolicy,
+    bypassSandbox: options?.bypassSandbox,
+    capabilities: options?.sandboxCapabilities,
+  });
+
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(command, {
-      cwd,
-      shell: true,
-      env: process.env,
-    });
+    const child = spec.shell
+      ? spawn(spec.command, {
+          cwd: spec.cwd,
+          shell: true,
+          env: spec.env,
+        })
+      : spawn(spec.command, spec.args, {
+          cwd: spec.cwd,
+          shell: false,
+          env: spec.env,
+        });
 
     let stdout = '';
     let stderr = '';
@@ -178,7 +215,14 @@ function runShellCommand(
     child.on('close', (code) => {
       clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
-      resolvePromise({ stdout, stderr, exitCode: code, timedOut });
+      resolvePromise({
+        stdout,
+        stderr,
+        exitCode: code,
+        timedOut,
+        sandboxed: spec.sandboxed,
+        sandboxBackend: spec.backend,
+      });
     });
   });
 }
@@ -339,19 +383,31 @@ export class LocalWorkspaceToolExecutor {
           if (!command) {
             return { isError: true, summaryLabel: '命令为空', outputText: 'command 不能为空' };
           }
-          const res = await runShellCommand(command, ctx.workspaceRoot, ctx.signal);
-          const combined = [
+          const res = await runShellCommand(command, ctx.workspaceRoot, ctx.signal, {
+            sandboxPolicy: ctx.sandboxPolicy,
+            sandboxCapabilities: ctx.sandboxCapabilities,
+            bypassSandbox: ctx.bypassSandbox,
+          });
+          const isError = res.exitCode !== 0 || res.timedOut;
+          const parts = [
             res.stdout.trim() ? `[stdout]\n${res.stdout.trim()}` : '',
             res.stderr.trim() ? `[stderr]\n${res.stderr.trim()}` : '',
             res.timedOut ? '[timed out after 30s]' : '',
-          ]
-            .filter(Boolean)
-            .join('\n\n');
+          ].filter(Boolean);
 
+          const rawCombined = parts.join('\n\n');
+          const sandboxHint =
+            isError && res.sandboxed && isLikelySandboxRestrictionError(rawCombined)
+              ? '\n\n[sandbox] 该命令在隔离沙盒内受限（只读文件系统或已禁用网络）。如需访问宿主机或外网，可在审批时勾选「沙盒外执行」。'
+              : '';
+
+          const cmdPreview = command.length > 56 ? `${command.slice(0, 56)}…` : command;
           return {
-            isError: res.exitCode !== 0 || res.timedOut,
-            summaryLabel: `执行命令 ${command.slice(0, 36)}`,
-            outputText: combined || `(exit code ${res.exitCode ?? 0})`,
+            isError,
+            summaryLabel: `执行命令 ${cmdPreview}`,
+            outputText: (rawCombined || `(exit code ${res.exitCode ?? 0})`) + sandboxHint,
+            sandboxed: res.sandboxed,
+            sandboxBackend: res.sandboxBackend,
           };
         }
 

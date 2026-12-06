@@ -316,7 +316,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 5px 8px 5px 10px;
+  height: 31px;
+  padding: 0 8px 0 10px;
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--text-shell);
@@ -337,6 +338,7 @@
   position: relative;
   display: inline-flex;
   align-items: center;
+  height: 22px;
   gap: 4px;
   flex-shrink: 0;
 }
@@ -538,6 +540,19 @@
   display: inline-block;
   flex-shrink: 0;
   animation: convWorkingPulse 1.5s ease-in-out infinite;
+}
+.conv-approval-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-warning);
+  display: inline-block;
+  flex-shrink: 0;
+  animation: convWorkingPulse 1.15s ease-in-out infinite;
+}
+.conv-hover-meta.approval {
+  color: var(--status-warning);
+  font-weight: 500;
 }
 @keyframes convWorkingPulse {
   0%, 100% { opacity: 0.4; transform: scale(0.85); }

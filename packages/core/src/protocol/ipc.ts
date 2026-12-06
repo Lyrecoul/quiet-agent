@@ -6,7 +6,7 @@ import type {
   UserSettings,
   WorkspaceProject,
 } from './domain.js';
-import type { ApprovalDecision, RunEvent } from './events.js';
+import type { ApprovalDecision, ApprovalResolution, RunEvent } from './events.js';
 import type { ConversationItem } from './items.js';
 import type {
   AgentMode,
@@ -14,6 +14,7 @@ import type {
   PermissionPresetId,
   ProviderConfig,
   ProviderId,
+  SandboxCapabilities,
   ThinkingEffort,
 } from './models.js';
 import type { ProviderConnectionTestResult } from '../providers/adapter.js';
@@ -105,9 +106,19 @@ export interface QuietAgentBridge {
   pickAttachments(): Promise<AttachmentItem[]>;
   compactContext(conversationId: string): Promise<ContextUsageSnapshot>;
 
+  // Sandbox & Approval Governance
+  getSandboxCapabilities(): Promise<SandboxCapabilities>;
+  listSessionAllowRules(conversationId: string): Promise<string[]>;
+  clearSessionAllowRules(conversationId: string): Promise<void>;
+  openExternalUrl(url: string): Promise<{ ok: boolean; error?: string }>;
+
   // Agent Run Lifecycle & Streaming
   startRun(input: StartRunInput): Promise<StartRunResult>;
   cancelRun(runId: string): Promise<void>;
-  resolveApproval(runId: string, approvalId: string, decision: ApprovalDecision): Promise<void>;
+  resolveApproval(
+    runId: string,
+    approvalId: string,
+    resolution: ApprovalDecision | ApprovalResolution
+  ): Promise<void>;
   onRunEvent(listener: (event: RunEvent) => void): () => void;
 }

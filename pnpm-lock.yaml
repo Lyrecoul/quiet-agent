@@ -190,6 +190,9 @@ importers:
       '@quiet-agent/core':
         specifier: workspace:*
         version: link:../../packages/core
+      katex:
+        specifier: ^0.18.10
+        version: 0.18.10
       lucide-react:
         specifier: ^0.511.0
         version: 0.511.0(react@19.3.1)

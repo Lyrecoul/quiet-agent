@@ -1,4 +1,13 @@
-import type { AgentMode, PermissionPresetId, ThinkingEffort } from './models.js';
+import {
+  DEFAULT_DECISION_MODEL_CONFIG,
+  DEFAULT_SANDBOX_POLICY,
+  type AgentMode,
+  type ApprovalRule,
+  type DecisionModelConfig,
+  type PermissionPresetId,
+  type SandboxPolicyConfig,
+  type ThinkingEffort,
+} from './models.js';
 
 export type ThemeId = 'default' | 'warm' | 'xuan' | 'bamboo' | 'mist' | 'ink';
 export type ProseFontId = 'serif' | 'sans' | 'mono';
@@ -6,6 +15,7 @@ export type ReadingMeasureId = 'narrow' | 'standard' | 'wide';
 export type OutputMode = 'stream' | 'waterfall';
 export type QueueBehavior = 'queue' | 'interrupt';
 export type PlanReviewPolicy = 'always_ask' | 'auto_proceed';
+export type LinkOpenPolicy = 'ask' | 'direct';
 
 export interface WorkspaceProject {
   id: string;
@@ -77,6 +87,11 @@ export interface UserSettings {
   activeAgentMode: AgentMode;
   pinnedModelIds: string[];
   artifactPaneWidthPx?: number;
+  sandbox: SandboxPolicyConfig;
+  decisionModel: DecisionModelConfig;
+  approvalRules: ApprovalRule[];
+  linkOpenPolicy: LinkOpenPolicy;
+  trustedLinkDomains: string[];
 }
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
@@ -93,4 +108,9 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   activeThinkingEffort: 'high',
   activeAgentMode: 'chat',
   pinnedModelIds: ['gemini-4-neon', 'claude-opus-5-5', 'deepseek-v4-pro'],
+  sandbox: DEFAULT_SANDBOX_POLICY,
+  decisionModel: DEFAULT_DECISION_MODEL_CONFIG,
+  approvalRules: [],
+  linkOpenPolicy: 'ask',
+  trustedLinkDomains: [],
 };

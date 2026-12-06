@@ -2,7 +2,10 @@ import {
   DEFAULT_BUILTIN_PROVIDERS,
   type ApprovalDecision,
   type ConversationItem,
+  type DecisionModelAssessment,
   type ProviderConfig,
+  type SandboxBackend,
+  type ToolRiskLevel,
   type WorkspaceProject,
 } from '@quiet-agent/core';
 
@@ -10,17 +13,37 @@ export interface TraceStepItem {
   id: string;
   label: string;
   detail?: string;
+  fullCommand?: string;
   status: 'running' | 'done' | 'error';
   durationLabel?: string;
+  sandboxed?: boolean;
+  sandboxBackend?: SandboxBackend;
   filePills?: { label: string; artifactId: string }[];
 }
 
 export interface ApprovalItemState {
   id: string;
+  callId: string;
   runId?: string;
+  toolName: string;
+  riskLevel: ToolRiskLevel;
   command: string;
   reason?: string;
-  decision?: ApprovalDecision;
+  args?: Record<string, unknown>;
+  workspaceRoot?: string;
+  suggestedRulePattern?: string;
+  riskFlags?: string[];
+  sandboxPlanned?: boolean;
+  sandboxBackend?: SandboxBackend;
+  sandboxNetworkAllowed?: boolean;
+  canBypassSandbox?: boolean;
+  decisionModel?: DecisionModelAssessment;
+  phase: 'evaluating' | 'pending' | 'resolved' | 'auto_approved';
+  evaluatingModelName?: string;
+  decision?: ApprovalDecision | 'auto_approved';
+  resolutionSource?: 'user' | 'decision_model' | 'rule';
+  feedback?: string;
+  bypassSandbox?: boolean;
 }
 
 export interface CodeBlockContent {
@@ -49,7 +72,7 @@ export interface ChatTurn {
   traceRunning?: boolean;
   traceOpen?: boolean;
   traceSteps?: TraceStepItem[];
-  approval?: ApprovalItemState;
+  approvals?: ApprovalItemState[];
   proseParagraphs?: string[];
   proseHeading?: string;
   proseBullets?: { bold: string; body: string }[];
@@ -74,6 +97,20 @@ export const INITIAL_PROJECTS: WorkspaceProject[] = [
 
 export const INITIAL_PROVIDERS: ProviderConfig[] = DEFAULT_BUILTIN_PROVIDERS;
 
+function parseArgsSafe(raw: string): Record<string, unknown> {
+  try {
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function formatTargetLabel(toolName: string, args: Record<string, unknown>): string {
+  if (toolName === 'run_command') return String(args.command ?? '');
+  if (typeof args.path === 'string') return `${toolName} · ${args.path}`;
+  return toolName;
+}
+
 /** Converts persisted `ConversationItem[]` back into renderer `ChatTurn[]`. */
 export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] {
   const turns: ChatTurn[] = [];
@@ -86,6 +123,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         userText: item.text,
         timestamp: new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         traceSteps: [],
+        approvals: [],
         streamChunks: [],
         status: 'completed',
       };
@@ -109,18 +147,75 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
       current.traceSummary = '已完成思考';
       current.traceOpen = false;
     } else if (item.type === 'tool_call') {
+      const parsedArgs = parseArgsSafe(item.argumentsJson);
+      const fullCommand =
+        item.toolName === 'run_command' && typeof parsedArgs.command === 'string'
+          ? parsedArgs.command.trim()
+          : undefined;
+      let stepLabel = item.summaryLabel ?? `调用工具 ${item.toolName}`;
+      // Retroactively add ellipsis for legacy saved records truncated without `…`
+      if (
+        fullCommand &&
+        !stepLabel.endsWith('…') &&
+        stepLabel.startsWith('执行命令 ') &&
+        stepLabel.slice('执行命令 '.length).length < fullCommand.length
+      ) {
+        stepLabel = `${stepLabel}…`;
+      }
       current.traceSteps = [
         ...(current.traceSteps ?? []),
         {
           id: item.callId,
-          label: item.summaryLabel ?? `调用工具 ${item.toolName}`,
+          label: stepLabel,
+          fullCommand,
           status: item.status === 'failed' || item.status === 'rejected' ? 'error' : 'done',
           durationLabel: item.durationMs ? `${(item.durationMs / 1000).toFixed(2)}s` : undefined,
+          sandboxed: item.sandboxed,
+          sandboxBackend: item.sandboxBackend,
           filePills: item.artifactId ? [{ label: item.artifactId, artifactId: item.artifactId }] : undefined,
         },
       ];
-      const toolCount = current.traceSteps.filter((s) => s.label !== '思考过程').length;
-      current.traceSummary = `已完成思考 · 调用 ${toolCount} 项工具`;
+
+      if (item.approvalAudit) {
+        const isAuto = item.approvalAudit.decision === 'auto_approved';
+        current.approvals = [
+          ...(current.approvals ?? []),
+          {
+            id: `hist_${item.callId}`,
+            callId: item.callId,
+            toolName: item.toolName,
+            riskLevel: item.riskLevel ?? 'command_sensitive',
+            command: formatTargetLabel(item.toolName, parsedArgs),
+            reason: item.approvalAudit.reason,
+            args: parsedArgs,
+            sandboxPlanned: item.sandboxed,
+            sandboxBackend: item.sandboxBackend,
+            phase: isAuto ? 'auto_approved' : 'resolved',
+            decision: item.approvalAudit.decision,
+            resolutionSource:
+              item.approvalAudit.source === 'policy' ? 'rule' : item.approvalAudit.source,
+            feedback: item.approvalAudit.feedback,
+            bypassSandbox: item.approvalAudit.bypassSandbox,
+            decisionModel:
+              item.approvalAudit.modelName !== undefined
+                ? {
+                    verdict: isAuto ? 'approve' : 'ask',
+                    confidence: item.approvalAudit.confidence ?? 0,
+                    riskCategory: 'recorded',
+                    reason: item.approvalAudit.reason ?? '',
+                    modelId: item.approvalAudit.modelName,
+                    modelName: item.approvalAudit.modelName,
+                    latencyMs: 0,
+                  }
+                : undefined,
+          },
+        ];
+      }
+
+      const toolCount = current.traceSteps.filter(
+        (s) => s.label !== '思考过程' && s.label !== '推理过程'
+      ).length;
+      current.traceSummary = toolCount > 0 ? `已完成思考 · 调用 ${toolCount} 项工具` : '已完成思考';
       current.traceOpen = false;
     } else if (item.type === 'assistant_message' && item.text) {
       current.streamChunks = [...(current.streamChunks ?? []), item.text];

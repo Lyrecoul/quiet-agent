@@ -1,16 +1,22 @@
 import { create } from 'zustand';
 import {
   CURATED_PROVIDER_PRESETS,
+  DEFAULT_DECISION_MODEL_CONFIG,
   DEFAULT_MODEL_CATALOG,
+  DEFAULT_SANDBOX_POLICY,
   DEFAULT_USER_SETTINGS,
   FixtureProviderAdapter,
   MVP_WORKSPACE_TOOLS,
   type AgentMode,
   type ApprovalDecision,
+  type ApprovalResolution,
+  type ApprovalRule,
   type ArtifactDoc,
   type AttachmentItem,
   type ContextUsageSnapshot,
   type Conversation,
+  type DecisionModelConfig,
+  type LinkOpenPolicy,
   type ModelDefinition,
   type ModelsDevProviderPreset,
   type OutputMode,
@@ -22,6 +28,8 @@ import {
   type QueueBehavior,
   type ReadingMeasureId,
   type RunEvent,
+  type SandboxCapabilities,
+  type SandboxPolicyConfig,
   type ThemeId,
   type ThinkingEffort,
   type UserSettings,
@@ -31,8 +39,10 @@ import {
   conversationItemsToTurns,
   INITIAL_PROJECTS,
   INITIAL_PROVIDERS,
+  type ApprovalItemState,
   type ChatTurn,
 } from '../data/seedData';
+import { analyzeExternalLink } from '../components/ExternalLinkModal';
 
 export type ActivePopover =
   | null
@@ -167,12 +177,16 @@ interface AppState {
   commandPaletteOpen: boolean;
   contextMenu: ContextMenuState;
   sidebarRenameTarget: SidebarRenameTarget | null;
+  pendingExternalLink: { url: string; label?: string } | null;
   toastMessage: string | null;
 
   // Composer & Running state
   draft: string;
   runningId: string | null;
   runningConvId: string | null;
+  pendingApprovalConvId: string | null;
+  sandboxCapabilities: SandboxCapabilities | null;
+  sessionAllowRulesByConv: Record<string, string[]>;
 
   // Actions
   hydrateFromDesktop: () => Promise<void>;
@@ -182,6 +196,22 @@ interface AppState {
   setStickyPromptMode: (enabled: boolean) => void;
   setOutputMode: (mode: OutputMode) => void;
   setPermissionPreset: (preset: PermissionPresetId) => void;
+  updateSandboxPolicy: (patch: Partial<SandboxPolicyConfig>) => void;
+  updateDecisionModelConfig: (patch: Partial<DecisionModelConfig>) => void;
+  addApprovalRule: (input: {
+    action: 'allow' | 'deny';
+    toolName: string;
+    pattern?: string;
+    note?: string;
+  }) => void;
+  removeApprovalRule: (ruleId: string) => void;
+  refreshSessionAllowRules: (convId: string) => Promise<void>;
+  clearSessionAllowRules: (convId: string) => Promise<void>;
+  setLinkOpenPolicy: (policy: LinkOpenPolicy) => void;
+  removeTrustedLinkDomain: (domain: string) => void;
+  requestOpenExternalLink: (url: string, label?: string) => void;
+  dismissExternalLink: () => void;
+  confirmOpenExternalLink: (trustDomain?: boolean) => Promise<void>;
   setPlanReviewPolicy: (policy: PlanReviewPolicy) => void;
   setQueueBehavior: (behavior: QueueBehavior) => void;
   setShowEnvBar: (show: boolean) => void;
@@ -235,7 +265,12 @@ interface AppState {
   removeAttachment: (id: string) => void;
   compactContext: () => Promise<'ok' | 'limit'>;
 
-  resolveTurnApproval: (convId: string, turnId: string, decision: ApprovalDecision) => void;
+  resolveTurnApproval: (
+    convId: string,
+    turnId: string,
+    approvalId: string,
+    resolution: ApprovalDecision | ApprovalResolution
+  ) => void;
   toggleTurnTrace: (convId: string, turnId: string) => void;
 
   openArtifact: (artifactId: string) => void;
@@ -301,24 +336,30 @@ export const useAppStore = create<AppState>((set, get) => ({
   commandPaletteOpen: false,
   contextMenu: { open: false, x: 0, y: 0, convId: null, projectId: null, label: '' },
   sidebarRenameTarget: null,
+  pendingExternalLink: null,
   toastMessage: null,
 
   draft: '',
   runningId: null,
   runningConvId: null,
+  pendingApprovalConvId: null,
+  sandboxCapabilities: null,
+  sessionAllowRulesByConv: {},
 
   hydrateFromDesktop: async () => {
     const bridge = window.quietAgent;
     if (!bridge) return;
     try {
-      const [settings, providers, remoteModels, presetsPayload, projects, conversations] = await Promise.all([
-        bridge.getSettings?.(),
-        bridge.listProviders?.(),
-        bridge.listModels?.(),
-        bridge.listModelsDevPresets?.(),
-        bridge.listProjects?.(),
-        bridge.listConversations?.(),
-      ]);
+      const [settings, providers, remoteModels, presetsPayload, projects, conversations, sandboxCaps] =
+        await Promise.all([
+          bridge.getSettings?.(),
+          bridge.listProviders?.(),
+          bridge.listModels?.(),
+          bridge.listModelsDevPresets?.(),
+          bridge.listProjects?.(),
+          bridge.listConversations?.(),
+          bridge.getSandboxCapabilities?.(),
+        ]);
       set((s) => {
         const baseModels = remoteModels && remoteModels.length > 0 ? remoteModels : s.models;
         const validModel =
@@ -326,10 +367,25 @@ export const useAppStore = create<AppState>((set, get) => ({
             ? settings.activeModelId
             : (baseModels.find((m) => m.enabled !== false)?.id ?? s.settings.activeModelId);
         const resolvedModel = baseModels.find((m) => m.id === validModel) ?? baseModels[0]!;
-        const mergedSettings = settings
+        const mergedSettings: UserSettings = settings
           ? {
               ...s.settings,
               ...settings,
+              sandbox: {
+                ...DEFAULT_SANDBOX_POLICY,
+                ...(settings.sandbox ?? {}),
+              },
+              decisionModel: {
+                ...DEFAULT_DECISION_MODEL_CONFIG,
+                ...(settings.decisionModel ?? {}),
+              },
+              approvalRules: Array.isArray(settings.approvalRules)
+                ? settings.approvalRules
+                : s.settings.approvalRules,
+              linkOpenPolicy: settings.linkOpenPolicy ?? s.settings.linkOpenPolicy,
+              trustedLinkDomains: Array.isArray(settings.trustedLinkDomains)
+                ? settings.trustedLinkDomains
+                : s.settings.trustedLinkDomains,
               activeModelId: validModel,
               activeThinkingEffort:
                 settings.activeThinkingEffort !== undefined
@@ -347,6 +403,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           : nextProjects[0]!.id;
         return {
           settings: mergedSettings,
+          sandboxCapabilities: sandboxCaps ?? s.sandboxCapabilities,
           models: baseModels.map((m) => ({
             ...m,
             supportedEfforts:
@@ -401,6 +458,125 @@ export const useAppStore = create<AppState>((set, get) => ({
   setPermissionPreset: (permissionPreset) => {
     set((s) => ({ settings: { ...s.settings, permissionPreset }, activePopover: null }));
     void window.quietAgent?.updateSettings?.({ permissionPreset });
+  },
+  updateSandboxPolicy: (patch) => {
+    const nextSandbox = { ...DEFAULT_SANDBOX_POLICY, ...(get().settings.sandbox ?? {}), ...patch };
+    set((s) => ({ settings: { ...s.settings, sandbox: nextSandbox } }));
+    void window.quietAgent?.updateSettings?.({ sandbox: nextSandbox });
+  },
+  updateDecisionModelConfig: (patch) => {
+    const nextDm = { ...DEFAULT_DECISION_MODEL_CONFIG, ...(get().settings.decisionModel ?? {}), ...patch };
+    set((s) => ({ settings: { ...s.settings, decisionModel: nextDm } }));
+    void window.quietAgent?.updateSettings?.({ decisionModel: nextDm });
+  },
+  addApprovalRule: (input) => {
+    const cleanPattern = input.pattern?.trim() || undefined;
+    const cur = get().settings.approvalRules ?? [];
+    const duplicate = cur.some(
+      (r) =>
+        r.action === input.action &&
+        r.toolName === input.toolName &&
+        (r.pattern ?? '') === (cleanPattern ?? '')
+    );
+    if (duplicate) return;
+    const rule: ApprovalRule = {
+      id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      action: input.action,
+      toolName: input.toolName,
+      pattern: cleanPattern,
+      note: input.note?.trim() || undefined,
+      createdAt: new Date().toISOString(),
+    };
+    const nextRules = [rule, ...cur];
+    set((s) => ({ settings: { ...s.settings, approvalRules: nextRules } }));
+    void window.quietAgent?.updateSettings?.({ approvalRules: nextRules });
+  },
+  removeApprovalRule: (ruleId) => {
+    const nextRules = get().settings.approvalRules.filter((r) => r.id !== ruleId);
+    set((s) => ({ settings: { ...s.settings, approvalRules: nextRules } }));
+    void window.quietAgent?.updateSettings?.({ approvalRules: nextRules });
+  },
+  refreshSessionAllowRules: async (convId) => {
+    if (!window.quietAgent?.listSessionAllowRules) return;
+    const rules = await window.quietAgent.listSessionAllowRules(convId);
+    set((s) => ({
+      sessionAllowRulesByConv: {
+        ...s.sessionAllowRulesByConv,
+        [convId]: rules,
+      },
+    }));
+  },
+  clearSessionAllowRules: async (convId) => {
+    await window.quietAgent?.clearSessionAllowRules?.(convId);
+    set((s) => ({
+      sessionAllowRulesByConv: {
+        ...s.sessionAllowRulesByConv,
+        [convId]: [],
+      },
+    }));
+  },
+  setLinkOpenPolicy: (linkOpenPolicy) => {
+    set((s) => ({ settings: { ...s.settings, linkOpenPolicy } }));
+    void window.quietAgent?.updateSettings?.({ linkOpenPolicy });
+  },
+  removeTrustedLinkDomain: (domain) => {
+    const next = (get().settings.trustedLinkDomains ?? []).filter((d) => d !== domain);
+    set((s) => ({ settings: { ...s.settings, trustedLinkDomains: next } }));
+    void window.quietAgent?.updateSettings?.({ trustedLinkDomains: next });
+  },
+  requestOpenExternalLink: (url, label) => {
+    const cleanUrl = url.trim();
+    if (!cleanUrl) return;
+    const info = analyzeExternalLink(cleanUrl, label);
+    const settings = get().settings;
+    const trustedDomains = settings.trustedLinkDomains ?? [];
+    const policy = settings.linkOpenPolicy ?? 'ask';
+
+    const canSkipPrompt =
+      info.valid &&
+      info.allowedProtocol &&
+      !info.spoofedLabelDomain &&
+      !info.isPunycode &&
+      (policy === 'direct' || (info.hostname && trustedDomains.includes(info.hostname)));
+
+    if (canSkipPrompt) {
+      if (window.quietAgent?.openExternalUrl) {
+        void window.quietAgent.openExternalUrl(info.rawUrl).then((res) => {
+          if (!res.ok) get().showToast(res.error ?? '无法在系统浏览器打开链接');
+        });
+      } else {
+        window.open(info.rawUrl, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
+
+    set({ pendingExternalLink: { url: cleanUrl, label } });
+  },
+  dismissExternalLink: () => set({ pendingExternalLink: null }),
+  confirmOpenExternalLink: async (trustDomain = false) => {
+    const pending = get().pendingExternalLink;
+    if (!pending) return;
+    const info = analyzeExternalLink(pending.url, pending.label);
+    set({ pendingExternalLink: null });
+    if (!info.valid || !info.allowedProtocol) return;
+
+    if (trustDomain && info.hostname && !info.spoofedLabelDomain) {
+      const cur = get().settings.trustedLinkDomains ?? [];
+      if (!cur.includes(info.hostname)) {
+        const next = [info.hostname, ...cur];
+        set((s) => ({ settings: { ...s.settings, trustedLinkDomains: next } }));
+        void window.quietAgent?.updateSettings?.({ trustedLinkDomains: next });
+      }
+    }
+
+    if (window.quietAgent?.openExternalUrl) {
+      const res = await window.quietAgent.openExternalUrl(info.rawUrl);
+      if (!res.ok) {
+        get().showToast(res.error ?? '无法在系统浏览器打开链接');
+      }
+    } else {
+      window.open(info.rawUrl, '_blank', 'noopener,noreferrer');
+    }
   },
   setPlanReviewPolicy: (planReviewPolicy) => {
     set((s) => ({ settings: { ...s.settings, planReviewPolicy } }));
@@ -545,6 +721,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       });
     }
+    void get().refreshSessionAllowRules(convId);
   },
 
   startNewConversation: () => set({ activeConvId: null, activePopover: null, artifactPaneOpen: false }),
@@ -1008,20 +1185,46 @@ export const useAppStore = create<AppState>((set, get) => ({
     return 'ok';
   },
 
-  resolveTurnApproval: (convId, turnId, decision) => {
+  resolveTurnApproval: (convId, turnId, approvalId, resolutionInput) => {
+    const resolution: ApprovalResolution =
+      typeof resolutionInput === 'string' ? { decision: resolutionInput } : resolutionInput;
     const turn = (get().turnsByConv[convId] ?? []).find((t) => t.id === turnId);
-    const approval = turn?.approval;
+    const approval = (turn?.approvals ?? []).find((a) => a.id === approvalId);
     if (approval?.runId && window.quietAgent?.resolveApproval) {
-      void window.quietAgent.resolveApproval(approval.runId, approval.id, decision);
+      void window.quietAgent.resolveApproval(approval.runId, approval.id, resolution);
     }
-    set((s) => ({
-      turnsByConv: {
-        ...s.turnsByConv,
-        [convId]: (s.turnsByConv[convId] ?? []).map((t) =>
-          t.id === turnId && t.approval ? { ...t, approval: { ...t.approval, decision } } : t
-        ),
-      },
-    }));
+    set((s) => {
+      const nextTurns = (s.turnsByConv[convId] ?? []).map((t) =>
+        t.id === turnId
+          ? {
+              ...t,
+              approvals: (t.approvals ?? []).map((a) =>
+                a.id === approvalId
+                  ? {
+                      ...a,
+                      phase: 'resolved' as const,
+                      decision: resolution.decision,
+                      resolutionSource: 'user' as const,
+                      feedback: resolution.feedback?.trim() || undefined,
+                      bypassSandbox: resolution.bypassSandbox,
+                    }
+                  : a
+              ),
+            }
+          : t
+      );
+      const stillPending = nextTurns.some((t) =>
+        (t.approvals ?? []).some((a) => a.phase === 'pending')
+      );
+      return {
+        turnsByConv: {
+          ...s.turnsByConv,
+          [convId]: nextTurns,
+        },
+        pendingApprovalConvId:
+          s.pendingApprovalConvId === convId && !stillPending ? null : s.pendingApprovalConvId,
+      };
+    });
   },
 
   toggleTurnTrace: (convId, turnId) =>
@@ -1168,26 +1371,129 @@ export const useAppStore = create<AppState>((set, get) => ({
           ),
         }));
         break;
-      case 'approval.required':
-        patchTurn((t) => ({
-          ...t,
-          traceRunning: true,
-          traceOpen: true,
-          traceSummary: `等待审批：${ev.approval.toolName}`,
-          approval: {
-            id: ev.approval.approvalId,
+      case 'approval.evaluating':
+        patchTurn((t) => {
+          const list = t.approvals ? [...t.approvals] : [];
+          const existingIdx = list.findIndex((a) => a.callId === ev.callId);
+          const entry: ApprovalItemState = {
+            id: `eval_${ev.callId}`,
+            callId: ev.callId,
             runId: ev.runId,
+            toolName: ev.toolName,
+            riskLevel: 'command_sensitive',
+            command: ev.commandOrTarget,
+            phase: 'evaluating',
+            evaluatingModelName: ev.modelName,
+          };
+          if (existingIdx >= 0) list[existingIdx] = entry;
+          else list.push(entry);
+          return {
+            ...t,
+            traceRunning: true,
+            traceOpen: true,
+            traceSummary: `决策模型 (${ev.modelName}) 正在评估风险…`,
+            approvals: list,
+          };
+        });
+        break;
+      case 'approval.required':
+        set({ pendingApprovalConvId: convId });
+        patchTurn((t) => {
+          const list = t.approvals ? [...t.approvals] : [];
+          const existingIdx = list.findIndex((a) => a.callId === ev.approval.callId);
+          const entry: ApprovalItemState = {
+            id: ev.approval.approvalId,
+            callId: ev.approval.callId,
+            runId: ev.runId,
+            toolName: ev.approval.toolName,
+            riskLevel: ev.approval.riskLevel,
             command: ev.approval.commandOrTarget,
             reason: ev.approval.reason,
-          },
-        }));
+            args: ev.approval.args,
+            workspaceRoot: ev.approval.workspaceRoot,
+            suggestedRulePattern: ev.approval.suggestedRulePattern,
+            riskFlags: ev.approval.riskFlags,
+            sandboxPlanned: ev.approval.sandboxPlanned,
+            sandboxBackend: ev.approval.sandboxBackend,
+            sandboxNetworkAllowed: ev.approval.sandboxNetworkAllowed,
+            canBypassSandbox: ev.approval.canBypassSandbox,
+            decisionModel: ev.approval.decisionModel,
+            phase: 'pending',
+          };
+          if (existingIdx >= 0) list[existingIdx] = entry;
+          else list.push(entry);
+          return {
+            ...t,
+            traceRunning: true,
+            traceOpen: true,
+            traceSummary: `等待审批：${ev.approval.toolName}`,
+            approvals: list,
+          };
+        });
         break;
       case 'approval.resolved':
-        patchTurn((t) =>
-          t.approval && t.approval.id === ev.approvalId
-            ? { ...t, approval: { ...t.approval, decision: ev.decision } }
-            : t
-        );
+        patchTurn((t) => ({
+          ...t,
+          approvals: (t.approvals ?? []).map((a) =>
+            a.id === ev.approvalId
+              ? {
+                  ...a,
+                  phase: 'resolved',
+                  decision: ev.decision,
+                  resolutionSource: 'user',
+                  feedback: ev.feedback ?? a.feedback,
+                  bypassSandbox: ev.bypassSandbox ?? a.bypassSandbox,
+                }
+              : a
+          ),
+        }));
+        set((s) => {
+          const stillPending = (s.turnsByConv[convId] ?? []).some((t) =>
+            (t.approvals ?? []).some((a) => a.phase === 'pending')
+          );
+          const nextRules =
+            ev.ruleAdded && !s.settings.approvalRules.some((r) => r.id === ev.ruleAdded!.id)
+              ? [ev.ruleAdded, ...s.settings.approvalRules]
+              : s.settings.approvalRules;
+          return {
+            pendingApprovalConvId:
+              s.pendingApprovalConvId === convId && !stillPending ? null : s.pendingApprovalConvId,
+            settings:
+              nextRules !== s.settings.approvalRules
+                ? { ...s.settings, approvalRules: nextRules }
+                : s.settings,
+          };
+        });
+        if (ev.decision === 'allow_session' || ev.decision === 'allow_always') {
+          void get().refreshSessionAllowRules(convId);
+        }
+        break;
+      case 'approval.auto_resolved':
+        patchTurn((t) => {
+          const list = t.approvals ? [...t.approvals] : [];
+          const existingIdx = list.findIndex((a) => a.callId === ev.callId);
+          const entry: ApprovalItemState = {
+            id: `auto_${ev.callId}`,
+            callId: ev.callId,
+            runId: ev.runId,
+            toolName: ev.toolName,
+            riskLevel: ev.riskLevel,
+            command: ev.commandOrTarget,
+            reason: ev.reason,
+            sandboxPlanned: ev.sandboxPlanned,
+            sandboxBackend: ev.sandboxBackend,
+            decisionModel: ev.decisionModel,
+            phase: 'auto_approved',
+            decision: 'auto_approved',
+            resolutionSource: ev.source,
+          };
+          if (existingIdx >= 0) list[existingIdx] = entry;
+          else list.push(entry);
+          return {
+            ...t,
+            approvals: list,
+          };
+        });
         break;
       case 'tool_call.started':
         patchTurn((t) => ({
@@ -1197,7 +1503,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           traceSummary: ev.summaryLabel,
           traceSteps: [
             ...(t.traceSteps ?? []),
-            { id: ev.callId, label: ev.summaryLabel, status: 'running' },
+            {
+              id: ev.callId,
+              label: ev.summaryLabel,
+              fullCommand: ev.fullCommand,
+              status: 'running',
+              sandboxed: ev.sandboxed,
+              sandboxBackend: ev.sandboxBackend,
+            },
           ],
         }));
         break;
@@ -1208,9 +1521,12 @@ export const useAppStore = create<AppState>((set, get) => ({
             st.id === ev.callId
               ? {
                   ...st,
+                  label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '已执行 '),
                   status: 'done',
                   detail: ev.outputPreview,
                   durationLabel: `${(ev.durationMs / 1000).toFixed(2)}s`,
+                  sandboxed: ev.sandboxed ?? st.sandboxed,
+                  sandboxBackend: ev.sandboxBackend ?? st.sandboxBackend,
                   filePills: ev.artifactId
                     ? [{ label: get().artifacts[ev.artifactId]?.title ?? ev.artifactId, artifactId: ev.artifactId }]
                     : st.filePills,
@@ -1220,18 +1536,25 @@ export const useAppStore = create<AppState>((set, get) => ({
         }));
         break;
       case 'tool_call.failed':
-        patchTurn((t) => ({
-          ...t,
-          traceSteps: (t.traceSteps ?? []).map((st) =>
-            st.id === ev.callId
-              ? {
-                  ...st,
-                  status: 'error',
-                  detail: ev.errorMessage,
-                }
-              : st
-          ),
-        }));
+        patchTurn((t) => {
+          const steps = t.traceSteps ? [...t.traceSteps] : [];
+          const hasStep = steps.some((st) => st.id === ev.callId);
+          if (hasStep) {
+            return {
+              ...t,
+              traceSteps: steps.map((st) =>
+                st.id === ev.callId ? { ...st, status: 'error', detail: ev.errorMessage } : st
+              ),
+            };
+          }
+          return {
+            ...t,
+            traceSteps: [
+              ...steps,
+              { id: ev.callId, label: '工具调用未执行', status: 'error', detail: ev.errorMessage },
+            ],
+          };
+        });
         break;
       case 'artifact.upserted':
         set((s) => {
@@ -1249,13 +1572,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       case 'text.delta':
         patchTurn((t) => {
           const nextChunks = [...(t.streamChunks ?? []), ev.delta];
-          const doneCount = (t.traceSteps ?? []).length;
+          const toolCount = (t.traceSteps ?? []).filter(
+            (st) => st.label !== '推理过程' && st.label !== '思考过程'
+          ).length;
           return {
             ...t,
             // Auto-collapse thinking timeline once prose starts appearing (DESIGN_SPEC Module 5)
             traceRunning: false,
             traceOpen: false,
-            traceSummary: `已完成思考 · 调用 ${Math.max(1, doneCount - 1)} 项工具`,
+            traceSummary: toolCount > 0 ? `已完成思考 · 调用 ${toolCount} 项工具` : '已完成思考',
             streamChunks: nextChunks,
           };
         });
@@ -1265,13 +1590,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         break;
       case 'run.completed':
         patchTurn((t) => ({ ...t, status: 'completed', traceRunning: false }));
-        set({ runningId: null, runningConvId: null });
+        set({ runningId: null, runningConvId: null, pendingApprovalConvId: null });
         activeStreamConvId = null;
         activeStreamTurnId = null;
         break;
       case 'run.cancelled':
-        patchTurn((t) => ({ ...t, status: 'cancelled', traceRunning: false }));
-        set({ runningId: null, runningConvId: null });
+        patchTurn((t) => ({
+          ...t,
+          status: 'cancelled',
+          traceRunning: false,
+          approvals: (t.approvals ?? []).filter((a) => a.phase !== 'evaluating'),
+        }));
+        set({ runningId: null, runningConvId: null, pendingApprovalConvId: null });
         activeStreamConvId = null;
         activeStreamTurnId = null;
         break;
@@ -1281,8 +1611,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           status: 'error',
           traceRunning: false,
           errorMessage: ev.message,
+          approvals: (t.approvals ?? []).filter((a) => a.phase !== 'evaluating'),
         }));
-        set({ runningId: null, runningConvId: null });
+        set({ runningId: null, runningConvId: null, pendingApprovalConvId: null });
         activeStreamConvId = null;
         activeStreamTurnId = null;
         break;

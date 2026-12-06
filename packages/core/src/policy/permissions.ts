@@ -1,12 +1,30 @@
-import type { PermissionPresetId } from '../protocol/models.js';
+import type { ApprovalRule, PermissionPresetId } from '../protocol/models.js';
 import type { ToolRiskLevel } from '../tools/types.js';
 
-export type PolicyAction = 'allow' | 'ask';
+export type PolicyAction = 'allow' | 'ask' | 'deny';
+
+export interface CommandRiskAnalysis {
+  riskLevel: ToolRiskLevel;
+  flags: string[];
+  /** True for catastrophic / privilege-escalation / pipe-to-shell commands that MUST NEVER be auto-approved. */
+  hardBlockedFromAutoApprove: boolean;
+  /** Safe normalized prefix for session/persistent allowlist matching (undefined when shell metachars exist). */
+  suggestedPrefix?: string;
+}
 
 export interface PolicyEvaluationResult {
   action: PolicyAction;
   riskLevel: ToolRiskLevel;
   reason: string;
+  /** True when static policy asks for confirmation and the call may be sent to the Decision Model. */
+  eligibleForDecisionModel?: boolean;
+  /** Static risk flags detected on command/args. */
+  riskFlags?: string[];
+  /** Suggested prefix for `allow_session` / `allow_always`. */
+  suggestedRulePattern?: string;
+  /** Matched persistent or session rule description when decided by a rule. */
+  matchedRuleId?: string;
+  matchedBy?: 'preset' | 'session_rule' | 'persistent_rule';
 }
 
 const READ_ONLY_COMMAND_PREFIXES = [
@@ -14,76 +32,430 @@ const READ_ONLY_COMMAND_PREFIXES = [
   'git diff',
   'git log',
   'git branch',
+  'git show',
+  'git rev-parse',
   'ls',
   'pwd',
   'cat ',
+  'head ',
+  'tail ',
+  'wc ',
   'rg ',
   'grep ',
   'find ',
+  'which ',
+  'whoami',
+  'uname',
+  'echo ',
+  'node -v',
+  'node --version',
+  'pnpm --version',
   'pnpm typecheck',
   'pnpm test',
   'npm test',
+  'npm run test',
+  'npm run typecheck',
+  'vitest',
+  'tsc --noEmit',
 ];
 
-const DESTRUCTIVE_COMMAND_PATTERNS = [
-  /\brm\s+-rf\b/i,
-  /\bsudo\b/i,
-  /\bgit\s+push\s+--force\b/i,
-  /\bgit\s+reset\s+--hard\b/i,
-  /\bmkfs\b/i,
-  /\bdd\s+if=/i,
-  /\bcurl\b.*\|\s*(sh|bash)/i,
+const DESTRUCTIVE_COMMAND_PATTERNS: Array<{ re: RegExp; flag: string }> = [
+  { re: /\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\b|--recursive\b|--force\b)/i, flag: 'destructive_rm' },
+  { re: /\b(sudo|su|doas)\b/i, flag: 'privilege_escalation' },
+  { re: /\bgit\s+push\s+([^|;&]*\s)?(--force|-f|--force-with-lease)\b/i, flag: 'git_force_push' },
+  { re: /\bgit\s+reset\s+--hard\b/i, flag: 'git_hard_reset' },
+  { re: /\bgit\s+clean\s+-[a-zA-Z]*f/i, flag: 'git_clean' },
+  { re: /\bmkfs(\.[a-z0-9]+)?\b/i, flag: 'disk_format' },
+  { re: /\bdd\s+if=/i, flag: 'raw_disk_write' },
+  { re: /\b(shutdown|reboot|poweroff|halt)\b/i, flag: 'system_power' },
+  { re: /\bchmod\s+-R\s+777\b/i, flag: 'unsafe_chmod' },
+  { re: /\bchown\s+-R\b/i, flag: 'recursive_chown' },
+  { re: /\b(curl|wget)\b[^\n]*\|\s*(sh|bash|zsh|dash|python|node)\b/i, flag: 'pipe_to_shell' },
+  { re: /\beval\s+/i, flag: 'shell_eval' },
+  { re: /\bfind\b[^\n]*\s(-delete|-exec|-execdir)\b/i, flag: 'find_exec_or_delete' },
 ];
+
+const NETWORK_COMMAND_PATTERNS = [
+  /\b(curl|wget|fetch|http|xh|nc|ncat|telnet|ssh|scp|sftp|rsync)\b/i,
+  /\b(npm|pnpm|yarn|bun)\s+(install|i|add|publish|dlx)\b/i,
+  /\bnpx\b/i,
+  /\b(pip|pip3|uv\s+pip)\s+install\b/i,
+  /\bcargo\s+(install|publish)\b/i,
+  /\bgit\s+(push|pull|fetch|clone)\b/i,
+  /https?:\/\//i,
+];
+
+const SENSITIVE_PATH_PATTERNS = [
+  /(^|[\s"'=])~?\/?(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh)(\/|\b)/i,
+  /(^|[\s"'=])\/(etc|root|boot|sys|proc|dev|usr\/local\/bin)(\/|\b)/i,
+  /(^|[\s"'=])\.\.(\/|\\)/,
+];
+
+/** Shell metacharacters that allow command chaining, subshell execution, or file redirection. */
+const SHELL_CHAIN_OR_REDIRECT_RE = /(&&|\|\||;|\||\$\(|`|\n|\r|>>?|<)/;
+
+const MULTI_WORD_PREFIX_BINARIES = new Set([
+  'git',
+  'pnpm',
+  'npm',
+  'yarn',
+  'bun',
+  'cargo',
+  'docker',
+  'kubectl',
+  'go',
+  'uv',
+  'python',
+  'python3',
+  'pip',
+  'pip3',
+  'make',
+  'systemctl',
+  'gh',
+]);
+
+/**
+ * Extracts a safe, prefix-matchable command signature (e.g. `pnpm test`, `git commit`, `rg`).
+ * Returns `undefined` when the command contains shell chaining, pipes, subshells, or redirections,
+ * preventing allowlist bypass via compound commands like `git status && rm -rf /`.
+ */
+export function extractCommandPrefix(command: string): string | undefined {
+  const trimmed = command.trim();
+  if (!trimmed || SHELL_CHAIN_OR_REDIRECT_RE.test(trimmed)) {
+    return undefined;
+  }
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return undefined;
+
+  const first = tokens[0]!;
+  // Reject env-var assignment prefixes like `FOO=bar cmd` or shell wrappers
+  if (first.includes('=') || first === 'sh' || first === 'bash' || first === 'zsh' || first === 'env') {
+    return undefined;
+  }
+
+  if (MULTI_WORD_PREFIX_BINARIES.has(first) && tokens.length >= 2 && !tokens[1]!.startsWith('-')) {
+    return `${first} ${tokens[1]}`;
+  }
+  return first;
+}
+
+export function analyzeCommandRisk(command: string): CommandRiskAnalysis {
+  const trimmed = command.trim();
+  const flags: string[] = [];
+
+  let hardBlocked = false;
+  for (const { re, flag } of DESTRUCTIVE_COMMAND_PATTERNS) {
+    if (re.test(trimmed)) {
+      flags.push(flag);
+      hardBlocked = true;
+    }
+  }
+
+  const hasShellChain = SHELL_CHAIN_OR_REDIRECT_RE.test(trimmed);
+  if (hasShellChain) {
+    flags.push('shell_chain');
+  }
+
+  const hasSensitivePath = SENSITIVE_PATH_PATTERNS.some((re) => re.test(trimmed));
+  if (hasSensitivePath) {
+    flags.push('sensitive_path');
+  }
+
+  const hasNetwork = NETWORK_COMMAND_PATTERNS.some((re) => re.test(trimmed));
+  if (hasNetwork) {
+    flags.push('network');
+  }
+
+  const suggestedPrefix = hardBlocked ? undefined : extractCommandPrefix(trimmed);
+
+  if (hardBlocked) {
+    return {
+      riskLevel: 'command_sensitive',
+      flags,
+      hardBlockedFromAutoApprove: true,
+      suggestedPrefix: undefined,
+    };
+  }
+
+  if (hasNetwork && !hasShellChain && !hasSensitivePath) {
+    return {
+      riskLevel: 'network',
+      flags,
+      hardBlockedFromAutoApprove: false,
+      suggestedPrefix,
+    };
+  }
+
+  if (
+    !hasShellChain &&
+    !hasSensitivePath &&
+    !hasNetwork &&
+    READ_ONLY_COMMAND_PREFIXES.some(
+      (prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix)
+    )
+  ) {
+    return {
+      riskLevel: 'command_safe',
+      flags,
+      hardBlockedFromAutoApprove: false,
+      suggestedPrefix,
+    };
+  }
+
+  return {
+    riskLevel: hasNetwork ? 'network' : 'command_sensitive',
+    flags,
+    hardBlockedFromAutoApprove: hasSensitivePath && hasShellChain,
+    suggestedPrefix,
+  };
+}
 
 export function classifyCommandRisk(command: string): ToolRiskLevel {
-  const trimmed = command.trim();
-  if (DESTRUCTIVE_COMMAND_PATTERNS.some((re) => re.test(trimmed))) {
-    return 'command_sensitive';
+  return analyzeCommandRisk(command).riskLevel;
+}
+
+export function formatSessionRuleKey(toolName: string, pattern?: string): string {
+  const cleanPattern = pattern?.trim();
+  return cleanPattern ? `${toolName}:${cleanPattern}` : toolName;
+}
+
+function matchesPattern(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  pattern: string | undefined,
+  hasShellChain: boolean
+): boolean {
+  const cleanPattern = pattern?.trim();
+  if (!cleanPattern || cleanPattern === '*') return true;
+
+  if (toolName === 'run_command') {
+    if (hasShellChain) return false;
+    const cmd = String(args?.command ?? '').trim();
+    return cmd === cleanPattern || cmd.startsWith(`${cleanPattern} `);
   }
-  if (READ_ONLY_COMMAND_PREFIXES.some((prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix))) {
-    return 'command_safe';
+
+  const targetPath = typeof args?.path === 'string' ? args.path.trim() : '';
+  if (!targetPath) return false;
+  return targetPath === cleanPattern || targetPath.startsWith(cleanPattern);
+}
+
+function findMatchingRule(
+  rules: readonly ApprovalRule[] | undefined,
+  action: 'allow' | 'deny',
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  hasShellChain: boolean
+): ApprovalRule | undefined {
+  if (!rules || rules.length === 0) return undefined;
+  return rules.find((rule) => {
+    if (rule.action !== action) return false;
+    if (rule.toolName !== '*' && rule.toolName !== toolName) return false;
+    if (action === 'deny' && rule.toolName === 'run_command' && rule.pattern) {
+      // Deny rules match substring/prefix even inside chained commands for safety!
+      const cmd = String(args?.command ?? '').trim();
+      return cmd.includes(rule.pattern.trim());
+    }
+    return matchesPattern(toolName, args, rule.pattern, hasShellChain);
+  });
+}
+
+function matchesSessionRule(
+  sessionAllowedTools: ReadonlySet<string> | undefined,
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  hasShellChain: boolean,
+  hardBlocked: boolean
+): string | undefined {
+  if (!sessionAllowedTools || sessionAllowedTools.size === 0 || hardBlocked) return undefined;
+
+  if (toolName === 'run_command') {
+    if (hasShellChain) return undefined;
+    const cmd = String(args?.command ?? '').trim();
+    for (const entry of sessionAllowedTools) {
+      if (entry === 'run_command') return entry;
+      if (entry.startsWith('run_command:')) {
+        const prefix = entry.slice('run_command:'.length).trim();
+        if (prefix && (cmd === prefix || cmd.startsWith(`${prefix} `))) {
+          return entry;
+        }
+      }
+    }
+    return undefined;
   }
-  return 'command_sensitive';
+
+  if (sessionAllowedTools.has(toolName)) return toolName;
+  const targetPath = typeof args?.path === 'string' ? args.path.trim() : '';
+  for (const entry of sessionAllowedTools) {
+    if (entry.startsWith(`${toolName}:`)) {
+      const prefix = entry.slice(toolName.length + 1).trim();
+      if (prefix && targetPath && (targetPath === prefix || targetPath.startsWith(prefix))) {
+        return entry;
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
- * Enforces Quiet Agent's 4-tier permission presets inside Harness Core.
- * UI MUST NOT bypass this evaluator.
+ * Enforces Quiet Agent's 4-tier permission presets, persistent allow/deny rules,
+ * and session rules inside Harness Core. UI MUST NOT bypass this evaluator.
  */
 export function evaluateToolPermission(input: {
   preset: PermissionPresetId;
   toolName: string;
   riskLevel: ToolRiskLevel;
+  args?: Record<string, unknown>;
+  commandAnalysis?: CommandRiskAnalysis;
   sessionAllowedTools?: ReadonlySet<string>;
+  persistentRules?: readonly ApprovalRule[];
 }): PolicyEvaluationResult {
-  const { preset, toolName, riskLevel, sessionAllowedTools } = input;
+  const { preset, toolName, riskLevel, args, sessionAllowedTools, persistentRules } = input;
+  const analysis =
+    input.commandAnalysis ??
+    (toolName === 'run_command' ? analyzeCommandRisk(String(args?.command ?? '')) : undefined);
 
+  const riskFlags = analysis?.flags ?? [];
+  const hasShellChain = riskFlags.includes('shell_chain');
+  const hardBlocked = Boolean(analysis?.hardBlockedFromAutoApprove);
+  const suggestedRulePattern =
+    toolName === 'run_command'
+      ? analysis?.suggestedPrefix
+      : undefined;
+
+  // 1. Explicit user persistent denylist ALWAYS wins (highest safety precedence).
+  const matchedDeny = findMatchingRule(persistentRules, 'deny', toolName, args, hasShellChain);
+  if (matchedDeny) {
+    return {
+      action: 'deny',
+      riskLevel,
+      reason: `命中用户拒绝规则：${matchedDeny.pattern ? `${matchedDeny.toolName} (${matchedDeny.pattern})` : matchedDeny.toolName}`,
+      riskFlags,
+      matchedRuleId: matchedDeny.id,
+      matchedBy: 'persistent_rule',
+    };
+  }
+
+  // 2. Turbo preset: allow everything not explicitly denied.
   if (preset === 'turbo') {
-    return { action: 'allow', riskLevel, reason: '全自动（Turbo）模式自动放行' };
+    return {
+      action: 'allow',
+      riskLevel,
+      reason: '全自动（Turbo）模式自动放行',
+      riskFlags,
+      suggestedRulePattern,
+      matchedBy: 'preset',
+    };
   }
 
-  if (sessionAllowedTools?.has(toolName) && riskLevel !== 'command_sensitive') {
-    return { action: 'allow', riskLevel, reason: '本会话已授权放行该工具' };
-  }
-
-  if (preset === 'review') {
-    if (riskLevel === 'read') {
-      return { action: 'ask', riskLevel, reason: '逐项审查模式要求所有操作前确认' };
+  // 3. Persistent user allowlist (skipped for hard-blocked destructive or chained commands).
+  if (!hardBlocked) {
+    const matchedAllow = findMatchingRule(persistentRules, 'allow', toolName, args, hasShellChain);
+    if (matchedAllow) {
+      return {
+        action: 'allow',
+        riskLevel,
+        reason: `命中用户永久允许规则：${matchedAllow.pattern ? `${matchedAllow.toolName} (${matchedAllow.pattern})` : matchedAllow.toolName}`,
+        riskFlags,
+        suggestedRulePattern,
+        matchedRuleId: matchedAllow.id,
+        matchedBy: 'persistent_rule',
+      };
     }
-    return { action: 'ask', riskLevel, reason: '逐项审查模式：写入或命令执行前需人工确认' };
   }
 
+  // 4. Session-scoped allowlist (supports both tool-level and safe command prefix rules).
+  const matchedSession = matchesSessionRule(
+    sessionAllowedTools,
+    toolName,
+    args,
+    hasShellChain,
+    hardBlocked
+  );
+  if (matchedSession) {
+    return {
+      action: 'allow',
+      riskLevel,
+      reason: `本会话已授权放行（${matchedSession}）`,
+      riskFlags,
+      suggestedRulePattern,
+      matchedBy: 'session_rule',
+    };
+  }
+
+  // 5. Strict Review preset: ask before every tool invocation.
+  if (preset === 'review') {
+    return {
+      action: 'ask',
+      riskLevel,
+      reason:
+        riskLevel === 'read'
+          ? '逐项审查模式要求所有操作前确认'
+          : '逐项审查模式：写入或命令执行前需人工确认',
+      eligibleForDecisionModel: false,
+      riskFlags,
+      suggestedRulePattern,
+      matchedBy: 'preset',
+    };
+  }
+
+  // 6. Default protection preset: allow read-only, ask for writes & commands.
   if (preset === 'default') {
     if (riskLevel === 'read') {
-      return { action: 'allow', riskLevel, reason: '默认保护模式自动放行只读操作' };
+      return {
+        action: 'allow',
+        riskLevel,
+        reason: '默认保护模式自动放行只读操作',
+        riskFlags,
+        matchedBy: 'preset',
+      };
     }
-    return { action: 'ask', riskLevel, reason: '默认保护模式：修改文件或执行命令前需确认' };
+    return {
+      action: 'ask',
+      riskLevel,
+      reason: '默认保护模式：修改文件或执行命令前需确认',
+      eligibleForDecisionModel: !hardBlocked,
+      riskFlags,
+      suggestedRulePattern,
+      matchedBy: 'preset',
+    };
   }
 
-  // preset === 'auto' (智能自动)
+  // 7. Auto preset (智能自动): allow read, safe commands, and workspace writes;
+  // delegate non-hard-blocked medium/sensitive/network commands to Decision Model if enabled.
   if (riskLevel === 'read' || riskLevel === 'command_safe' || riskLevel === 'write') {
-    return { action: 'allow', riskLevel, reason: '智能自动模式：工作区边界内的低风险操作自动放行' };
+    return {
+      action: 'allow',
+      riskLevel,
+      reason: '智能自动模式：工作区边界内的低风险操作自动放行',
+      riskFlags,
+      suggestedRulePattern,
+      matchedBy: 'preset',
+    };
   }
 
-  return { action: 'ask', riskLevel, reason: '智能自动模式：高风险或外部命令仍需人工审批' };
+  if (hardBlocked) {
+    return {
+      action: 'ask',
+      riskLevel,
+      reason: '检测到高危或破坏性指令，受硬安全规则保护，必须人工确认',
+      eligibleForDecisionModel: false,
+      riskFlags,
+      suggestedRulePattern: undefined,
+      matchedBy: 'preset',
+    };
+  }
+
+  return {
+    action: 'ask',
+    riskLevel,
+    reason:
+      riskLevel === 'network'
+        ? '智能自动模式：涉及外部网络访问，需评估或人工审批'
+        : '智能自动模式：非常规命令需评估或人工审批',
+    eligibleForDecisionModel: true,
+    riskFlags,
+    suggestedRulePattern,
+    matchedBy: 'preset',
+  };
 }
