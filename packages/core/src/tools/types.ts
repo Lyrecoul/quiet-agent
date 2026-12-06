@@ -5,9 +5,16 @@ export type ToolRiskLevel =
   | 'command_sensitive'
   | 'network';
 
+export interface ToolJsonSchemaProperty {
+  type: string;
+  description: string;
+  enum?: string[];
+  items?: { type: string };
+}
+
 export interface ToolJsonSchema {
   type: 'object';
-  properties: Record<string, { type: string; description: string; enum?: string[] }>;
+  properties: Record<string, ToolJsonSchemaProperty>;
   required?: string[];
 }
 

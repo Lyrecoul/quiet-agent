@@ -150,6 +150,8 @@ function parseArgsSafe(raw: string): Record<string, unknown> {
 
 function formatTargetLabel(toolName: string, args: Record<string, unknown>): string {
   if (toolName === 'run_command') return String(args.command ?? '');
+  if (toolName === 'search_web') return String(args.query ?? '');
+  if (toolName === 'scrape_web') return String(args.url ?? '');
   if (typeof args.path === 'string') return `${toolName} · ${args.path}`;
   return toolName;
 }
@@ -301,9 +303,12 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
       const steps = current.traceSteps ?? [];
       const targetStep = steps.find((st) => st.id === item.callId);
       if (targetStep && !targetStep.detail && item.outputText) {
+        const isWebTool =
+          targetStep.toolName === 'search_web' || targetStep.toolName === 'scrape_web';
+        const limit = isWebTool ? 32_000 : 8_000;
         targetStep.detail =
-          item.outputText.length > 2400
-            ? `${item.outputText.slice(0, 2400)}\n…（输出已截断）`
+          item.outputText.length > limit
+            ? `${item.outputText.slice(0, limit)}\n…（输出已截断）`
             : item.outputText;
         if (item.isError) targetStep.status = 'error';
       }

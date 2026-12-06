@@ -5,10 +5,13 @@ import {
   buildPresetModelsFromModelsDev,
   buildProviderPresetsFromModelsDev,
   DEFAULT_BUILTIN_PROVIDERS,
+  DEFAULT_BUILTIN_SEARCH_PROVIDERS,
   DEFAULT_DECISION_MODEL_CONFIG,
   DEFAULT_MODEL_CATALOG,
   DEFAULT_SANDBOX_POLICY,
+  DEFAULT_SEARCH_COMMON_OPTIONS,
   DEFAULT_USER_SETTINGS,
+  DEFAULT_WEB_SEARCH_SETTINGS,
   enrichModelWithModelsDev,
   type ApprovalRule,
   type ArtifactDoc,
@@ -19,6 +22,9 @@ import {
   type ModelsDevSnapshot,
   type ProviderConfig,
   type ProviderId,
+  type SaveSearchProviderInput,
+  type SearchProviderConfig,
+  type SearchProviderCredentials,
   type UserSettings,
   type WorkspaceProject,
 } from '@quiet-agent/core';
@@ -87,6 +93,7 @@ export class LocalHarnessStorage {
   private readonly dir: string;
   private readonly settingsPath: string;
   private readonly providersPath: string;
+  private readonly searchProvidersPath: string;
   private readonly secretsPath: string;
   private readonly modelsPath: string;
   private readonly modelsDevPath: string;
@@ -94,6 +101,7 @@ export class LocalHarnessStorage {
 
   private settings: UserSettings;
   private providers: ProviderConfig[];
+  private searchProviders: SearchProviderConfig[];
   private secrets: Record<string, SecretEnvelope>;
   private models: ModelDefinition[];
   private modelsDev: ModelsDevSnapshot | null;
@@ -105,6 +113,7 @@ export class LocalHarnessStorage {
 
     this.settingsPath = join(this.dir, 'settings.json');
     this.providersPath = join(this.dir, 'providers.json');
+    this.searchProvidersPath = join(this.dir, 'search-providers.json');
     this.secretsPath = join(this.dir, 'secrets.enc.json');
     this.modelsPath = join(this.dir, 'models.json');
     this.modelsDevPath = join(this.dir, 'models-dev.json');
@@ -129,6 +138,14 @@ export class LocalHarnessStorage {
       trustedLinkDomains: Array.isArray(storedSettings.trustedLinkDomains)
         ? storedSettings.trustedLinkDomains
         : [],
+      webSearch: {
+        ...DEFAULT_WEB_SEARCH_SETTINGS,
+        ...(storedSettings.webSearch ?? {}),
+        commonOptions: {
+          ...DEFAULT_SEARCH_COMMON_OPTIONS,
+          ...(storedSettings.webSearch?.commonOptions ?? {}),
+        },
+      },
     };
     this.secrets = readJsonSafe<Record<string, SecretEnvelope>>(this.secretsPath, {});
     const storedProviders = readJsonSafe<ProviderConfig[]>(this.providersPath, DEFAULT_PROVIDERS);
@@ -145,6 +162,25 @@ export class LocalHarnessStorage {
     }));
     if (missingDefaults.length > 0) {
       atomicWriteJson(this.providersPath, this.providers);
+    }
+
+    const storedSearchProviders = readJsonSafe<SearchProviderConfig[]>(
+      this.searchProvidersPath,
+      DEFAULT_BUILTIN_SEARCH_PROVIDERS
+    );
+    const existingSearchIds = new Set(storedSearchProviders.map((p) => p.id));
+    const missingSearchDefaults = DEFAULT_BUILTIN_SEARCH_PROVIDERS.filter(
+      (p) => !existingSearchIds.has(p.id)
+    );
+    const mergedSearchProviders = [...storedSearchProviders, ...missingSearchDefaults];
+    this.searchProviders = mergedSearchProviders.map((p) => ({
+      ...p,
+      hasStoredSecret: !p.requiresApiKey ? true : Boolean(this.secrets[`search:${p.id}`]?.value),
+      hasStoredPassword:
+        p.type === 'searxng' ? Boolean(this.secrets[`search:${p.id}:password`]?.value) : undefined,
+    }));
+    if (missingSearchDefaults.length > 0 || !existsSync(this.searchProvidersPath)) {
+      atomicWriteJson(this.searchProvidersPath, this.searchProviders);
     }
 
     this.modelsDev = readJsonSafe<ModelsDevSnapshot | null>(this.modelsDevPath, null);
@@ -210,6 +246,18 @@ export class LocalHarnessStorage {
         ? { ...this.settings.decisionModel, ...patch.decisionModel }
         : this.settings.decisionModel,
       approvalRules: patch.approvalRules ?? this.settings.approvalRules,
+      webSearch: patch.webSearch
+        ? {
+            ...this.settings.webSearch,
+            ...patch.webSearch,
+            commonOptions: patch.webSearch.commonOptions
+              ? {
+                  ...this.settings.webSearch.commonOptions,
+                  ...patch.webSearch.commonOptions,
+                }
+              : this.settings.webSearch.commonOptions,
+          }
+        : this.settings.webSearch,
     };
     atomicWriteJson(this.settingsPath, this.settings);
     return this.settings;
@@ -464,6 +512,89 @@ export class LocalHarnessStorage {
       p.id === providerId ? { ...p, hasStoredSecret: false } : p
     );
     atomicWriteJson(this.providersPath, this.providers);
+  }
+
+  listSearchProviders(): SearchProviderConfig[] {
+    return this.searchProviders;
+  }
+
+  saveSearchProvider(input: SaveSearchProviderInput): SearchProviderConfig {
+    const secretKey = `search:${input.id}`;
+    const passwordKey = `search:${input.id}:password`;
+    if (input.apiKey && input.apiKey.trim().length > 0) {
+      this.setSecret(secretKey, input.apiKey.trim());
+    }
+    if (input.type === 'searxng' && input.password !== undefined) {
+      if (input.password.trim().length > 0) {
+        this.setSecret(passwordKey, input.password.trim());
+      } else {
+        delete this.secrets[passwordKey];
+        atomicWriteJson(this.secretsPath, this.secrets);
+      }
+    }
+
+    const hasStoredSecret = !input.requiresApiKey
+      ? true
+      : Boolean(this.secrets[secretKey]?.value);
+    const hasStoredPassword =
+      input.type === 'searxng' ? Boolean(this.secrets[passwordKey]?.value) : undefined;
+
+    const nextConfig: SearchProviderConfig = {
+      id: input.id,
+      type: input.type,
+      name: input.name,
+      enabled: input.enabled,
+      requiresApiKey: input.requiresApiKey,
+      supportsScrape: input.supportsScrape,
+      options: { ...input.options },
+      lastTestedAt: input.lastTestedAt,
+      lastLatencyMs: input.lastLatencyMs,
+      hasStoredSecret,
+      hasStoredPassword,
+    };
+
+    const idx = this.searchProviders.findIndex((p) => p.id === input.id);
+    if (idx === -1) {
+      this.searchProviders.push(nextConfig);
+    } else {
+      this.searchProviders[idx] = { ...this.searchProviders[idx], ...nextConfig };
+    }
+    atomicWriteJson(this.searchProvidersPath, this.searchProviders);
+    return this.searchProviders[idx === -1 ? this.searchProviders.length - 1 : idx]!;
+  }
+
+  deleteSearchProviderSecret(providerId: string): SearchProviderConfig | null {
+    delete this.secrets[`search:${providerId}`];
+    delete this.secrets[`search:${providerId}:password`];
+    atomicWriteJson(this.secretsPath, this.secrets);
+    let updated: SearchProviderConfig | null = null;
+    this.searchProviders = this.searchProviders.map((p) => {
+      if (p.id !== providerId) return p;
+      updated = {
+        ...p,
+        hasStoredSecret: !p.requiresApiKey,
+        hasStoredPassword: p.type === 'searxng' ? false : undefined,
+      };
+      return updated;
+    });
+    atomicWriteJson(this.searchProvidersPath, this.searchProviders);
+    return updated;
+  }
+
+  getSearchProviderCredentials(providerId: string): SearchProviderCredentials {
+    return {
+      apiKey: this.getDecryptedApiKey(`search:${providerId}`),
+      password: this.getDecryptedApiKey(`search:${providerId}:password`),
+    };
+  }
+
+  recordSearchProviderTest(providerId: string, latencyMs: number): void {
+    this.searchProviders = this.searchProviders.map((p) =>
+      p.id === providerId
+        ? { ...p, lastTestedAt: new Date().toISOString(), lastLatencyMs: latencyMs }
+        : p
+    );
+    atomicWriteJson(this.searchProvidersPath, this.searchProviders);
   }
 
   getDecryptedApiKey(providerId: ProviderId): string | undefined {

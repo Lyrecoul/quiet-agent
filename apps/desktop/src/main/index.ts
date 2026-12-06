@@ -3,15 +3,18 @@ import { join } from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import {
   buildContextUsageSnapshot,
+  buildWebSearchTools,
   compactConversationHistory,
   DEFAULT_MODEL_CATALOG,
   detectSandboxCapabilities,
   fetchModelsDevCatalog,
+  isSearchProviderReady,
   listWorkspaceFiles,
   MVP_WORKSPACE_TOOLS,
   PendingApprovalRegistry,
   ProviderRegistry,
   runAgentLoop,
+  testSearchProvider,
   type AgentMode,
   type ApprovalDecision,
   type ApprovalResolution,
@@ -25,11 +28,18 @@ import {
   type ProviderConfig,
   type ProviderId,
   type RunEvent,
+  type SaveSearchProviderInput,
   type StartRunInput,
   type UserSettings,
+  type WebSearchExecutionContext,
   type WorkspaceProject,
 } from '@quiet-agent/core/node';
 import { LocalHarnessStorage } from './storage';
+
+interface ResolvedWebSearchRuntime {
+  context: WebSearchExecutionContext;
+  tools: LocalToolDefinition[];
+}
 
 interface ResolvedAgentModeConfig {
   systemPrompt: string;
@@ -37,26 +47,60 @@ interface ResolvedAgentModeConfig {
   maxSteps: number;
 }
 
+function resolveActiveWebSearch(
+  settings: UserSettings,
+  overrideEnabled?: boolean
+): ResolvedWebSearchRuntime | undefined {
+  const ws = settings.webSearch;
+  const enabled = overrideEnabled ?? ws?.enabled ?? false;
+  if (!enabled || !ws) return undefined;
+
+  const providers = storage.listSearchProviders();
+  const active = providers.find((p) => p.id === ws.activeProviderId);
+  if (!active || !isSearchProviderReady(active)) return undefined;
+
+  const credentials = storage.getSearchProviderCredentials(active.id);
+  const commonOptions = ws.commonOptions;
+  const tools = buildWebSearchTools(active, commonOptions);
+  return {
+    context: {
+      config: active,
+      credentials,
+      commonOptions,
+    },
+    tools,
+  };
+}
+
 /**
  * Resolves system prompt, mounted toolset, and step budget for `chat` vs `task` mode.
- * - `chat`: pure conversational & writing mode — no local workspace tools mounted
- *   (ready for future web-search tools once a search API provider is added).
- * - `task`: full local-first engineering Agent mode with workspace tools and extended steps.
+ * - `chat`: pure conversational & writing mode — no local workspace tools mounted,
+ *   optionally mounts `search_web` (+ `scrape_web`) when Web Search is enabled.
+ * - `task`: full local-first engineering Agent mode with workspace tools + optional web search tools.
  */
-function resolveAgentModeConfig(mode: AgentMode | undefined): ResolvedAgentModeConfig {
+function resolveAgentModeConfig(
+  mode: AgentMode | undefined,
+  webSearch?: ResolvedWebSearchRuntime
+): ResolvedAgentModeConfig {
+  const hasWebSearch = Boolean(webSearch && webSearch.tools.length > 0);
+  const hasScrape = Boolean(webSearch?.tools.some((t) => t.name === 'scrape_web'));
+  const webSearchGuidance = hasWebSearch
+    ? ` Live web search is enabled via ${webSearch!.context.config.name} (${hasScrape ? '`search_web` and `scrape_web`' : '`search_web`'}). Use it whenever up-to-date facts, recent documentation, or verification are helpful, and cite sources using standard Markdown links [Title](url).`
+    : '';
+
   if (mode === 'task') {
     return {
       systemPrompt:
-        'You are Quiet Agent in Autonomous Task Mode — a calm, methodical local-first engineering agent. Inspect relevant workspace files before making changes, keep edits minimal and clean, verify results with workspace tools when appropriate, and report clearly in Markdown. If the user starts with /plan, present a concise step-by-step plan first and wait for confirmation before modifying files.',
-      tools: MVP_WORKSPACE_TOOLS,
+        `You are Quiet Agent in Autonomous Task Mode — a calm, methodical local-first engineering agent. Inspect relevant workspace files before making changes, keep edits minimal and clean, verify results with workspace tools when appropriate, and report clearly in Markdown. If the user starts with /plan, present a concise step-by-step plan first and wait for confirmation before modifying files.${webSearchGuidance}`,
+      tools: hasWebSearch ? [...MVP_WORKSPACE_TOOLS, ...webSearch!.tools] : MVP_WORKSPACE_TOOLS,
       maxSteps: 36,
     };
   }
   return {
     systemPrompt:
-      'You are Quiet Agent in Conversational Chat Mode — a calm, clear, and thoughtful assistant for Q&A, writing, explanation, and reviewing user-provided text or images. Answer in clear Markdown. Local workspace tools (file system and terminal execution) are not mounted in Chat Mode; if the user explicitly asks to inspect or modify local files or run shell commands, politely let them know they can switch to 「自主任务」 mode.',
-    tools: [],
-    maxSteps: 6,
+      `You are Quiet Agent in Conversational Chat Mode — a calm, clear, and thoughtful assistant for Q&A, writing, explanation, and reviewing user-provided text or images. Answer in clear Markdown. Local workspace tools (file system and terminal execution) are not mounted in Chat Mode; if the user explicitly asks to inspect or modify local files or run shell commands, politely let them know they can switch to 「自主任务」 mode.${webSearchGuidance}`,
+    tools: hasWebSearch ? webSearch!.tools : [],
+    maxSteps: hasWebSearch ? 12 : 6,
   };
 }
 
@@ -249,6 +293,32 @@ function registerIpcHandlers(): void {
   ipcMain.handle('modelsDev:presets', () => storage.listModelsDevPresets());
   ipcMain.handle('modelsDev:refresh', () => refreshModelsDevInMain());
 
+  ipcMain.handle('searchProviders:list', () => storage.listSearchProviders());
+  ipcMain.handle('searchProviders:save', (_e, input: SaveSearchProviderInput) =>
+    storage.saveSearchProvider(input)
+  );
+  ipcMain.handle('searchProviders:deleteSecret', (_e, providerId: string) =>
+    storage.deleteSearchProviderSecret(providerId)
+  );
+  ipcMain.handle('searchProviders:test', async (_e, providerId: string, query?: string) => {
+    const config = storage.listSearchProviders().find((p) => p.id === providerId);
+    if (!config) {
+      return { ok: false, latencyMs: 0, message: `未知搜索服务：${providerId}` };
+    }
+    const credentials = storage.getSearchProviderCredentials(providerId);
+    const settings = storage.getSettings();
+    const res = await testSearchProvider({
+      config,
+      credentials,
+      commonOptions: settings.webSearch.commonOptions,
+      query,
+    });
+    if (res.ok) {
+      storage.recordSearchProviderTest(providerId, res.latencyMs);
+    }
+    return res;
+  });
+
   ipcMain.handle('projects:list', () => storage.listProjects());
   ipcMain.handle('projects:create', (_e, input: { name: string; rootPath?: string }) =>
     storage.createProject(input)
@@ -300,7 +370,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('context:usage', (_e, conversationId: string, requestedModelId?: string) => {
     const settings = storage.getSettings();
-    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode);
+    const webSearchRuntime = resolveActiveWebSearch(settings);
+    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, webSearchRuntime);
     const allModels = storage.listModels();
     const targetModelId = requestedModelId ?? settings.activeModelId;
     const model =
@@ -319,7 +390,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('context:compact', async (_e, conversationId: string): Promise<CompactContextResult> => {
     const settings = storage.getSettings();
-    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode);
+    const webSearchRuntime = resolveActiveWebSearch(settings);
+    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, webSearchRuntime);
     const allModels = storage.listModels();
     const model =
       allModels.find((m) => m.id === settings.activeModelId) ??
@@ -511,7 +583,8 @@ function registerIpcHandlers(): void {
           }
         }
 
-        const modeCfg = resolveAgentModeConfig(input.agentMode);
+        const webSearchRuntime = resolveActiveWebSearch(settings, input.webSearchEnabled);
+        const modeCfg = resolveAgentModeConfig(input.agentMode, webSearchRuntime);
 
         for await (const ev of runAgentLoop({
           runId,
@@ -526,6 +599,7 @@ function registerIpcHandlers(): void {
           thinkingEffort: input.thinkingEffort,
           permissionPreset: input.permissionPreset,
           workspaceRoot: project?.rootPath,
+          webSearch: webSearchRuntime?.context,
           tools: modeCfg.tools,
           maxSteps: modeCfg.maxSteps,
           approvalGate,

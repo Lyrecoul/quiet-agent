@@ -1,11 +1,15 @@
 import { create } from 'zustand';
 import {
   CURATED_PROVIDER_PRESETS,
+  DEFAULT_BUILTIN_SEARCH_PROVIDERS,
   DEFAULT_DECISION_MODEL_CONFIG,
   DEFAULT_MODEL_CATALOG,
   DEFAULT_SANDBOX_POLICY,
+  DEFAULT_SEARCH_COMMON_OPTIONS,
   DEFAULT_USER_SETTINGS,
+  DEFAULT_WEB_SEARCH_SETTINGS,
   FixtureProviderAdapter,
+  isSearchProviderReady,
   MVP_WORKSPACE_TOOLS,
   type AgentMode,
   type ApprovalDecision,
@@ -30,6 +34,10 @@ import {
   type RunEvent,
   type SandboxCapabilities,
   type SandboxPolicyConfig,
+  type SearchCommonOptions,
+  type SearchProviderConfig,
+  type SearchProviderOptions,
+  type SearchTestResult,
   type ThemeId,
   type ThinkingEffort,
   type UserSettings,
@@ -51,10 +59,11 @@ export type ActivePopover =
   | 'project'
   | 'model'
   | 'permission'
+  | 'search'
   | 'context'
   | 'more';
 
-export type SettingsTab = 'appearance' | 'general' | 'providers';
+export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search';
 
 export interface ContextMenuState {
   open: boolean;
@@ -160,6 +169,7 @@ interface AppState {
   turnsByConv: Record<string, ChatTurn[]>;
   models: ModelDefinition[];
   providers: ProviderConfig[];
+  searchProviders: SearchProviderConfig[];
   modelsDevPresets: ModelsDevProviderPreset[];
   modelsDevFetchedAt: string | null;
   attachments: AttachmentItem[];
@@ -264,6 +274,22 @@ interface AppState {
   }) => void;
   refreshModelsDevCatalog: () => Promise<{ ok: boolean; message: string; providerCount: number }>;
 
+  setWebSearchEnabled: (enabled: boolean) => void;
+  setActiveSearchProvider: (providerId: string) => void;
+  updateSearchCommonOptions: (patch: Partial<SearchCommonOptions>) => void;
+  updateSearchProviderDraft: (
+    providerId: string,
+    patch: Partial<Pick<SearchProviderConfig, 'enabled' | 'name'>> & {
+      options?: Partial<SearchProviderOptions>;
+    }
+  ) => void;
+  saveSearchProviderToDesktop: (
+    providerId: string,
+    secrets?: { apiKey?: string; password?: string }
+  ) => Promise<SearchProviderConfig | null>;
+  deleteSearchProviderSecret: (providerId: string) => Promise<void>;
+  testSearchProvider: (providerId: string, query?: string) => Promise<SearchTestResult>;
+
   setDraft: (text: string) => void;
   addAttachment: (att: AttachmentItem) => void;
   removeAttachment: (id: string) => void;
@@ -319,6 +345,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   turnsByConv: {},
   models: DEFAULT_MODEL_CATALOG,
   providers: INITIAL_PROVIDERS,
+  searchProviders: DEFAULT_BUILTIN_SEARCH_PROVIDERS,
   modelsDevPresets: CURATED_PROVIDER_PRESETS,
   modelsDevFetchedAt: null,
   attachments: [],
@@ -357,16 +384,25 @@ export const useAppStore = create<AppState>((set, get) => ({
     const bridge = window.quietAgent;
     if (!bridge) return;
     try {
-      const [settings, providers, remoteModels, presetsPayload, projects, conversations, sandboxCaps] =
-        await Promise.all([
-          bridge.getSettings?.(),
-          bridge.listProviders?.(),
-          bridge.listModels?.(),
-          bridge.listModelsDevPresets?.(),
-          bridge.listProjects?.(),
-          bridge.listConversations?.(),
-          bridge.getSandboxCapabilities?.(),
-        ]);
+      const [
+        settings,
+        providers,
+        searchProviders,
+        remoteModels,
+        presetsPayload,
+        projects,
+        conversations,
+        sandboxCaps,
+      ] = await Promise.all([
+        bridge.getSettings?.(),
+        bridge.listProviders?.(),
+        bridge.listSearchProviders?.(),
+        bridge.listModels?.(),
+        bridge.listModelsDevPresets?.(),
+        bridge.listProjects?.(),
+        bridge.listConversations?.(),
+        bridge.getSandboxCapabilities?.(),
+      ]);
       set((s) => {
         const baseModels = remoteModels && remoteModels.length > 0 ? remoteModels : s.models;
         const validModel =
@@ -393,6 +429,14 @@ export const useAppStore = create<AppState>((set, get) => ({
               trustedLinkDomains: Array.isArray(settings.trustedLinkDomains)
                 ? settings.trustedLinkDomains
                 : s.settings.trustedLinkDomains,
+              webSearch: {
+                ...DEFAULT_WEB_SEARCH_SETTINGS,
+                ...(settings.webSearch ?? {}),
+                commonOptions: {
+                  ...DEFAULT_SEARCH_COMMON_OPTIONS,
+                  ...(settings.webSearch?.commonOptions ?? {}),
+                },
+              },
               activeModelId: validModel,
               activeThinkingEffort:
                 settings.activeThinkingEffort !== undefined
@@ -427,6 +471,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           },
           providers:
             providers && providers.length > 0 ? providers.filter((p) => p.protocol !== 'fixture') : s.providers,
+          searchProviders:
+            searchProviders && searchProviders.length > 0 ? searchProviders : s.searchProviders,
           modelsDevPresets:
             presetsPayload?.presets && presetsPayload.presets.length > 0
               ? presetsPayload.presets
@@ -1247,6 +1293,173 @@ export const useAppStore = create<AppState>((set, get) => ({
     return { ok: res.ok, message: res.message, providerCount: res.providerCount };
   },
 
+  setWebSearchEnabled: (enabled) => {
+    const state = get();
+    const curWs = state.settings.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS;
+    let nextActiveId = curWs.activeProviderId;
+    if (enabled) {
+      const current = state.searchProviders.find((p) => p.id === nextActiveId);
+      if (!isSearchProviderReady(current)) {
+        const firstReady = state.searchProviders.find((p) => isSearchProviderReady(p));
+        if (firstReady) {
+          nextActiveId = firstReady.id;
+        }
+      }
+    }
+    const nextWebSearch = {
+      ...curWs,
+      enabled,
+      activeProviderId: nextActiveId,
+    };
+    set((s) => ({
+      settings: {
+        ...s.settings,
+        webSearch: nextWebSearch,
+      },
+    }));
+    void window.quietAgent?.updateSettings?.({ webSearch: nextWebSearch });
+    void get().refreshContextUsage(get().activeConvId);
+  },
+
+  setActiveSearchProvider: (providerId) => {
+    const curWs = get().settings.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS;
+    const nextWebSearch = {
+      ...curWs,
+      activeProviderId: providerId,
+    };
+    set((s) => ({
+      settings: {
+        ...s.settings,
+        webSearch: nextWebSearch,
+      },
+    }));
+    void window.quietAgent?.updateSettings?.({ webSearch: nextWebSearch });
+    void get().refreshContextUsage(get().activeConvId);
+  },
+
+  updateSearchCommonOptions: (patch) => {
+    const curWs = get().settings.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS;
+    const nextWebSearch = {
+      ...curWs,
+      commonOptions: {
+        ...DEFAULT_SEARCH_COMMON_OPTIONS,
+        ...curWs.commonOptions,
+        ...patch,
+      },
+    };
+    set((s) => ({
+      settings: {
+        ...s.settings,
+        webSearch: nextWebSearch,
+      },
+    }));
+    void window.quietAgent?.updateSettings?.({ webSearch: nextWebSearch });
+    void get().refreshContextUsage(get().activeConvId);
+  },
+
+  updateSearchProviderDraft: (providerId, patch) =>
+    set((s) => ({
+      searchProviders: s.searchProviders.map((p) =>
+        p.id === providerId
+          ? {
+              ...p,
+              ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+              ...(patch.name !== undefined ? { name: patch.name } : {}),
+              options: patch.options ? { ...p.options, ...patch.options } : p.options,
+            }
+          : p
+      ),
+    })),
+
+  saveSearchProviderToDesktop: async (providerId, secrets) => {
+    const target = get().searchProviders.find((p) => p.id === providerId);
+    if (!target) return null;
+    const payload = {
+      id: target.id,
+      type: target.type,
+      name: target.name,
+      enabled: target.enabled,
+      requiresApiKey: target.requiresApiKey,
+      supportsScrape: target.supportsScrape,
+      options: target.options,
+      lastTestedAt: target.lastTestedAt,
+      lastLatencyMs: target.lastLatencyMs,
+      apiKey: secrets?.apiKey,
+      password: secrets?.password,
+    };
+    let saved: SearchProviderConfig;
+    if (window.quietAgent?.saveSearchProvider) {
+      saved = await window.quietAgent.saveSearchProvider(payload);
+    } else {
+      saved = {
+        ...target,
+        hasStoredSecret:
+          !target.requiresApiKey || target.hasStoredSecret || Boolean(secrets?.apiKey?.trim()),
+        hasStoredPassword:
+          target.type === 'searxng'
+            ? Boolean(target.hasStoredPassword || secrets?.password?.trim())
+            : undefined,
+      };
+    }
+
+    set((s) => {
+      const nextList = s.searchProviders.map((p) => (p.id === providerId ? saved : p));
+      const curWs = s.settings.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS;
+      const curActive = nextList.find((p) => p.id === curWs.activeProviderId);
+      const shouldAdoptActive = isSearchProviderReady(saved) && !isSearchProviderReady(curActive);
+      const nextWebSearch = shouldAdoptActive
+        ? { ...curWs, activeProviderId: saved.id }
+        : curWs;
+      if (shouldAdoptActive) {
+        void window.quietAgent?.updateSettings?.({ webSearch: nextWebSearch });
+      }
+      return {
+        searchProviders: nextList,
+        settings: shouldAdoptActive ? { ...s.settings, webSearch: nextWebSearch } : s.settings,
+      };
+    });
+    return saved;
+  },
+
+  deleteSearchProviderSecret: async (providerId) => {
+    let updated: SearchProviderConfig | null = null;
+    if (window.quietAgent?.deleteSearchProviderSecret) {
+      updated = await window.quietAgent.deleteSearchProviderSecret(providerId);
+    }
+    set((s) => ({
+      searchProviders: s.searchProviders.map((p) =>
+        p.id === providerId
+          ? updated ?? {
+              ...p,
+              hasStoredSecret: !p.requiresApiKey,
+              hasStoredPassword: p.type === 'searxng' ? false : undefined,
+            }
+          : p
+      ),
+    }));
+  },
+
+  testSearchProvider: async (providerId, query) => {
+    if (!window.quietAgent?.testSearchProvider) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        message: '请在桌面端环境中测试联网搜索连通性',
+      };
+    }
+    const res = await window.quietAgent.testSearchProvider(providerId, query);
+    if (res.ok) {
+      set((s) => ({
+        searchProviders: s.searchProviders.map((p) =>
+          p.id === providerId
+            ? { ...p, lastTestedAt: new Date().toISOString(), lastLatencyMs: res.latencyMs }
+            : p
+        ),
+      }));
+    }
+    return res;
+  },
+
   setDraft: (draft) => set({ draft }),
 
   addAttachment: (att) =>
@@ -1679,7 +1892,11 @@ export const useAppStore = create<AppState>((set, get) => ({
                     ? '正在查看目录…'
                     : ev.toolName === 'grep_search'
                       ? '正在检索工作区…'
-                      : ev.summaryLabel;
+                      : ev.toolName === 'search_web'
+                        ? '正在联网搜索…'
+                        : ev.toolName === 'scrape_web'
+                          ? '正在抓取网页…'
+                          : ev.summaryLabel;
         patchTurn((t) => ({
           ...t,
           traceRunning: true,
@@ -1982,6 +2199,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         thinkingEffort: s.settings.activeThinkingEffort,
         permissionPreset: s.settings.permissionPreset,
         agentMode: s.settings.activeAgentMode,
+        webSearchEnabled: s.settings.webSearch?.enabled ?? false,
       });
       // Align renderer turn ID with persisted backend turnId so rollback/regenerate matches accurately
       activeStreamTurnId = res.turnId;
@@ -2088,6 +2306,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         thinkingEffort: s.settings.activeThinkingEffort,
         permissionPreset: s.settings.permissionPreset,
         agentMode: s.settings.activeAgentMode,
+        webSearchEnabled: s.settings.webSearch?.enabled ?? false,
       });
       activeStreamTurnId = res.turnId;
       set((prev) => ({

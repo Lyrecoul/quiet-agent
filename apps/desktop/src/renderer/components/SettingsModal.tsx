@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Plus,
   RefreshCw,
@@ -39,6 +40,7 @@ import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { GlisseSegmented } from './GlisseSegmented';
 import { QuietSelect, type QuietSelectOption } from './QuietSelect';
 import { ProviderBrandIcon } from './icons/BrandAndProviderIcons';
+import { SearchSettingsTab } from './SearchSettingsTab';
 
 const PAPER_SWATCHES: {
   id: ThemeId;
@@ -130,6 +132,8 @@ const RULE_TOOL_OPTIONS: QuietSelectOption<string>[] = [
   { value: 'write_file', label: '写入文件', desc: 'write_file · 按路径前缀匹配，留空匹配全部' },
   { value: 'edit_file', label: '编辑文件', desc: 'edit_file · 按路径前缀匹配，留空匹配全部' },
   { value: 'read_file', label: '读取文件', desc: 'read_file · 按路径前缀匹配，留空匹配全部' },
+  { value: 'search_web', label: '联网搜索', desc: 'search_web · 联网搜索 API 检索' },
+  { value: 'scrape_web', label: '抓取网页', desc: 'scrape_web · 抓取指定网页正文' },
   { value: '*', label: '全部工具', desc: '* · 适用于所有工作区工具' },
 ];
 
@@ -283,7 +287,9 @@ export function SettingsModal() {
       ? '外观与排版'
       : settingsTab === 'general'
         ? 'Agent 与权限'
-        : '模型提供方';
+        : settingsTab === 'search'
+          ? '联网搜索'
+          : '模型提供方';
 
   const handleSaveProvider = async () => {
     if (!activeProvider) return;
@@ -415,7 +421,7 @@ export function SettingsModal() {
             Agent 与权限
           </button>
 
-          <div className="settings-nav-group">模型接入</div>
+          <div className="settings-nav-group">模型与联网</div>
           <button
             type="button"
             className={`nav-item${settingsTab === 'providers' ? ' active' : ''}`}
@@ -423,6 +429,14 @@ export function SettingsModal() {
           >
             <KeyRound size={15} strokeWidth={1.5} />
             模型提供方
+          </button>
+          <button
+            type="button"
+            className={`nav-item${settingsTab === 'search' ? ' active' : ''}`}
+            onClick={() => setSettingsTab('search')}
+          >
+            <Globe size={15} strokeWidth={1.5} />
+            联网搜索
           </button>
         </nav>
 
@@ -462,7 +476,7 @@ export function SettingsModal() {
           </div>
 
           <div
-            className={`settings-body${settingsTab === 'providers' ? ' providers-body' : ''}`}
+            className={`settings-body${settingsTab === 'providers' || settingsTab === 'search' ? ' providers-body' : ''}`}
             ref={bodyRef}
           >
             {settingsTab === 'appearance' && (
@@ -1493,6 +1507,8 @@ export function SettingsModal() {
                 )}
               </div>
             )}
+
+            {settingsTab === 'search' && <SearchSettingsTab settingsOpen={settingsOpen} />}
           </div>
         </div>
       </div>

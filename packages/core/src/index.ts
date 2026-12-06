@@ -17,3 +17,5 @@ export * from './providers/google-gemini.js';
 export * from './providers/openai-chat-compat.js';
 export * from './providers/models-dev.js';
 export * from './providers/registry.js';
+export * from './search/types.js';
+export * from './search/providers.js';

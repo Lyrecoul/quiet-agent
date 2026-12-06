@@ -6,10 +6,11 @@ import openrouterRaw from '../../assets/provider-icons/openrouter.svg?raw';
 import ollamaRaw from '../../assets/provider-icons/ollama.svg?raw';
 import groqRaw from '../../assets/provider-icons/groq.svg?raw';
 import xaiRaw from '../../assets/provider-icons/xai.svg?raw';
+import grokRaw from '../../assets/provider-icons/grok.svg?raw';
 import githubRaw from '../../assets/provider-icons/github.svg?raw';
 import vercelRaw from '../../assets/provider-icons/vercel.svg?raw';
 
-// Multi-color SVGs (imported as static asset URLs to isolate internal SVG gradient IDs)
+// Multi-color SVGs / PNGs (imported as static asset URLs to isolate internal SVG gradient IDs)
 import geminiColorUrl from '../../assets/provider-icons/gemini-color.svg';
 import claudeColorUrl from '../../assets/provider-icons/claude-color.svg';
 import deepseekColorUrl from '../../assets/provider-icons/deepseek-color.svg';
@@ -29,6 +30,14 @@ import cohereColorUrl from '../../assets/provider-icons/cohere-color.svg';
 import cloudflareColorUrl from '../../assets/provider-icons/cloudflare-color.svg';
 import aihubmixColorUrl from '../../assets/provider-icons/aihubmix-color.svg';
 import ai302Url from '../../assets/provider-icons/302ai.svg';
+import braveUrl from '../../assets/provider-icons/brave.svg';
+import firecrawlUrl from '../../assets/provider-icons/firecrawl.svg';
+import jinaUrl from '../../assets/provider-icons/jina.svg';
+import metasoUrl from '../../assets/provider-icons/metaso.svg';
+import searxngUrl from '../../assets/provider-icons/searxng.svg';
+import tavilyUrl from '../../assets/provider-icons/tavily.png';
+import exaUrl from '../../assets/provider-icons/exa.png';
+import linkupUrl from '../../assets/provider-icons/linkup.png';
 
 type IconAsset =
   | { kind: 'raw'; svg: string }
@@ -61,6 +70,17 @@ const ICON_BY_KEY: Record<string, IconAsset> = {
   '302ai': { kind: 'img', src: ai302Url },
   github: { kind: 'raw', svg: githubRaw },
   vercel: { kind: 'raw', svg: vercelRaw },
+  grok: { kind: 'raw', svg: grokRaw },
+  kimi: { kind: 'img', src: kimiColorUrl },
+  doubao: { kind: 'img', src: doubaoColorUrl },
+  brave: { kind: 'img', src: braveUrl },
+  firecrawl: { kind: 'img', src: firecrawlUrl },
+  jina: { kind: 'img', src: jinaUrl },
+  metaso: { kind: 'img', src: metasoUrl },
+  searxng: { kind: 'img', src: searxngUrl },
+  tavily: { kind: 'img', src: tavilyUrl },
+  exa: { kind: 'img', src: exaUrl },
+  linkup: { kind: 'img', src: linkupUrl },
 };
 
 const FUZZY_ICON_MATCHERS: Array<[RegExp, string]> = [
@@ -76,7 +96,8 @@ const FUZZY_ICON_MATCHERS: Array<[RegExp, string]> = [
   [/volc|doubao|豆包|火山|bytedance/i, 'volcengine'],
   [/minimax/i, 'minimax'],
   [/groq/i, 'groq'],
-  [/\bxai\b|grok/i, 'xai'],
+  [/grok/i, 'grok'],
+  [/\bxai\b/i, 'xai'],
   [/mistral/i, 'mistral'],
   [/ollama/i, 'ollama'],
   [/perplexity/i, 'perplexity'],
@@ -90,6 +111,14 @@ const FUZZY_ICON_MATCHERS: Array<[RegExp, string]> = [
   [/302\.?ai/i, '302ai'],
   [/github/i, 'github'],
   [/vercel/i, 'vercel'],
+  [/tavily/i, 'tavily'],
+  [/\bexa\b/i, 'exa'],
+  [/brave/i, 'brave'],
+  [/firecrawl/i, 'firecrawl'],
+  [/jina/i, 'jina'],
+  [/metaso|秘塔/i, 'metaso'],
+  [/searxng/i, 'searxng'],
+  [/linkup/i, 'linkup'],
 ];
 
 function resolveIconAsset(provider: string, name?: string): IconAsset | null {

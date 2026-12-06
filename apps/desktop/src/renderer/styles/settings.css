@@ -1283,3 +1283,119 @@
   border: 1px solid var(--border-default);
   background: var(--bg-surface);
 }
+
+/* =========================================================================
+   Web Search Settings Tab (Reuses .pm-layout master-detail architecture)
+   ========================================================================= */
+.search-list-filter {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-bottom: 6px;
+  flex-shrink: 0;
+}
+.search-list-filter > svg {
+  position: absolute;
+  left: 10px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.search-list-filter .provider-input {
+  width: 100%;
+  height: 30px;
+  padding-left: 28px;
+  font-size: 12px;
+}
+.search-opts-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.search-opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.search-opt-row > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+.search-two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.search-textarea {
+  width: 100%;
+  min-height: 62px;
+  padding: 8px 10px;
+  resize: vertical;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.search-test-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.search-test-bar .provider-input {
+  flex: 1;
+  min-width: 0;
+}
+.search-test-bar .btn-primary {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.search-test-results {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.search-test-answer {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border-subtle));
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.search-test-item {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.search-test-item-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-align: left;
+  transition: color var(--duration-fast);
+}
+.search-test-item-title:hover {
+  color: var(--accent);
+}
+.search-test-item-url {
+  font-size: 11px;
+  color: var(--accent);
+}
+.search-test-item-snippet {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+}

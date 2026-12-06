@@ -38,7 +38,7 @@ import type {
 } from '../protocol/models.js';
 import type { ProviderAdapter, ResolvedCredentials } from '../providers/adapter.js';
 import { detectSandboxCapabilities } from '../sandbox/sandbox.js';
-import { LocalWorkspaceToolExecutor } from '../tools/executor.js';
+import { LocalWorkspaceToolExecutor, type WebSearchExecutionContext } from '../tools/executor.js';
 import { MVP_WORKSPACE_TOOLS, type LocalToolDefinition, type ToolRiskLevel } from '../tools/types.js';
 
 export interface ApprovalGate {
@@ -102,6 +102,7 @@ export interface AgentLoopParams {
   thinkingEffort: ThinkingEffort | null;
   permissionPreset: PermissionPresetId;
   workspaceRoot?: string;
+  webSearch?: WebSearchExecutionContext;
   tools?: LocalToolDefinition[];
   executor?: LocalWorkspaceToolExecutor;
   approvalGate: ApprovalGate;
@@ -125,6 +126,8 @@ export interface AgentLoopParams {
 
 function formatApprovalTarget(toolName: string, args: Record<string, unknown>): string {
   if (toolName === 'run_command') return String(args.command ?? '');
+  if (toolName === 'search_web') return `search_web · ${String(args.query ?? '')}`;
+  if (toolName === 'scrape_web') return `scrape_web · ${String(args.url ?? '')}`;
   if (typeof args.path === 'string') return `${toolName} · ${args.path}`;
   return `${toolName}(${JSON.stringify(args).slice(0, 80)})`;
 }
@@ -175,6 +178,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     thinkingEffort,
     permissionPreset,
     workspaceRoot,
+    webSearch,
     approvalGate,
     sandboxPolicy,
     decisionModelConfig,
@@ -658,6 +662,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         sandboxPolicy,
         sandboxCapabilities: sandboxCaps,
         bypassSandbox,
+        webSearch,
       });
       const durationMs = Date.now() - startedAt;
 
@@ -697,13 +702,19 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           sandboxBackend: res.sandboxBackend,
           approvalAudit,
         });
+        const previewLimit =
+          tc.toolName === 'search_web' || tc.toolName === 'scrape_web' ? 32_000 : 8_000;
+        const outputPreview =
+          res.outputText.length > previewLimit
+            ? `${res.outputText.slice(0, previewLimit)}\n…（输出已截断）`
+            : res.outputText;
         yield {
           type: 'tool_call.completed',
           runId,
           itemId: tc.id,
           callId: tc.callId,
           durationMs,
-          outputPreview: res.outputText.slice(0, 180),
+          outputPreview,
           summaryLabel: res.summaryLabel,
           artifactId: res.artifact?.id,
           sandboxed: res.sandboxed,

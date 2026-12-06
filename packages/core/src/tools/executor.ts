@@ -15,6 +15,25 @@ import {
   buildCommandSpawnSpec,
   isLikelySandboxRestrictionError,
 } from '../sandbox/sandbox.js';
+import {
+  executeWebScrape,
+  executeWebSearch,
+  formatScrapedResultForModel,
+  formatSearchResultForModel,
+  type SearchFetchImpl,
+} from '../search/providers.js';
+import type {
+  SearchCommonOptions,
+  SearchProviderConfig,
+  SearchProviderCredentials,
+} from '../search/types.js';
+
+export interface WebSearchExecutionContext {
+  config: SearchProviderConfig;
+  credentials: SearchProviderCredentials;
+  commonOptions: SearchCommonOptions;
+  fetchImpl?: SearchFetchImpl;
+}
 
 export interface ToolExecutionContext {
   workspaceRoot?: string;
@@ -23,6 +42,7 @@ export interface ToolExecutionContext {
   sandboxPolicy?: SandboxPolicyConfig;
   sandboxCapabilities?: SandboxCapabilities;
   bypassSandbox?: boolean;
+  webSearch?: WebSearchExecutionContext;
 }
 
 export interface ToolExecutionOutput {
@@ -237,6 +257,65 @@ export class LocalWorkspaceToolExecutor {
     args: Record<string, unknown>,
     ctx: ToolExecutionContext
   ): Promise<ToolExecutionOutput> {
+    if (toolName === 'search_web' || toolName === 'scrape_web') {
+      if (!ctx.webSearch) {
+        return {
+          isError: true,
+          summaryLabel: toolName === 'search_web' ? '联网搜索不可用' : '网页抓取不可用',
+          outputText: '当前未配置可用的联网搜索 API 提供商，请先在「设置 → 联网搜索」中完成配置。',
+        };
+      }
+      try {
+        if (toolName === 'search_web') {
+          const query = String(args.query ?? '').trim();
+          const result = await executeWebSearch({
+            config: ctx.webSearch.config,
+            credentials: ctx.webSearch.credentials,
+            commonOptions: ctx.webSearch.commonOptions,
+            args,
+            signal: ctx.signal,
+            fetchImpl: ctx.webSearch.fetchImpl,
+          });
+          const previewQuery = query.length > 44 ? `${query.slice(0, 44)}…` : query;
+          return {
+            isError: false,
+            summaryLabel:
+              result.items.length > 0
+                ? `联网搜索 "${previewQuery}"（${result.items.length} 条结果）`
+                : `联网搜索 "${previewQuery}"`,
+            outputText: formatSearchResultForModel(result),
+          };
+        }
+
+        const rawUrl = String(args.url ?? '').trim();
+        let displayHost = rawUrl;
+        try {
+          displayHost = new URL(rawUrl).hostname || rawUrl;
+        } catch {
+          // keep rawUrl
+        }
+        const scraped = await executeWebScrape({
+          config: ctx.webSearch.config,
+          credentials: ctx.webSearch.credentials,
+          commonOptions: ctx.webSearch.commonOptions,
+          args,
+          signal: ctx.signal,
+          fetchImpl: ctx.webSearch.fetchImpl,
+        });
+        return {
+          isError: false,
+          summaryLabel: `抓取网页 ${displayHost}`,
+          outputText: formatScrapedResultForModel(scraped),
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          summaryLabel: toolName === 'search_web' ? '联网搜索失败' : '抓取网页失败',
+          outputText: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
     if (!ctx.workspaceRoot) {
       return {
         isError: true,

@@ -6,6 +6,7 @@ import {
   FilePlus2,
   FileText,
   FolderOpen,
+  Globe,
   MessageSquare,
   Search,
   ShieldAlert,
@@ -31,6 +32,8 @@ const TOOL_META: Record<string, { label: string; icon: typeof Terminal }> = {
   read_file: { label: '读取文件', icon: FileText },
   list_dir: { label: '列出目录', icon: FolderOpen },
   grep_search: { label: '检索工作区', icon: Search },
+  search_web: { label: '联网搜索', icon: Globe },
+  scrape_web: { label: '抓取网页', icon: FileText },
 };
 
 const RISK_META: Record<ToolRiskLevel, { label: string; tone: 'neutral' | 'warn' | 'danger' }> = {

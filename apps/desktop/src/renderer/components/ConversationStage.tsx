@@ -3,6 +3,7 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   FilePenLine,
   FilePlus2,
   FileText,
@@ -31,6 +32,85 @@ import { HighlightedCode } from './HighlightedCode';
 import type { ChatTurn, CompactionBannerState, TraceStepItem } from '../data/seedData';
 import { formatTokensCompact } from '../utils/time';
 import { formatAttachmentSize } from '../utils/attachments';
+
+interface ParsedSearchPreview {
+  kind: 'search';
+  answer?: string;
+  items: Array<{
+    index?: number;
+    title: string;
+    url: string;
+    text?: string;
+    publishedDate?: string;
+  }>;
+}
+
+interface ParsedScrapePreview {
+  kind: 'scrape';
+  urls: Array<{
+    url: string;
+    content: string;
+    metadata?: { title?: string; description?: string; publishedDate?: string };
+  }>;
+}
+
+function parseWebToolDetail(
+  toolName: string | undefined,
+  detail: string | undefined
+): ParsedSearchPreview | ParsedScrapePreview | null {
+  if (!detail) return null;
+  const trimmed = detail.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (
+      (toolName === 'search_web' || (!toolName && Array.isArray(parsed.items))) &&
+      Array.isArray(parsed.items)
+    ) {
+      const items = parsed.items
+        .filter((it): it is Record<string, unknown> => typeof it === 'object' && it !== null)
+        .map((it, idx) => ({
+          index: typeof it.index === 'number' ? it.index : idx + 1,
+          title: typeof it.title === 'string' && it.title.trim() ? it.title : String(it.url ?? ''),
+          url: typeof it.url === 'string' ? it.url : '',
+          text: typeof it.text === 'string' ? it.text : undefined,
+          publishedDate: typeof it.publishedDate === 'string' ? it.publishedDate : undefined,
+        }));
+      return {
+        kind: 'search',
+        answer: typeof parsed.answer === 'string' && parsed.answer.trim() ? parsed.answer.trim() : undefined,
+        items,
+      };
+    }
+    if (
+      (toolName === 'scrape_web' || (!toolName && Array.isArray(parsed.urls))) &&
+      Array.isArray(parsed.urls)
+    ) {
+      const urls = parsed.urls
+        .filter((u): u is Record<string, unknown> => typeof u === 'object' && u !== null)
+        .map((u) => ({
+          url: typeof u.url === 'string' ? u.url : '',
+          content: typeof u.content === 'string' ? u.content : '',
+          metadata:
+            typeof u.metadata === 'object' && u.metadata !== null
+              ? (u.metadata as { title?: string; description?: string; publishedDate?: string })
+              : undefined,
+        }));
+      return { kind: 'scrape', urls };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function formatUrlHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./, '');
+  } catch {
+    return rawUrl;
+  }
+}
 
 function extractTraceExitNote(detail?: string, status?: TraceStepItem['status']): string | undefined {
   if (status !== 'error') return undefined;
@@ -75,6 +155,8 @@ function describeTraceStep(step: TraceStepItem): {
     else if (cleanLabel.startsWith('write_file') || cleanLabel.startsWith('写入 ')) toolName = 'write_file';
     else if (cleanLabel.startsWith('list_dir') || cleanLabel.startsWith('列出目录')) toolName = 'list_dir';
     else if (cleanLabel.startsWith('grep_search') || cleanLabel.startsWith('检索 ')) toolName = 'grep_search';
+    else if (cleanLabel.startsWith('search_web') || cleanLabel.startsWith('联网搜索')) toolName = 'search_web';
+    else if (cleanLabel.startsWith('scrape_web') || cleanLabel.startsWith('抓取网页')) toolName = 'scrape_web';
     else if (step.fullCommand || cleanLabel.startsWith('执行命令 ') || cleanLabel.startsWith('run_command')) {
       toolName = 'run_command';
     }
@@ -87,8 +169,8 @@ function describeTraceStep(step: TraceStepItem): {
       target = firstLine.length > 52 ? `${firstLine.slice(0, 52)}…` : firstLine;
     } else {
       const stripped = cleanLabel
-        .replace(/^(?:read_file|edit_file|write_file|list_dir|grep_search)\s*[·:]?\s*/, '')
-        .replace(/^(?:读取|编辑|写入|列出目录|检索)\s+/, '')
+        .replace(/^(?:read_file|edit_file|write_file|list_dir|grep_search|search_web|scrape_web)\s*[·:]?\s*/, '')
+        .replace(/^(?:读取|编辑|写入|列出目录|检索|联网搜索|抓取网页)\s+/, '')
         .trim();
       if (stripped && stripped !== cleanLabel) {
         target = stripped;
@@ -113,6 +195,10 @@ function describeTraceStep(step: TraceStepItem): {
       return { isReasoning: false, icon: FolderOpen, verb: `${runningPrefix}列出目录`, target: target || '.', targetAsPill: true, exitNote };
     case 'grep_search':
       return { isReasoning: false, icon: Search, verb: `${runningPrefix}检索`, target, targetAsPill: true, exitNote };
+    case 'search_web':
+      return { isReasoning: false, icon: Globe, verb: `${runningPrefix}联网搜索`, target, targetAsPill: true, exitNote };
+    case 'scrape_web':
+      return { isReasoning: false, icon: FileText, verb: `${runningPrefix}抓取网页`, target, targetAsPill: true, exitNote };
     case 'run_command':
       return { isReasoning: false, icon: Terminal, verb: step.status === 'running' ? '正在运行' : '运行', target, targetAsPill: false, exitNote };
     default:
@@ -169,6 +255,7 @@ export function ConversationStage() {
   const toggleTurnTrace = useAppStore((s) => s.toggleTurnTrace);
   const regenerateTurn = useAppStore((s) => s.regenerateTurn);
   const editTurnPrompt = useAppStore((s) => s.editTurnPrompt);
+  const requestOpenExternalLink = useAppStore((s) => s.requestOpenExternalLink);
   const showToast = useAppStore((s) => s.showToast);
 
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
@@ -911,15 +998,131 @@ export function ConversationStage() {
                                                 />
                                               </div>
                                             )}
-                                            {step.detail && (
-                                              <pre
-                                                className={`trace-tool-output mono${
-                                                  step.status === 'error' ? ' error' : ''
-                                                }`}
-                                              >
-                                                {step.detail}
-                                              </pre>
-                                            )}
+                                            {step.detail && (() => {
+                                              const webPreview =
+                                                step.status !== 'error'
+                                                  ? parseWebToolDetail(step.toolName, step.detail)
+                                                  : null;
+                                              if (webPreview?.kind === 'search') {
+                                                return (
+                                                  <div className="trace-web-preview">
+                                                    {webPreview.answer && (
+                                                      <div className="trace-web-answer">
+                                                        {webPreview.answer}
+                                                      </div>
+                                                    )}
+                                                    {webPreview.items.length > 0 && (
+                                                      <div className="trace-web-items">
+                                                        {webPreview.items.map((item, idx) => (
+                                                          <div
+                                                            key={`${item.url}-${idx}`}
+                                                            className="trace-web-item"
+                                                          >
+                                                            <div className="trace-web-item-head">
+                                                              {item.url ? (
+                                                                <button
+                                                                  type="button"
+                                                                  className="trace-web-item-title"
+                                                                  onClick={() =>
+                                                                    requestOpenExternalLink(
+                                                                      item.url,
+                                                                      item.title
+                                                                    )
+                                                                  }
+                                                                >
+                                                                  <span className="trace-web-item-idx mono">
+                                                                    {item.index ?? idx + 1}.
+                                                                  </span>
+                                                                  <span className="truncate">
+                                                                    {item.title}
+                                                                  </span>
+                                                                  <ExternalLink
+                                                                    size={11}
+                                                                    strokeWidth={1.6}
+                                                                    style={{ flexShrink: 0 }}
+                                                                  />
+                                                                </button>
+                                                              ) : (
+                                                                <span className="trace-web-item-title">
+                                                                  <span className="trace-web-item-idx mono">
+                                                                    {item.index ?? idx + 1}.
+                                                                  </span>
+                                                                  <span className="truncate">
+                                                                    {item.title}
+                                                                  </span>
+                                                                </span>
+                                                              )}
+                                                              <span className="trace-web-item-meta mono">
+                                                                {item.url ? formatUrlHost(item.url) : ''}
+                                                                {item.publishedDate
+                                                                  ? ` · ${item.publishedDate.slice(0, 10)}`
+                                                                  : ''}
+                                                              </span>
+                                                            </div>
+                                                            {item.text && (
+                                                              <div className="trace-web-item-snippet">
+                                                                {item.text}
+                                                              </div>
+                                                            )}
+                                                          </div>
+                                                        ))}
+                                                      </div>
+                                                    )}
+                                                  </div>
+                                                );
+                                              }
+                                              if (webPreview?.kind === 'scrape') {
+                                                return (
+                                                  <div className="trace-web-preview">
+                                                    {webPreview.urls.map((u, idx) => (
+                                                      <div
+                                                        key={`${u.url}-${idx}`}
+                                                        className="trace-web-scrape-block"
+                                                      >
+                                                        <div className="trace-web-item-head">
+                                                          <button
+                                                            type="button"
+                                                            className="trace-web-item-title"
+                                                            onClick={() =>
+                                                              requestOpenExternalLink(
+                                                                u.url,
+                                                                u.metadata?.title || u.url
+                                                              )
+                                                            }
+                                                          >
+                                                            <span className="truncate">
+                                                              {u.metadata?.title || u.url}
+                                                            </span>
+                                                            <ExternalLink
+                                                              size={11}
+                                                              strokeWidth={1.6}
+                                                              style={{ flexShrink: 0 }}
+                                                            />
+                                                          </button>
+                                                          <span className="trace-web-item-meta mono">
+                                                            {formatUrlHost(u.url)}
+                                                          </span>
+                                                        </div>
+                                                        {u.content && (
+                                                          <pre className="trace-web-scrape-content">
+                                                            {u.content}
+                                                          </pre>
+                                                        )}
+                                                      </div>
+                                                    ))}
+                                                  </div>
+                                                );
+                                              }
+                                              return (
+                                                <pre
+                                                  className={`trace-tool-output mono${
+                                                    step.status === 'error' ? ' error' : ''
+                                                  }`}
+                                                >
+                                                  {step.detail}
+                                                </pre>
+                                              );
+                                            })()}
                                             {step.filePills && step.filePills.length > 0 && (
                                               <div className="trace-tool-artifacts">
                                                 {step.filePills.map((pill) => (

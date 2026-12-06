@@ -8,6 +8,7 @@ import {
   type SandboxPolicyConfig,
   type ThinkingEffort,
 } from './models.js';
+import { DEFAULT_WEB_SEARCH_SETTINGS, type WebSearchSettings } from '../search/types.js';
 
 export type ThemeId = 'default' | 'warm' | 'xuan' | 'bamboo' | 'mist' | 'ink';
 export type ProseFontId = 'serif' | 'sans' | 'mono';
@@ -101,6 +102,7 @@ export interface UserSettings {
   approvalRules: ApprovalRule[];
   linkOpenPolicy: LinkOpenPolicy;
   trustedLinkDomains: string[];
+  webSearch: WebSearchSettings;
 }
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
@@ -122,4 +124,5 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   approvalRules: [],
   linkOpenPolicy: 'ask',
   trustedLinkDomains: [],
+  webSearch: DEFAULT_WEB_SEARCH_SETTINGS,
 };

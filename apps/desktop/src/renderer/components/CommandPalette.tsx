@@ -88,6 +88,16 @@ export function CommandPalette() {
           openSettings('providers');
         },
       },
+      {
+        id: 'act:search',
+        group: '快捷操作',
+        label: '配置联网搜索 API（Tavily / Exa / 博查 / SearXNG…）',
+        meta: '搜索',
+        onSelect: () => {
+          setOpen(false);
+          openSettings('search');
+        },
+      },
       ...(Object.keys(THEME_NAMES) as ThemeId[]).map((tid) => ({
         id: `theme:${tid}`,
         group: '快捷操作' as const,

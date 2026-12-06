@@ -9,6 +9,7 @@ import type {
   ProviderId,
   QuietAgentBridge,
   RunEvent,
+  SaveSearchProviderInput,
   StartRunInput,
   UserSettings,
   WorkspaceProject,
@@ -36,6 +37,14 @@ const bridge: Partial<QuietAgentBridge> = {
     ipcRenderer.invoke('models:remove', providerId, modelId),
   listModelsDevPresets: () => ipcRenderer.invoke('modelsDev:presets'),
   refreshModelsDevCatalog: () => ipcRenderer.invoke('modelsDev:refresh'),
+
+  listSearchProviders: () => ipcRenderer.invoke('searchProviders:list'),
+  saveSearchProvider: (input: SaveSearchProviderInput) =>
+    ipcRenderer.invoke('searchProviders:save', input),
+  deleteSearchProviderSecret: (providerId: string) =>
+    ipcRenderer.invoke('searchProviders:deleteSecret', providerId),
+  testSearchProvider: (providerId: string, query?: string) =>
+    ipcRenderer.invoke('searchProviders:test', providerId, query),
   onModelsCatalogUpdated: (
     listener: (payload: {
       fetchedAt?: string;

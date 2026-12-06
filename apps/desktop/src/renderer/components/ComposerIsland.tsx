@@ -22,6 +22,7 @@ import { useOfficeCaret } from '../hooks/useOfficeCaret';
 import { formatAttachmentSize, readFileAsAttachment } from '../utils/attachments';
 import { ModelSelector } from './ModelSelector';
 import { PermissionSelector } from './PermissionSelector';
+import { WebSearchSelector } from './WebSearchSelector';
 import { ContextHoverCard, ContextMeterTrigger } from './ContextMeter';
 
 interface ComposerIslandProps {
@@ -557,6 +558,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
             </button>
 
             <ModelSelector />
+            <WebSearchSelector />
           </div>
 
           <div className="composer-toolbar-right">

@@ -19,6 +19,15 @@ import type {
 } from './models.js';
 import type { ProviderConnectionTestResult } from '../providers/adapter.js';
 import type { ModelsDevProviderPreset } from '../providers/models-dev.js';
+import type { SearchProviderConfig, SearchTestResult } from '../search/types.js';
+
+export type SaveSearchProviderInput = Omit<
+  SearchProviderConfig,
+  'hasStoredSecret' | 'hasStoredPassword'
+> & {
+  apiKey?: string;
+  password?: string;
+};
 
 export interface StartRunInput {
   conversationId: string;
@@ -29,6 +38,7 @@ export interface StartRunInput {
   thinkingEffort: ThinkingEffort | null;
   permissionPreset: PermissionPresetId;
   agentMode: AgentMode;
+  webSearchEnabled?: boolean;
 }
 
 export interface StartRunResult {
@@ -89,6 +99,12 @@ export interface QuietAgentBridge {
       presets: ModelsDevProviderPreset[];
     }) => void
   ): () => void;
+
+  // Web Search API providers (keys encrypted via OS keychain in Electron main)
+  listSearchProviders(): Promise<SearchProviderConfig[]>;
+  saveSearchProvider(input: SaveSearchProviderInput): Promise<SearchProviderConfig>;
+  deleteSearchProviderSecret(providerId: string): Promise<SearchProviderConfig | null>;
+  testSearchProvider(providerId: string, query?: string): Promise<SearchTestResult>;
 
   // Workspaces & Conversations
   listProjects(): Promise<WorkspaceProject[]>;

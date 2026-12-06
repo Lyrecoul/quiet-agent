@@ -1,9 +1,37 @@
 import { useEffect, type RefObject } from 'react';
 
+function hasScrollableDescendantForDelta(
+  target: EventTarget | null,
+  boundary: HTMLElement,
+  deltaY: number
+): boolean {
+  let node: HTMLElement | null =
+    target instanceof HTMLElement
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+
+  while (node && node !== boundary) {
+    if (node.scrollHeight > node.clientHeight + 1) {
+      const oy = window.getComputedStyle(node).overflowY;
+      if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
+        const atTop = node.scrollTop <= 0;
+        const atBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
+        if ((deltaY < 0 && !atTop) || (deltaY > 0 && !atBottom)) {
+          return true;
+        }
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
 /**
  * Attaches frame-rate-independent inertial wheel smoothing (1 - exp(-13 * dt))
  * and hover/scroll scrollbar visibility class (`is-scrolling`), while yielding
- * precision trackpad gestures back to OS native momentum.
+ * precision trackpad gestures and nested scrollable panels back to native scroll.
  */
 export function useSmoothWheelScroll(
   elRef: RefObject<HTMLElement | null>,
@@ -77,6 +105,10 @@ export function useSmoothWheelScroll(
 
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (e.deltaY !== 0 && hasScrollableDescendantForDelta(e.target, el, e.deltaY)) {
+        cancel();
+        return;
+      }
       const maxScroll = el.scrollHeight - el.clientHeight;
       if (maxScroll <= 0) return;
 

@@ -7,6 +7,8 @@ import type { RunEvent } from '../protocol/events.js';
 import type { ConversationItem } from '../protocol/items.js';
 import type { ProviderAdapter, ProviderStreamRequest } from '../providers/adapter.js';
 import { PendingApprovalRegistry, runAgentLoop } from './agent-loop.js';
+import { buildWebSearchTools } from '../search/providers.js';
+import { DEFAULT_BUILTIN_SEARCH_PROVIDERS, DEFAULT_SEARCH_COMMON_OPTIONS } from '../search/types.js';
 
 /** Two-step synthetic adapter: step 0 requests a configurable tool call; step 1 summarizes tool result. */
 class ConfigurableToolAdapter implements ProviderAdapter {
@@ -469,5 +471,64 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
     expect(allWrapText).not.toContain('DSML');
     const last = events[events.length - 1];
     expect(last?.type === 'run.completed' && last.finishReason === 'tool_limit').toBe(true);
+  });
+
+  it('executes search_web end-to-end in Chat Mode (no workspaceRoot) and feeds results to the model', async () => {
+    const adapter = new ConfigurableToolAdapter([
+      {
+        callId: 'call_web_1',
+        toolName: 'search_web',
+        argsJson: '{"query":"Quiet Agent"}',
+      },
+    ]);
+    const approvalGate = new PendingApprovalRegistry();
+    const tavilyConfig = {
+      ...DEFAULT_BUILTIN_SEARCH_PROVIDERS.find((p) => p.type === 'tavily')!,
+      hasStoredSecret: true,
+    };
+    const webTools = buildWebSearchTools(tavilyConfig, DEFAULT_SEARCH_COMMON_OPTIONS);
+
+    const events: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_web_1',
+      conversationId: 'c_web',
+      turnId: 't_web',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'default',
+      workspaceRoot: undefined,
+      tools: webTools,
+      webSearch: {
+        config: tavilyConfig,
+        credentials: { apiKey: 'tvly-demo' },
+        commonOptions: DEFAULT_SEARCH_COMMON_OPTIONS,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              answer: 'Quiet Agent is a local-first desktop harness.',
+              results: [{ title: 'Quiet Agent', url: 'https://example.com', content: 'Paper editorial UI' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )) as typeof fetch,
+      },
+      approvalGate,
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+    }
+
+    const completedTool = events.find((e) => e.type === 'tool_call.completed');
+    expect(completedTool).toBeDefined();
+    expect(completedTool?.type === 'tool_call.completed' && completedTool.summaryLabel).toContain('联网搜索');
+    const finalText = events
+      .filter((e): e is Extract<RunEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+      .map((e) => e.delta)
+      .join('');
+    expect(finalText).toContain('Quiet Agent is a local-first desktop harness.');
   });
 });
