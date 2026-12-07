@@ -21,6 +21,15 @@ import type {
 import type { ProviderConnectionTestResult } from '../providers/adapter.js';
 import type { ModelsDevProviderPreset } from '../providers/models-dev.js';
 import type { SearchProviderConfig, SearchTestResult } from '../search/types.js';
+import type {
+  InstallSkillInput,
+  SkillInstallResult,
+  SkillRecord,
+  SkillRemoveResult,
+  SkillUpdateAllResult,
+  SkillUpdateResult,
+  SkillUserState,
+} from '../skills/types.js';
 
 export type SaveSearchProviderInput = Omit<
   SearchProviderConfig,
@@ -40,6 +49,8 @@ export interface StartRunInput {
   permissionPreset: PermissionPresetId;
   agentMode: AgentMode;
   webSearchEnabled?: boolean;
+  /** Optional explicitly activated skill slugs for this turn (in addition to `/<slug>` in prompt). */
+  activeSkillSlugs?: string[];
 }
 
 export interface StartRunResult {
@@ -147,6 +158,20 @@ export interface QuietAgentBridge {
   saveSearchProvider(input: SaveSearchProviderInput): Promise<SearchProviderConfig>;
   deleteSearchProviderSecret(providerId: string): Promise<SearchProviderConfig | null>;
   testSearchProvider(providerId: string, query?: string): Promise<SearchTestResult>;
+
+  // Agent Skills (managed local + workspace-discovered SKILL.md)
+  listSkills(projectId?: string): Promise<SkillRecord[]>;
+  installSkill(input: InstallSkillInput): Promise<SkillInstallResult>;
+  updateSkill(skillId: string): Promise<SkillUpdateResult>;
+  updateAllSkills(): Promise<SkillUpdateAllResult>;
+  setSkillConfig(
+    skillId: string,
+    patch: Partial<SkillUserState>,
+    projectId?: string
+  ): Promise<SkillRecord | null>;
+  saveSkillMarkdown(skillId: string, rawMarkdown: string): Promise<SkillInstallResult>;
+  removeSkill(skillId: string): Promise<SkillRemoveResult>;
+  pickSkillSource(mode: 'directory' | 'file'): Promise<string | null>;
 
   // Workspaces & Conversations
   listProjects(): Promise<WorkspaceProject[]>;

@@ -41,6 +41,7 @@ import { detectSandboxCapabilities } from '../sandbox/sandbox.js';
 import {
   LocalWorkspaceToolExecutor,
   type DocumentExecutionContext,
+  type SkillExecutionContext,
   type WebSearchExecutionContext,
 } from '../tools/executor.js';
 import { MVP_WORKSPACE_TOOLS, type LocalToolDefinition, type ToolRiskLevel } from '../tools/types.js';
@@ -110,6 +111,7 @@ export interface AgentLoopParams {
   workspaceRoot?: string;
   webSearch?: WebSearchExecutionContext;
   documents?: DocumentExecutionContext;
+  skills?: SkillExecutionContext;
   tools?: LocalToolDefinition[];
   executor?: LocalWorkspaceToolExecutor;
   approvalGate: ApprovalGate;
@@ -132,6 +134,10 @@ export interface AgentLoopParams {
 }
 
 function formatApprovalTarget(toolName: string, args: Record<string, unknown>): string {
+  if (toolName === 'use_skill') {
+    const filePart = typeof args.file === 'string' && args.file.trim() ? ` · ${args.file.trim()}` : '';
+    return `use_skill · ${String(args.slug ?? '')}${filePart}`;
+  }
   if (toolName === 'run_command') return String(args.command ?? '');
   if (toolName === 'search_web') return `search_web · ${String(args.query ?? '')}`;
   if (toolName === 'scrape_web') return `scrape_web · ${String(args.url ?? '')}`;
@@ -198,6 +204,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     workspaceRoot,
     webSearch,
     documents,
+    skills,
     approvalGate,
     sandboxPolicy,
     decisionModelConfig,
@@ -685,6 +692,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         bypassSandbox,
         webSearch,
         documents,
+        skills,
       });
       const durationMs = Date.now() - startedAt;
 

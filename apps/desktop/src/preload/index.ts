@@ -7,6 +7,7 @@ import type {
   ConversationTitleSource,
   ConversationTitleUpdatedPayload,
   GenerateConversationTitleOptions,
+  InstallSkillInput,
   ModelDefinition,
   ModelsDevProviderPreset,
   ParseDocumentInput,
@@ -15,6 +16,7 @@ import type {
   QuietAgentBridge,
   RunEvent,
   SaveSearchProviderInput,
+  SkillUserState,
   StartRunInput,
   UserSettings,
   WorkspaceProject,
@@ -50,6 +52,17 @@ const bridge: Partial<QuietAgentBridge> = {
     ipcRenderer.invoke('searchProviders:deleteSecret', providerId),
   testSearchProvider: (providerId: string, query?: string) =>
     ipcRenderer.invoke('searchProviders:test', providerId, query),
+
+  listSkills: (projectId?: string) => ipcRenderer.invoke('skills:list', projectId),
+  installSkill: (input: InstallSkillInput) => ipcRenderer.invoke('skills:install', input),
+  updateSkill: (skillId: string) => ipcRenderer.invoke('skills:update', skillId),
+  updateAllSkills: () => ipcRenderer.invoke('skills:updateAll'),
+  setSkillConfig: (skillId: string, patch: Partial<SkillUserState>, projectId?: string) =>
+    ipcRenderer.invoke('skills:setConfig', skillId, patch, projectId),
+  saveSkillMarkdown: (skillId: string, rawMarkdown: string) =>
+    ipcRenderer.invoke('skills:saveMarkdown', skillId, rawMarkdown),
+  removeSkill: (skillId: string) => ipcRenderer.invoke('skills:remove', skillId),
+  pickSkillSource: (mode: 'directory' | 'file') => ipcRenderer.invoke('skills:pickSource', mode),
   onModelsCatalogUpdated: (
     listener: (payload: {
       fetchedAt?: string;

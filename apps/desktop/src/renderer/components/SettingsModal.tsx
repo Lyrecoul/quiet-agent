@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
@@ -46,6 +47,7 @@ import { QuietSelect, type QuietSelectOption } from './QuietSelect';
 import { ProviderBrandIcon } from './icons/BrandAndProviderIcons';
 import { SearchSettingsTab } from './SearchSettingsTab';
 import { PromptsSettingsTab } from './PromptsSettingsTab';
+import { SkillsSettingsTab } from './SkillsSettingsTab';
 
 const PAPER_SWATCHES: {
   id: ThemeId;
@@ -298,7 +300,9 @@ export function SettingsModal() {
           ? '联网搜索'
           : settingsTab === 'prompts'
             ? '系统提示词管理'
-            : '模型提供方';
+            : settingsTab === 'skills'
+              ? 'Skills 技能管理'
+              : '模型提供方';
 
   const handleSaveProvider = async () => {
     if (!activeProvider) return;
@@ -457,6 +461,14 @@ export function SettingsModal() {
             <ScrollText size={15} strokeWidth={1.5} />
             提示词管理
           </button>
+          <button
+            type="button"
+            className={`nav-item${settingsTab === 'skills' ? ' active' : ''}`}
+            onClick={() => setSettingsTab('skills')}
+          >
+            <BookOpen size={15} strokeWidth={1.5} />
+            Skills 技能
+          </button>
         </nav>
 
         <div className="settings-content">
@@ -495,7 +507,7 @@ export function SettingsModal() {
           </div>
 
           <div
-            className={`settings-body${settingsTab === 'providers' || settingsTab === 'search' || settingsTab === 'prompts' ? ' providers-body' : ''}`}
+            className={`settings-body${settingsTab === 'providers' || settingsTab === 'search' || settingsTab === 'prompts' || settingsTab === 'skills' ? ' providers-body' : ''}`}
             ref={bodyRef}
           >
             {settingsTab === 'appearance' && (
@@ -1631,6 +1643,8 @@ export function SettingsModal() {
             {settingsTab === 'search' && <SearchSettingsTab settingsOpen={settingsOpen} />}
 
             {settingsTab === 'prompts' && <PromptsSettingsTab settingsOpen={settingsOpen} />}
+
+            {settingsTab === 'skills' && <SkillsSettingsTab settingsOpen={settingsOpen} />}
           </div>
         </div>
       </div>

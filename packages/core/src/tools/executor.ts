@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import type { LocalDocumentStore } from '../documents/service.js';
+import type { LocalSkillsManager } from '../skills/manager.js';
 import type { ArtifactDoc } from '../protocol/domain.js';
 import type { ToolResultImage } from '../protocol/items.js';
 import type { SandboxBackend, SandboxCapabilities, SandboxPolicyConfig } from '../protocol/models.js';
@@ -43,6 +44,11 @@ export interface DocumentExecutionContext {
   supportsVision: boolean;
 }
 
+export interface SkillExecutionContext {
+  manager: LocalSkillsManager;
+  workspaceRoot?: string;
+}
+
 export interface ToolExecutionContext {
   workspaceRoot?: string;
   conversationId: string;
@@ -52,6 +58,7 @@ export interface ToolExecutionContext {
   bypassSandbox?: boolean;
   webSearch?: WebSearchExecutionContext;
   documents?: DocumentExecutionContext;
+  skills?: SkillExecutionContext;
 }
 
 export interface ToolExecutionOutput {
@@ -267,6 +274,23 @@ export class LocalWorkspaceToolExecutor {
     args: Record<string, unknown>,
     ctx: ToolExecutionContext
   ): Promise<ToolExecutionOutput> {
+    if (toolName === 'use_skill') {
+      if (!ctx.skills) {
+        return {
+          isError: true,
+          summaryLabel: 'Skill 服务不可用',
+          outputText: '当前运行环境未挂载本地 Skills 管理器。',
+        };
+      }
+      const slug = String(args.slug ?? args.name ?? '').trim();
+      const file = typeof args.file === 'string' && args.file.trim() ? args.file.trim() : undefined;
+      return ctx.skills.manager.readSkillForTool({
+        slug,
+        file,
+        workspaceRoot: ctx.skills.workspaceRoot ?? ctx.workspaceRoot,
+      });
+    }
+
     if (toolName === 'read_attachment_pages' || toolName === 'search_attachment_document') {
       if (!ctx.documents) {
         return {

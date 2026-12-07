@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import {
   buildContextUsageSnapshot,
+  buildSkillsPromptSection,
   buildWebSearchTools,
   collectConversationDocumentIds,
   compactConversationHistory,
@@ -14,17 +15,20 @@ import {
   detectSandboxCapabilities,
   DOCUMENT_ATTACHMENT_TOOLS,
   DocumentValidationError,
+  extractLeadingSkillInvocations,
   fetchModelsDevCatalog,
   generateConversationTitle,
   isSearchProviderReady,
   listWorkspaceFiles,
   LocalDocumentStore,
+  LocalSkillsManager,
   MVP_WORKSPACE_TOOLS,
   PendingApprovalRegistry,
   ProviderRegistry,
   resolveSystemPrompt,
   runAgentLoop,
   shouldAutoGenerateTitle,
+  SKILL_TOOLS,
   testSearchProvider,
   type AgentMode,
   type ApprovalDecision,
@@ -38,6 +42,7 @@ import {
   type DecisionModelTarget,
   type GenerateConversationTitleOptions,
   type GenerateConversationTitleResult,
+  type InstallSkillInput,
   type LocalToolDefinition,
   type ModelDefinition,
   type ModelsDevRefreshResult,
@@ -47,6 +52,8 @@ import {
   type ProviderId,
   type RunEvent,
   type SaveSearchProviderInput,
+  type SkillRecord,
+  type SkillUserState,
   type StartRunInput,
   type UserSettings,
   type WebSearchExecutionContext,
@@ -99,9 +106,16 @@ function resolveActiveWebSearch(
 function resolveAgentModeConfig(
   mode: AgentMode | undefined,
   settings: UserSettings,
-  webSearch?: ResolvedWebSearchRuntime,
-  hasAttachedDocuments = false
+  options?: {
+    webSearch?: ResolvedWebSearchRuntime;
+    hasAttachedDocuments?: boolean;
+    skills?: readonly SkillRecord[];
+    invokedSkillSlugs?: readonly string[];
+  }
 ): ResolvedAgentModeConfig {
+  const webSearch = options?.webSearch;
+  const hasAttachedDocuments = Boolean(options?.hasAttachedDocuments);
+  const enabledSkills = (options?.skills ?? []).filter((s) => s.enabled);
   const hasWebSearch = Boolean(webSearch && webSearch.tools.length > 0);
   const hasScrape = Boolean(webSearch?.tools.some((t) => t.name === 'scrape_web'));
   const webSearchGuidance = hasWebSearch
@@ -110,16 +124,21 @@ function resolveAgentModeConfig(
   const docGuidance = hasAttachedDocuments
     ? 'The conversation includes locally parsed document attachments (PDF/DOCX/PPTX/XLSX). For large or multi-page documents in paged mode, use `search_attachment_document` to locate relevant pages and `read_attachment_pages` to read only the needed page ranges on demand. For pages flagged with complex layout (images, math formulas, scanned pages, diagrams), prefer `mode="auto"` or `mode="vision"` (up to 3 pages per call) when visual inspection is needed.'
     : undefined;
+  const skillsSection = buildSkillsPromptSection({
+    skills: enabledSkills,
+    explicitlyInvokedSlugs: options?.invokedSkillSlugs,
+  });
 
   const extraTools: LocalToolDefinition[] = [
     ...(hasWebSearch ? webSearch!.tools : []),
     ...(hasAttachedDocuments ? DOCUMENT_ATTACHMENT_TOOLS : []),
+    ...(enabledSkills.length > 0 ? SKILL_TOOLS : []),
   ];
 
   const systemPrompt = composeAgentSystemPrompt({
     mode,
     settings: settings.systemPrompts,
-    dynamicSections: [webSearchGuidance, docGuidance],
+    dynamicSections: [webSearchGuidance, docGuidance, skillsSection],
   });
 
   if (mode === 'task') {
@@ -144,6 +163,12 @@ const activeTitleJobs = new Map<string, AbortController>();
 const titleVersionByConv = new Map<string, number>();
 let storage: LocalHarnessStorage;
 let documentStore: LocalDocumentStore;
+let skillsManager: LocalSkillsManager;
+
+function resolveProjectRootById(projectId?: string): string | undefined {
+  if (!projectId) return storage.listProjects()[0]?.rootPath;
+  return storage.listProjects().find((p) => p.id === projectId)?.rootPath;
+}
 
 function estimateOffscreenHtmlHeight(html: string): number {
   const imgCount = (html.match(/<img\b/gi) ?? []).length;
@@ -657,6 +682,39 @@ function registerIpcHandlers(): void {
     return res;
   });
 
+  ipcMain.handle('skills:list', (_e, projectId?: string) =>
+    skillsManager.listSkills(resolveProjectRootById(projectId))
+  );
+  ipcMain.handle('skills:install', (_e, input: InstallSkillInput) =>
+    skillsManager.installSkill(input)
+  );
+  ipcMain.handle('skills:update', (_e, skillId: string) =>
+    skillsManager.updateSkill(skillId)
+  );
+  ipcMain.handle('skills:updateAll', () => skillsManager.updateAllSkills());
+  ipcMain.handle(
+    'skills:setConfig',
+    (_e, skillId: string, patch: Partial<SkillUserState>, projectId?: string) =>
+      skillsManager.setSkillConfig(skillId, patch, resolveProjectRootById(projectId))
+  );
+  ipcMain.handle('skills:saveMarkdown', (_e, skillId: string, rawMarkdown: string) =>
+    skillsManager.saveSkillMarkdown(skillId, rawMarkdown)
+  );
+  ipcMain.handle('skills:remove', (_e, skillId: string) =>
+    skillsManager.removeSkill(skillId)
+  );
+  ipcMain.handle('skills:pickSource', async (_e, mode: 'directory' | 'file') => {
+    const res = await dialog.showOpenDialog(
+      mode === 'directory'
+        ? { properties: ['openDirectory'] }
+        : {
+            properties: ['openFile'],
+            filters: [{ name: 'Skill Markdown', extensions: ['md', 'markdown'] }],
+          }
+    );
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+
   ipcMain.handle('projects:list', () => storage.listProjects());
   ipcMain.handle('projects:create', (_e, input: { name: string; rootPath?: string }) =>
     storage.createProject(input)
@@ -732,8 +790,16 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('context:usage', (_e, conversationId: string, requestedModelId?: string) => {
     const settings = storage.getSettings();
+    const conv = conversationId
+      ? storage.listConversations().find((c) => c.id === conversationId)
+      : undefined;
+    const workspaceRoot = resolveProjectRootById(conv?.projectId);
     const webSearchRuntime = resolveActiveWebSearch(settings);
-    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, webSearchRuntime);
+    const skills = skillsManager.listSkills(workspaceRoot);
+    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, {
+      webSearch: webSearchRuntime,
+      skills,
+    });
     const allModels = storage.listModels();
     const targetModelId = requestedModelId ?? settings.activeModelId;
     const model =
@@ -752,8 +818,14 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('context:compact', async (_e, conversationId: string): Promise<CompactContextResult> => {
     const settings = storage.getSettings();
+    const conv = storage.listConversations().find((c) => c.id === conversationId);
+    const workspaceRoot = resolveProjectRootById(conv?.projectId);
     const webSearchRuntime = resolveActiveWebSearch(settings);
-    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, webSearchRuntime);
+    const skills = skillsManager.listSkills(workspaceRoot);
+    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, {
+      webSearch: webSearchRuntime,
+      skills,
+    });
     const allModels = storage.listModels();
     const model =
       allModels.find((m) => m.id === settings.activeModelId) ??
@@ -982,12 +1054,18 @@ function registerIpcHandlers(): void {
 
         const webSearchRuntime = resolveActiveWebSearch(settings, input.webSearchEnabled);
         const attachedDocIds = collectConversationDocumentIds(initialHistory);
-        const modeCfg = resolveAgentModeConfig(
-          input.agentMode,
-          settings,
-          webSearchRuntime,
-          attachedDocIds.length > 0
+        const availableSkills = skillsManager.listSkills(project?.rootPath);
+        const enabledSlugs = availableSkills.filter((s) => s.enabled).map((s) => s.slug);
+        const parsedInvocations = extractLeadingSkillInvocations(input.prompt, enabledSlugs);
+        const invokedSkillSlugs = Array.from(
+          new Set([...(input.activeSkillSlugs ?? []), ...parsedInvocations.slugs])
         );
+        const modeCfg = resolveAgentModeConfig(input.agentMode, settings, {
+          webSearch: webSearchRuntime,
+          hasAttachedDocuments: attachedDocIds.length > 0,
+          skills: availableSkills,
+          invokedSkillSlugs,
+        });
 
         let runCompletedCleanly = false;
         for await (const ev of runAgentLoop({
@@ -1012,6 +1090,13 @@ function registerIpcHandlers(): void {
                   store: documentStore,
                   allowedDocIds: attachedDocIds,
                   supportsVision: model.capabilities.vision,
+                }
+              : undefined,
+          skills:
+            availableSkills.some((s) => s.enabled)
+              ? {
+                  manager: skillsManager,
+                  workspaceRoot: project?.rootPath,
                 }
               : undefined,
           tools: modeCfg.tools,
@@ -1084,6 +1169,10 @@ app.whenReady().then(() => {
     join(app.getPath('userData'), 'quiet-agent-data', 'documents'),
     { htmlRenderer: renderHtmlPageOffscreen }
   );
+  skillsManager = new LocalSkillsManager({
+    managedDir: join(app.getPath('userData'), 'quiet-agent-data', 'skills'),
+    statePath: join(app.getPath('userData'), 'quiet-agent-data', 'skills-state.json'),
+  });
   registerIpcHandlers();
   createWindow();
 

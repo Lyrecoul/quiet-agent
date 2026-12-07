@@ -124,6 +124,16 @@ export function CommandPalette() {
           openSettings('prompts');
         },
       },
+      {
+        id: 'act:skills',
+        group: '快捷操作',
+        label: '管理 Agent Skills（安装、更新、编辑与调用技能）',
+        meta: 'Skills',
+        onSelect: () => {
+          setOpen(false);
+          openSettings('skills');
+        },
+      },
       ...(Object.keys(THEME_NAMES) as ThemeId[]).map((tid) => ({
         id: `theme:${tid}`,
         group: '快捷操作' as const,

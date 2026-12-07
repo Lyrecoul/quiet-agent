@@ -48,8 +48,15 @@ import {
   type SearchProviderConfig,
   type SearchProviderOptions,
   type SearchTestResult,
+  type SkillInstallResult,
+  type SkillRecord,
+  type SkillRemoveResult,
+  type SkillUpdateAllResult,
+  type SkillUpdateResult,
+  type SkillUserState,
   type SystemPromptSettings,
   type SystemPromptSlotId,
+  type InstallSkillInput,
   type ThemeId,
   type ThinkingEffort,
   type TitleGenerationConfig,
@@ -77,7 +84,7 @@ export type ActivePopover =
   | 'context'
   | 'more';
 
-export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search' | 'prompts';
+export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search' | 'prompts' | 'skills';
 
 export interface ContextMenuState {
   open: boolean;
@@ -184,6 +191,7 @@ interface AppState {
   models: ModelDefinition[];
   providers: ProviderConfig[];
   searchProviders: SearchProviderConfig[];
+  skills: SkillRecord[];
   modelsDevPresets: ModelsDevProviderPreset[];
   modelsDevFetchedAt: string | null;
   attachments: AttachmentItem[];
@@ -323,6 +331,16 @@ interface AppState {
   deleteSearchProviderSecret: (providerId: string) => Promise<void>;
   testSearchProvider: (providerId: string, query?: string) => Promise<SearchTestResult>;
 
+  refreshSkills: (projectId?: string) => Promise<SkillRecord[]>;
+  installSkill: (input: InstallSkillInput) => Promise<SkillInstallResult>;
+  updateSkill: (skillId: string) => Promise<SkillUpdateResult>;
+  updateAllSkills: () => Promise<SkillUpdateAllResult>;
+  setSkillConfig: (skillId: string, patch: Partial<SkillUserState>) => Promise<void>;
+  saveSkillMarkdown: (skillId: string, rawMarkdown: string) => Promise<SkillInstallResult>;
+  removeSkill: (skillId: string) => Promise<SkillRemoveResult>;
+  pickSkillSource: (mode: 'directory' | 'file') => Promise<string | null>;
+  insertSkillIntoComposer: (slug: string) => void;
+
   setDraft: (text: string) => void;
   addAttachment: (att: AttachmentItem) => void;
   ingestAttachmentFiles: (files: FileList | File[] | null) => Promise<number>;
@@ -380,6 +398,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   models: DEFAULT_MODEL_CATALOG,
   providers: INITIAL_PROVIDERS,
   searchProviders: DEFAULT_BUILTIN_SEARCH_PROVIDERS,
+  skills: [],
   modelsDevPresets: CURATED_PROVIDER_PRESETS,
   modelsDevFetchedAt: null,
   attachments: [],
@@ -428,6 +447,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         projects,
         conversations,
         sandboxCaps,
+        skills,
       ] = await Promise.all([
         bridge.getSettings?.(),
         bridge.listProviders?.(),
@@ -437,6 +457,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         bridge.listProjects?.(),
         bridge.listConversations?.(),
         bridge.getSandboxCapabilities?.(),
+        bridge.listSkills?.(get().activeProjectId),
       ]);
       set((s) => {
         const baseModels = remoteModels && remoteModels.length > 0 ? remoteModels : s.models;
@@ -513,6 +534,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             providers && providers.length > 0 ? providers.filter((p) => p.protocol !== 'fixture') : s.providers,
           searchProviders:
             searchProviders && searchProviders.length > 0 ? searchProviders : s.searchProviders,
+          skills: Array.isArray(skills) ? skills : s.skills,
           modelsDevPresets:
             presetsPayload?.presets && presetsPayload.presets.length > 0
               ? presetsPayload.presets
@@ -783,6 +805,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   selectProject: (projectId) => {
     const s = get();
+    void s.refreshSkills(projectId);
     const firstConv = s.conversations.find((c) => c.projectId === projectId && !c.archived);
     if (firstConv) {
       get().selectConversation(firstConv.id);
@@ -1734,6 +1757,104 @@ export const useAppStore = create<AppState>((set, get) => ({
       }));
     }
     return res;
+  },
+
+  refreshSkills: async (projectId) => {
+    const targetProj = projectId ?? get().activeProjectId;
+    if (!window.quietAgent?.listSkills) {
+      return get().skills;
+    }
+    const list = await window.quietAgent.listSkills(targetProj);
+    set({ skills: list });
+    return list;
+  },
+
+  installSkill: async (input) => {
+    if (!window.quietAgent?.installSkill) {
+      return { ok: false, message: '请在桌面端环境中安装本地或远程 Skill' };
+    }
+    const res = await window.quietAgent.installSkill(input);
+    if (res.ok) {
+      await get().refreshSkills();
+    }
+    return res;
+  },
+
+  updateSkill: async (skillId) => {
+    if (!window.quietAgent?.updateSkill) {
+      return {
+        skillId,
+        slug: skillId,
+        status: 'error',
+        message: '请在桌面端环境中更新 Skill',
+      };
+    }
+    const res = await window.quietAgent.updateSkill(skillId);
+    if (res.status === 'updated') {
+      await get().refreshSkills();
+    }
+    return res;
+  },
+
+  updateAllSkills: async () => {
+    if (!window.quietAgent?.updateAllSkills) {
+      return { results: [], updatedCount: 0, checkedCount: 0 };
+    }
+    const res = await window.quietAgent.updateAllSkills();
+    await get().refreshSkills();
+    return res;
+  },
+
+  setSkillConfig: async (skillId, patch) => {
+    set((s) => ({
+      skills: s.skills.map((sk) =>
+        sk.id === skillId
+          ? {
+              ...sk,
+              enabled: patch.enabled ?? sk.enabled,
+              activationMode: patch.activationMode ?? sk.activationMode,
+            }
+          : sk
+      ),
+    }));
+    if (window.quietAgent?.setSkillConfig) {
+      await window.quietAgent.setSkillConfig(skillId, patch, get().activeProjectId);
+      await get().refreshSkills();
+    }
+  },
+
+  saveSkillMarkdown: async (skillId, rawMarkdown) => {
+    if (!window.quietAgent?.saveSkillMarkdown) {
+      return { ok: false, message: '请在桌面端环境中保存 Skill 文件' };
+    }
+    const res = await window.quietAgent.saveSkillMarkdown(skillId, rawMarkdown);
+    if (res.ok) {
+      await get().refreshSkills();
+    }
+    return res;
+  },
+
+  removeSkill: async (skillId) => {
+    if (!window.quietAgent?.removeSkill) {
+      return { ok: false, message: '请在桌面端环境中卸载 Skill' };
+    }
+    const res = await window.quietAgent.removeSkill(skillId);
+    if (res.ok) {
+      await get().refreshSkills();
+    }
+    return res;
+  },
+
+  pickSkillSource: async (mode) => {
+    if (!window.quietAgent?.pickSkillSource) return null;
+    return window.quietAgent.pickSkillSource(mode);
+  },
+
+  insertSkillIntoComposer: (slug) => {
+    const current = get().draft.trimStart();
+    const prefix = `/${slug} `;
+    const nextDraft = current.startsWith(prefix) ? current : `${prefix}${current}`;
+    set({ draft: nextDraft, settingsOpen: false });
   },
 
   setDraft: (draft) => set({ draft }),

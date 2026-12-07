@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
   Bot,
   FileCode2,
   GitBranch,
@@ -72,6 +73,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   const setShowEnvBar = useAppStore((s) => s.setShowEnvBar);
   const openSettings = useAppStore((s) => s.openSettings);
   const projects = useAppStore((s) => s.projects);
+  const skills = useAppStore((s) => s.skills);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
   const activeConvId = useAppStore((s) => s.activeConvId);
   const runningId = useAppStore((s) => s.runningId);
@@ -162,18 +164,44 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
     };
   }, [suggestTrigger?.kind, suggestTrigger?.query, activeProjectId]);
 
+  const enabledSkills = useMemo(() => skills.filter((sk) => sk.enabled), [skills]);
+
   const suggestItems = useMemo(() => {
     if (!suggestTrigger) return [];
     if (suggestTrigger.kind === 'slash') {
-      return SLASH_COMMANDS.filter(
-        (c) => c.cmd.slice(1).includes(suggestTrigger.query) || c.desc.includes(suggestTrigger.query)
-      ).map((c) => ({ key: c.cmd, title: c.label, meta: c.desc, kind: 'slash' as const }));
+      const q = suggestTrigger.query;
+      const builtinMatches = SLASH_COMMANDS.filter(
+        (c) => c.cmd.slice(1).includes(q) || c.desc.toLowerCase().includes(q)
+      ).map((c) => ({
+        key: c.cmd,
+        title: c.label,
+        meta: c.desc,
+        kind: 'slash' as const,
+        isSkill: false,
+      }));
+      const skillMatches = enabledSkills
+        .filter(
+          (sk) =>
+            !q ||
+            sk.slug.toLowerCase().includes(q) ||
+            sk.name.toLowerCase().includes(q) ||
+            sk.description.toLowerCase().includes(q)
+        )
+        .slice(0, 8)
+        .map((sk) => ({
+          key: `/${sk.slug}`,
+          title: `/${sk.slug}`,
+          meta: `${sk.name} · ${sk.description}`,
+          kind: 'slash' as const,
+          isSkill: true,
+        }));
+      return [...builtinMatches, ...skillMatches];
     }
     return workspaceFiles
       .filter((f) => !suggestTrigger.query || f.toLowerCase().includes(suggestTrigger.query))
       .slice(0, 8)
-      .map((f) => ({ key: f, title: f, meta: '工作区文件', kind: 'mention' as const }));
-  }, [suggestTrigger, workspaceFiles]);
+      .map((f) => ({ key: f, title: f, meta: '工作区文件', kind: 'mention' as const, isSkill: false }));
+  }, [suggestTrigger, workspaceFiles, enabledSkills]);
 
   useEffect(() => {
     setSuggestIdx(0);
@@ -389,7 +417,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
         {suggestTrigger && suggestItems.length > 0 && (
           <div className="composer-suggest-popover elevated-popover" onClick={(e) => e.stopPropagation()}>
             <div className="composer-suggest-head">
-              <span>{suggestTrigger.kind === 'slash' ? '快捷指令' : '引用工作区文件'}</span>
+              <span>{suggestTrigger.kind === 'slash' ? '快捷指令与 Skills' : '引用工作区文件'}</span>
               <span className="mono">↑↓ 选择 · Enter 确认</span>
             </div>
             {suggestItems.map((item, idx) => (
@@ -402,7 +430,11 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                   {item.kind === 'slash' ? (
-                    <Sparkles size={13.5} strokeWidth={1.6} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                    item.isSkill ? (
+                      <BookOpen size={13.5} strokeWidth={1.6} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                    ) : (
+                      <Sparkles size={13.5} strokeWidth={1.6} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                    )
                   ) : (
                     <FileCode2 size={13.5} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
                   )}
