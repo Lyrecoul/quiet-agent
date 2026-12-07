@@ -38,7 +38,11 @@ import type {
 } from '../protocol/models.js';
 import type { ProviderAdapter, ResolvedCredentials } from '../providers/adapter.js';
 import { detectSandboxCapabilities } from '../sandbox/sandbox.js';
-import { LocalWorkspaceToolExecutor, type WebSearchExecutionContext } from '../tools/executor.js';
+import {
+  LocalWorkspaceToolExecutor,
+  type DocumentExecutionContext,
+  type WebSearchExecutionContext,
+} from '../tools/executor.js';
 import { MVP_WORKSPACE_TOOLS, type LocalToolDefinition, type ToolRiskLevel } from '../tools/types.js';
 
 export interface ApprovalGate {
@@ -103,6 +107,7 @@ export interface AgentLoopParams {
   permissionPreset: PermissionPresetId;
   workspaceRoot?: string;
   webSearch?: WebSearchExecutionContext;
+  documents?: DocumentExecutionContext;
   tools?: LocalToolDefinition[];
   executor?: LocalWorkspaceToolExecutor;
   approvalGate: ApprovalGate;
@@ -128,6 +133,15 @@ function formatApprovalTarget(toolName: string, args: Record<string, unknown>): 
   if (toolName === 'run_command') return String(args.command ?? '');
   if (toolName === 'search_web') return `search_web · ${String(args.query ?? '')}`;
   if (toolName === 'scrape_web') return `scrape_web · ${String(args.url ?? '')}`;
+  if (toolName === 'read_attachment_pages') {
+    const start = args.start_page ?? args.startPage ?? 1;
+    const end = args.end_page ?? args.endPage;
+    const range = end && end !== start ? `第 ${start}-${end} 页` : `第 ${start} 页`;
+    return `read_attachment_pages · ${String(args.doc_id ?? '')} ${range}`;
+  }
+  if (toolName === 'search_attachment_document') {
+    return `search_attachment_document · ${String(args.query ?? '')}`;
+  }
   if (typeof args.path === 'string') return `${toolName} · ${args.path}`;
   return `${toolName}(${JSON.stringify(args).slice(0, 80)})`;
 }
@@ -179,6 +193,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     permissionPreset,
     workspaceRoot,
     webSearch,
+    documents,
     approvalGate,
     sandboxPolicy,
     decisionModelConfig,
@@ -663,6 +678,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         sandboxCapabilities: sandboxCaps,
         bypassSandbox,
         webSearch,
+        documents,
       });
       const durationMs = Date.now() - startedAt;
 
@@ -733,6 +749,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         outputText: res.outputText,
         isError: res.isError,
         artifactId: res.artifact?.id,
+        images: res.images && res.images.length > 0 ? res.images : undefined,
       };
       persist(toolResultItem);
     }

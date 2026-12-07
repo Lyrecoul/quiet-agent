@@ -53,6 +53,7 @@ import {
   type ChatTurn,
 } from '../data/seedData';
 import { analyzeExternalLink } from '../components/ExternalLinkModal';
+import { DocumentAttachmentError, readFileAsAttachment } from '../utils/attachments';
 
 export type ActivePopover =
   | null
@@ -292,6 +293,7 @@ interface AppState {
 
   setDraft: (text: string) => void;
   addAttachment: (att: AttachmentItem) => void;
+  ingestAttachmentFiles: (files: FileList | File[] | null) => Promise<number>;
   removeAttachment: (id: string) => void;
   refreshContextUsage: (convId?: string | null, modelId?: string) => Promise<void>;
   compactContext: () => Promise<{ status: 'ok' | 'limit' | 'error'; message?: string }>;
@@ -1471,6 +1473,44 @@ export const useAppStore = create<AppState>((set, get) => ({
         contextUsage: { ...s.contextUsage, attachmentsTokens },
       };
     }),
+
+  ingestAttachmentFiles: async (files) => {
+    if (!files || files.length === 0) return 0;
+    const list = Array.from(files);
+    const state = get();
+    const activeModel = state.models.find((m) => m.id === state.settings.activeModelId);
+    const preferVision = Boolean(activeModel?.capabilities.vision);
+    let warnedNoVision = false;
+    let warnedBinary = false;
+    let warnedDocNote = false;
+    let addedCount = 0;
+
+    for (const file of list) {
+      try {
+        const { attachment: att, warning } = await readFileAsAttachment(file, { preferVision });
+        get().addAttachment(att);
+        addedCount += 1;
+        if (warning && !warnedDocNote) {
+          warnedDocNote = true;
+          get().showToast(warning);
+        } else if (att.kind === 'image' && activeModel && !activeModel.capabilities.vision && !warnedNoVision) {
+          warnedNoVision = true;
+          get().showToast(`当前模型「${activeModel.displayName}」未标注视觉能力，建议切换支持视觉的模型`);
+        } else if (att.kind === 'binary' && !warnedBinary) {
+          warnedBinary = true;
+          get().showToast(`「${att.name}」为二进制文件，暂不支持直接提取正文`);
+        }
+      } catch (err) {
+        if (err instanceof DocumentAttachmentError) {
+          get().showToast(err.message);
+        } else {
+          get().showToast(`读取附件「${file.name || '未知文件'}」失败`);
+        }
+      }
+    }
+
+    return addedCount;
+  },
 
   removeAttachment: (id) =>
     set((s) => {

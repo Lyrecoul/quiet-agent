@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowDown,
@@ -16,10 +16,10 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { DEFAULT_SANDBOX_POLICY } from '@quiet-agent/core';
+import { DEFAULT_SANDBOX_POLICY, formatComplexityReasons } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useOfficeCaret } from '../hooks/useOfficeCaret';
-import { formatAttachmentSize, readFileAsAttachment } from '../utils/attachments';
+import { formatAttachmentSize } from '../utils/attachments';
 import { ModelSelector } from './ModelSelector';
 import { PermissionSelector } from './PermissionSelector';
 import { WebSearchSelector } from './WebSearchSelector';
@@ -47,6 +47,8 @@ function getExtBadgeClass(ext: string): string {
   const lower = ext.toLowerCase();
   if (lower === 'pdf') return 'attach-badge pdf';
   if (lower === 'pptx' || lower === 'ppt') return 'attach-badge pptx';
+  if (lower === 'docx' || lower === 'docm' || lower === 'doc') return 'attach-badge docx';
+  if (lower === 'xlsx' || lower === 'xlsm' || lower === 'xls') return 'attach-badge xlsx';
   if (lower === 'md' || lower === 'markdown') return 'attach-badge md';
   if (lower === 'css' || lower === 'scss') return 'attach-badge css';
   if (lower === 'png' || lower === 'jpg' || lower === 'jpeg' || lower === 'webp' || lower === 'svg') {
@@ -59,7 +61,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   const draft = useAppStore((s) => s.draft);
   const setDraft = useAppStore((s) => s.setDraft);
   const attachments = useAppStore((s) => s.attachments);
-  const addAttachment = useAppStore((s) => s.addAttachment);
+  const ingestAttachmentFiles = useAppStore((s) => s.ingestAttachmentFiles);
   const removeAttachment = useAppStore((s) => s.removeAttachment);
   const showEnvBar = useAppStore((s) => s.settings.showEnvBar);
   const agentMode = useAppStore((s) => s.settings.activeAgentMode);
@@ -325,49 +327,16 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
     }
   };
 
-  const ingestFiles = useCallback(
-    async (files: FileList | File[] | null) => {
-      if (!files || files.length === 0) return;
-      const list = Array.from(files);
-      const state = useAppStore.getState();
-      const activeModel = state.models.find((m) => m.id === state.settings.activeModelId);
-      let warnedNoVision = false;
-      let warnedBinary = false;
-
-      for (const file of list) {
-        try {
-          const att = await readFileAsAttachment(file);
-          addAttachment(att);
-          if (att.kind === 'image' && activeModel && !activeModel.capabilities.vision && !warnedNoVision) {
-            warnedNoVision = true;
-            showToast(`当前模型「${activeModel.displayName}」未标注视觉能力，建议切换支持视觉的模型`);
-          } else if (att.kind === 'binary' && !warnedBinary) {
-            warnedBinary = true;
-            showToast(`「${att.name}」为二进制文件，暂不支持直接提取正文`);
-          }
-        } catch {
-          showToast(`读取附件「${file.name}」失败`);
-        }
-      }
-    },
-    [addAttachment, showToast]
-  );
-
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
-    void ingestFiles(e.target.files);
+    void ingestAttachmentFiles(e.target.files);
     e.target.value = '';
-  };
-
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    void ingestFiles(e.dataTransfer.files);
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const pastedFiles = e.clipboardData?.files;
     if (pastedFiles && pastedFiles.length > 0) {
       e.preventDefault();
-      void ingestFiles(pastedFiles);
+      void ingestAttachmentFiles(pastedFiles);
     }
   };
 
@@ -391,8 +360,6 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
       <div
         className="composer-island glass-island"
         id="composerIsland"
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={handleDrop}
       >
         {/* Elevated Paper Popover for @ File Mentions & / Slash Commands */}
         {suggestTrigger && suggestItems.length > 0 && (
@@ -451,7 +418,11 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                     ease: [0.22, 1, 0.36, 1],
                   }}
                   className="attach-chip"
-                  title={`${att.name} · ${formatAttachmentSize(att.sizeBytes)}${att.truncated ? '（已截断）' : ''}`}
+                  title={
+                    att.documentMeta
+                      ? `${att.name} · ${formatAttachmentSize(att.sizeBytes)} · ${att.documentMeta.pageCount} 页${att.documentMeta.pagedMode ? '（按需分页）' : ''}${att.documentMeta.complexitySummary.length > 0 ? ` · 含${formatComplexityReasons(att.documentMeta.complexitySummary)}` : ''}`
+                      : `${att.name} · ${formatAttachmentSize(att.sizeBytes)}${att.truncated ? '（已截断）' : ''}`
+                  }
                 >
                   {att.imageDataUrl ? (
                     <img src={att.imageDataUrl} alt={att.name} className="attach-thumb" />
@@ -459,6 +430,12 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                     <span className={getExtBadgeClass(att.extLabel)}>{att.extLabel}</span>
                   )}
                   <span className="truncate">{att.name}</span>
+                  {att.documentMeta && (
+                    <span className="attach-doc-meta mono">
+                      {att.documentMeta.pageCount}页
+                      {att.pageImages && att.pageImages.length > 0 ? '·图' : ''}
+                    </span>
+                  )}
                   <button
                     type="button"
                     className="attach-remove"
@@ -551,7 +528,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
             <button
               type="button"
               className="canvas-icon-btn"
-              title="添加本地文件或图片（支持拖拽与 Ctrl+V 粘贴截图）"
+              title="添加本地文件或图片（支持拖入窗口与 Ctrl+V 粘贴截图）"
               onClick={() => fileInputRef.current?.click()}
             >
               <Plus size={16} strokeWidth={1.6} />

@@ -1,15 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import {
   buildContextUsageSnapshot,
   buildWebSearchTools,
+  collectConversationDocumentIds,
   compactConversationHistory,
   DEFAULT_MODEL_CATALOG,
   detectSandboxCapabilities,
+  DOCUMENT_ATTACHMENT_TOOLS,
+  DocumentValidationError,
   fetchModelsDevCatalog,
   isSearchProviderReady,
   listWorkspaceFiles,
+  LocalDocumentStore,
   MVP_WORKSPACE_TOOLS,
   PendingApprovalRegistry,
   ProviderRegistry,
@@ -25,6 +30,8 @@ import {
   type LocalToolDefinition,
   type ModelDefinition,
   type ModelsDevRefreshResult,
+  type ParseDocumentInput,
+  type ParseDocumentResult,
   type ProviderConfig,
   type ProviderId,
   type RunEvent,
@@ -80,27 +87,36 @@ function resolveActiveWebSearch(
  */
 function resolveAgentModeConfig(
   mode: AgentMode | undefined,
-  webSearch?: ResolvedWebSearchRuntime
+  webSearch?: ResolvedWebSearchRuntime,
+  hasAttachedDocuments = false
 ): ResolvedAgentModeConfig {
   const hasWebSearch = Boolean(webSearch && webSearch.tools.length > 0);
   const hasScrape = Boolean(webSearch?.tools.some((t) => t.name === 'scrape_web'));
   const webSearchGuidance = hasWebSearch
     ? ` Live web search is enabled via ${webSearch!.context.config.name} (${hasScrape ? '`search_web` and `scrape_web`' : '`search_web`'}). Use it whenever up-to-date facts, recent documentation, or verification are helpful, and cite sources using standard Markdown links [Title](url).`
     : '';
+  const docGuidance = hasAttachedDocuments
+    ? ' The conversation includes locally parsed document attachments (PDF/DOCX/PPTX/XLSX). For large or multi-page documents in paged mode, use `search_attachment_document` to locate relevant pages and `read_attachment_pages` to read only the needed page ranges on demand. For pages flagged with complex layout (images, math formulas, scanned pages, diagrams), prefer `mode="auto"` or `mode="vision"` (up to 3 pages per call) when visual inspection is needed.'
+    : '';
+
+  const extraTools: LocalToolDefinition[] = [
+    ...(hasWebSearch ? webSearch!.tools : []),
+    ...(hasAttachedDocuments ? DOCUMENT_ATTACHMENT_TOOLS : []),
+  ];
 
   if (mode === 'task') {
     return {
       systemPrompt:
-        `You are Quiet Agent in Autonomous Task Mode — a calm, methodical local-first engineering agent. Inspect relevant workspace files before making changes, keep edits minimal and clean, verify results with workspace tools when appropriate, and report clearly in Markdown. If the user starts with /plan, present a concise step-by-step plan first and wait for confirmation before modifying files.${webSearchGuidance}`,
-      tools: hasWebSearch ? [...MVP_WORKSPACE_TOOLS, ...webSearch!.tools] : MVP_WORKSPACE_TOOLS,
+        `You are Quiet Agent in Autonomous Task Mode — a calm, methodical local-first engineering agent. Inspect relevant workspace files before making changes, keep edits minimal and clean, verify results with workspace tools when appropriate, and report clearly in Markdown. If the user starts with /plan, present a concise step-by-step plan first and wait for confirmation before modifying files.${webSearchGuidance}${docGuidance}`,
+      tools: [...MVP_WORKSPACE_TOOLS, ...extraTools],
       maxSteps: 36,
     };
   }
   return {
     systemPrompt:
-      `You are Quiet Agent in Conversational Chat Mode — a calm, clear, and thoughtful assistant for Q&A, writing, explanation, and reviewing user-provided text or images. Answer in clear Markdown. Local workspace tools (file system and terminal execution) are not mounted in Chat Mode; if the user explicitly asks to inspect or modify local files or run shell commands, politely let them know they can switch to 「自主任务」 mode.${webSearchGuidance}`,
-    tools: hasWebSearch ? webSearch!.tools : [],
-    maxSteps: hasWebSearch ? 12 : 6,
+      `You are Quiet Agent in Conversational Chat Mode — a calm, clear, and thoughtful assistant for Q&A, writing, explanation, and reviewing user-provided text, images, or documents. Answer in clear Markdown. Local workspace tools (file system and terminal execution) are not mounted in Chat Mode; if the user explicitly asks to inspect or modify local files or run shell commands, politely let them know they can switch to 「自主任务」 mode.${webSearchGuidance}${docGuidance}`,
+    tools: extraTools,
+    maxSteps: extraTools.length > 0 ? 14 : 6,
   };
 }
 
@@ -109,6 +125,44 @@ const approvalGate = new PendingApprovalRegistry();
 const activeRuns = new Map<string, AbortController>();
 const sessionAllowedByConv = new Map<string, Set<string>>();
 let storage: LocalHarnessStorage;
+let documentStore: LocalDocumentStore;
+
+async function renderHtmlPageOffscreen(
+  html: string
+): Promise<{ mimeType: string; dataUrl: string } | null> {
+  let win: BrowserWindow | null = null;
+  try {
+    win = new BrowserWindow({
+      show: false,
+      width: 960,
+      height: 1280,
+      backgroundColor: '#ffffff',
+      webPreferences: {
+        offscreen: true,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        javascript: false,
+      },
+    });
+    const encoded = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+    await win.loadURL(encoded);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const image = await win.webContents.capturePage({ x: 0, y: 0, width: 960, height: 1280 });
+    if (image.isEmpty()) return null;
+    const jpeg = image.toJPEG(85);
+    return {
+      mimeType: 'image/jpeg',
+      dataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (win && !win.isDestroyed()) {
+      win.destroy();
+    }
+  }
+}
 
 /**
  * Enable native Wayland IME switches on Linux Wayland sessions before Chromium ready.
@@ -153,13 +207,16 @@ function createWindow(): BrowserWindow {
     },
   });
 
+  const rendererIndexPath = join(__dirname, '../renderer/index.html');
+  const rendererIndexUrl = pathToFileURL(rendererIndexPath).href;
   if (process.env.ELECTRON_RENDERER_URL) {
     void win.loadURL(process.env.ELECTRON_RENDERER_URL);
   } else {
-    void win.loadFile(join(__dirname, '../renderer/index.html'));
+    void win.loadFile(rendererIndexPath);
   }
 
   // Prevent Electron from ever opening untrusted web popups or navigating away from the local app shell
+  // (including accidental OS file drops navigating to arbitrary file:// URLs)
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, targetUrl) => {
     const devUrl = process.env.ELECTRON_RENDERER_URL;
@@ -169,8 +226,16 @@ function createWindow(): BrowserWindow {
       } catch {
         // fall through to deny
       }
-    } else if (targetUrl.startsWith('file://')) {
-      return;
+    } else {
+      try {
+        const parsedTarget = new URL(targetUrl);
+        const parsedApp = new URL(rendererIndexUrl);
+        if (parsedTarget.protocol === 'file:' && parsedTarget.pathname === parsedApp.pathname) {
+          return;
+        }
+      } catch {
+        // fall through to deny
+      }
     }
     event.preventDefault();
   });
@@ -459,6 +524,40 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle(
+    'documents:parse',
+    async (_e, input: ParseDocumentInput): Promise<ParseDocumentResult> => {
+      try {
+        const bytes =
+          input.bytes instanceof Uint8Array
+            ? input.bytes
+            : new Uint8Array(input.bytes as ArrayBufferLike);
+        const outcome = await documentStore.ingestDocument({
+          fileName: input.fileName,
+          mimeType: input.mimeType,
+          bytes,
+          preferVision: input.preferVision,
+        });
+        return {
+          ok: true,
+          attachment: outcome.attachment,
+          warning: outcome.warning,
+        };
+      } catch (err) {
+        if (err instanceof DocumentValidationError) {
+          return { ok: false, error: err.message };
+        }
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? `文档解析失败：${err.message}`
+              : '文档解析失败，请确认文件未损坏',
+        };
+      }
+    }
+  );
+
   ipcMain.handle('sandbox:capabilities', () => detectSandboxCapabilities());
   ipcMain.handle('approval:listSessionRules', (_e, conversationId: string) =>
     Array.from(sessionAllowedByConv.get(conversationId) ?? [])
@@ -584,7 +683,12 @@ function registerIpcHandlers(): void {
         }
 
         const webSearchRuntime = resolveActiveWebSearch(settings, input.webSearchEnabled);
-        const modeCfg = resolveAgentModeConfig(input.agentMode, webSearchRuntime);
+        const attachedDocIds = collectConversationDocumentIds(initialHistory);
+        const modeCfg = resolveAgentModeConfig(
+          input.agentMode,
+          webSearchRuntime,
+          attachedDocIds.length > 0
+        );
 
         for await (const ev of runAgentLoop({
           runId,
@@ -600,6 +704,14 @@ function registerIpcHandlers(): void {
           permissionPreset: input.permissionPreset,
           workspaceRoot: project?.rootPath,
           webSearch: webSearchRuntime?.context,
+          documents:
+            attachedDocIds.length > 0
+              ? {
+                  store: documentStore,
+                  allowedDocIds: attachedDocIds,
+                  supportsVision: model.capabilities.vision,
+                }
+              : undefined,
           tools: modeCfg.tools,
           maxSteps: modeCfg.maxSteps,
           approvalGate,
@@ -656,6 +768,10 @@ function registerIpcHandlers(): void {
 
 app.whenReady().then(() => {
   storage = new LocalHarnessStorage();
+  documentStore = new LocalDocumentStore(
+    join(app.getPath('userData'), 'quiet-agent-data', 'documents'),
+    { htmlRenderer: renderHtmlPageOffscreen }
+  );
   registerIpcHandlers();
   createWindow();
 

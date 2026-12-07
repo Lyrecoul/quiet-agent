@@ -12,7 +12,7 @@ import {
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
 import {
   buildUserMessageTextWithAttachments,
-  getImageAttachments,
+  getAttachmentImages,
   parseImageDataUrl,
 } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
@@ -75,13 +75,12 @@ export function buildGeminiContents(
     switch (item.type) {
       case 'user_message': {
         const combinedText = buildUserMessageTextWithAttachments(item, supportsVision);
-        const images = supportsVision ? getImageAttachments(item.attachments) : [];
+        const images = supportsVision ? getAttachmentImages(item.attachments) : [];
         if (combinedText) {
           pushPart('user', { text: combinedText });
         }
         for (const img of images) {
-          if (!img.imageDataUrl) continue;
-          const parsed = parseImageDataUrl(img.imageDataUrl);
+          const parsed = parseImageDataUrl(img.dataUrl);
           if (parsed) {
             pushPart('user', {
               inlineData: {
@@ -116,7 +115,7 @@ export function buildGeminiContents(
         pushPart('model', part);
         break;
       }
-      case 'tool_result':
+      case 'tool_result': {
         pushPart('user', {
           functionResponse: {
             id: item.callId,
@@ -124,7 +123,20 @@ export function buildGeminiContents(
             response: item.isError ? { error: item.outputText } : { output: item.outputText },
           },
         });
+        const toolImages = supportsVision ? item.images ?? [] : [];
+        for (const img of toolImages) {
+          const parsed = parseImageDataUrl(img.dataUrl);
+          if (parsed) {
+            pushPart('user', {
+              inlineData: {
+                mimeType: parsed.mimeType,
+                data: parsed.base64,
+              },
+            });
+          }
+        }
         break;
+      }
       case 'compaction':
         if (item.summaryText) pushPart('user', { text: `[上下文摘要]\n${item.summaryText}` });
         break;

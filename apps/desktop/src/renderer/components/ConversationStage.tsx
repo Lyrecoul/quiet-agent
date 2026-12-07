@@ -157,7 +157,11 @@ function describeTraceStep(step: TraceStepItem): {
     else if (cleanLabel.startsWith('grep_search') || cleanLabel.startsWith('检索 ')) toolName = 'grep_search';
     else if (cleanLabel.startsWith('search_web') || cleanLabel.startsWith('联网搜索')) toolName = 'search_web';
     else if (cleanLabel.startsWith('scrape_web') || cleanLabel.startsWith('抓取网页')) toolName = 'scrape_web';
-    else if (step.fullCommand || cleanLabel.startsWith('执行命令 ') || cleanLabel.startsWith('run_command')) {
+    else if (cleanLabel.startsWith('read_attachment_pages') || cleanLabel.startsWith('已阅读 ') || cleanLabel.startsWith('阅读文档')) {
+      toolName = 'read_attachment_pages';
+    } else if (cleanLabel.startsWith('search_attachment_document') || cleanLabel.startsWith('检索文档') || cleanLabel.startsWith('检索「')) {
+      toolName = 'search_attachment_document';
+    } else if (step.fullCommand || cleanLabel.startsWith('执行命令 ') || cleanLabel.startsWith('run_command')) {
       toolName = 'run_command';
     }
   }
@@ -169,8 +173,8 @@ function describeTraceStep(step: TraceStepItem): {
       target = firstLine.length > 52 ? `${firstLine.slice(0, 52)}…` : firstLine;
     } else {
       const stripped = cleanLabel
-        .replace(/^(?:read_file|edit_file|write_file|list_dir|grep_search|search_web|scrape_web)\s*[·:]?\s*/, '')
-        .replace(/^(?:读取|编辑|写入|列出目录|检索|联网搜索|抓取网页)\s+/, '')
+        .replace(/^(?:read_file|edit_file|write_file|list_dir|grep_search|search_web|scrape_web|read_attachment_pages|search_attachment_document)\s*[·:]?\s*/, '')
+        .replace(/^(?:读取|编辑|写入|列出目录|检索|联网搜索|抓取网页|已阅读|阅读文档|检索文档)\s+/, '')
         .trim();
       if (stripped && stripped !== cleanLabel) {
         target = stripped;
@@ -199,6 +203,10 @@ function describeTraceStep(step: TraceStepItem): {
       return { isReasoning: false, icon: Globe, verb: `${runningPrefix}联网搜索`, target, targetAsPill: true, exitNote };
     case 'scrape_web':
       return { isReasoning: false, icon: FileText, verb: `${runningPrefix}抓取网页`, target, targetAsPill: true, exitNote };
+    case 'read_attachment_pages':
+      return { isReasoning: false, icon: BookOpen, verb: `${runningPrefix}阅读文档`, target, targetAsPill: true, exitNote };
+    case 'search_attachment_document':
+      return { isReasoning: false, icon: Search, verb: `${runningPrefix}检索文档`, target, targetAsPill: true, exitNote };
     case 'run_command':
       return { isReasoning: false, icon: Terminal, verb: step.status === 'running' ? '正在运行' : '运行', target, targetAsPill: false, exitNote };
     default:
@@ -857,7 +865,9 @@ export function ConversationStage() {
                                   <span className="mono user-attach-ext">{att.extLabel}</span>
                                   <span className="truncate">{att.name}</span>
                                   <span className="mono user-attach-size">
-                                    {formatAttachmentSize(att.sizeBytes)}
+                                    {att.documentMeta
+                                      ? `${att.documentMeta.pageCount}页 · ${formatAttachmentSize(att.sizeBytes)}`
+                                      : formatAttachmentSize(att.sizeBytes)}
                                   </span>
                                 </button>
                               )
@@ -1334,7 +1344,25 @@ export function ConversationStage() {
                   className="attach-preview-img"
                 />
               ) : (
-                <pre className="attach-preview-text mono">{previewAttachment.textContent ?? ''}</pre>
+                <>
+                  {previewAttachment.pageImages && previewAttachment.pageImages.length > 0 && (
+                    <div className="attach-preview-pages">
+                      {previewAttachment.pageImages.map((pageImg) => (
+                        <figure key={pageImg.pageNumber} className="attach-preview-page-card">
+                          <img
+                            src={pageImg.dataUrl}
+                            alt={pageImg.label ?? `第 ${pageImg.pageNumber} 页`}
+                            className="attach-preview-page-img"
+                          />
+                          <figcaption className="mono">
+                            {pageImg.label ?? `第 ${pageImg.pageNumber} 页`}
+                          </figcaption>
+                        </figure>
+                      ))}
+                    </div>
+                  )}
+                  <pre className="attach-preview-text mono">{previewAttachment.textContent ?? ''}</pre>
+                </>
               )}
             </div>
           </div>

@@ -156,9 +156,16 @@
 }
 .attach-badge.pdf { background: var(--status-pdf); }
 .attach-badge.pptx { background: var(--status-pptx); }
+.attach-badge.docx { background: var(--accent); }
+.attach-badge.xlsx { background: var(--status-success); }
 .attach-badge.md { background: #3f6d82; }
 .attach-badge.css { background: #5a638c; }
 .attach-badge.img { background: #3b7c5c; }
+.attach-doc-meta {
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
 .attach-remove {
   color: var(--text-muted);
   display: grid;

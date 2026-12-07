@@ -9,6 +9,7 @@ import { ContextMenu } from './components/ContextMenu';
 import { SettingsModal } from './components/SettingsModal';
 import { CommandPalette } from './components/CommandPalette';
 import { ExternalLinkModal } from './components/ExternalLinkModal';
+import { WindowFileDropOverlay } from './components/WindowFileDropOverlay';
 import { installMathSelectionHandlers } from './utils/mathSelection';
 
 const FONT_MAP = {
@@ -110,6 +111,7 @@ export function App() {
       </div>
 
       <ContextMenu />
+      <WindowFileDropOverlay />
       <SettingsModal />
       <CommandPalette />
       <ExternalLinkModal />

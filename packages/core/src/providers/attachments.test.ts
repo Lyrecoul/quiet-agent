@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { AttachmentItem } from '../protocol/domain.js';
-import type { UserMessageItem } from '../protocol/items.js';
+import type { ConversationItem, ToolResultItem, UserMessageItem } from '../protocol/items.js';
 import { buildAnthropicMessages } from './anthropic-messages.js';
 import { buildGeminiContents } from './google-gemini.js';
 import { buildChatCompatMessages } from './openai-chat-compat.js';
-import { buildUserMessageTextWithAttachments, parseImageDataUrl } from './attachments.js';
+import { buildUserMessageTextWithAttachments, getAttachmentImages, parseImageDataUrl } from './attachments.js';
 
 const TEXT_ATT: AttachmentItem = {
   id: 'att_1',
@@ -76,5 +76,97 @@ describe('multimodal attachment serialization', () => {
   it('provides clean default text when only images are attached', () => {
     const imgOnly: UserMessageItem = { ...USER_ITEM, text: '', attachments: [IMG_ATT] };
     expect(buildUserMessageTextWithAttachments(imgOnly, true)).toContain('图片');
+  });
+
+  it('serializes document pageImages and multimodal tool_result images across providers', () => {
+    const docAtt: AttachmentItem = {
+      id: 'att_doc',
+      name: 'calculus.pdf',
+      mimeType: 'application/pdf',
+      extLabel: 'PDF',
+      sizeBytes: 2048,
+      kind: 'document',
+      textContent: '--- 第 1 页 ---\nIntegral derivation',
+      pageImages: [
+        {
+          pageNumber: 1,
+          mimeType: 'image/png',
+          dataUrl: IMG_ATT.imageDataUrl!,
+          label: 'calculus.pdf 第 1 页',
+        },
+      ],
+      documentMeta: {
+        docId: 'doc_calc',
+        format: 'pdf',
+        pageCount: 1,
+        totalChars: 20,
+        pagedMode: false,
+        inlinedTextPages: [1],
+        inlinedImagePages: [1],
+        complexPages: [1],
+        canRenderPageImages: true,
+        pages: [],
+        complexitySummary: ['math'],
+      },
+      estimatedTokens: 1150,
+    };
+
+    expect(getAttachmentImages([docAtt])).toHaveLength(1);
+
+    const toolRes: ToolResultItem = {
+      id: 'tr_1',
+      conversationId: 'c1',
+      turnId: 't1',
+      createdAt: new Date().toISOString(),
+      type: 'tool_result',
+      callId: 'call_1',
+      toolName: 'read_attachment_pages',
+      outputText: '已读取第 1 页',
+      isError: false,
+      images: [{ mimeType: 'image/png', dataUrl: IMG_ATT.imageDataUrl!, label: '第 1 页' }],
+    };
+
+    const history: ConversationItem[] = [
+      { ...USER_ITEM, attachments: [docAtt] },
+      {
+        id: 'tc_1',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: new Date().toISOString(),
+        type: 'tool_call',
+        callId: 'call_1',
+        toolName: 'read_attachment_pages',
+        argumentsJson: '{"doc_id":"doc_calc","start_page":1}',
+        status: 'completed',
+      },
+      toolRes,
+    ];
+
+    // Anthropic tool_result content becomes array with image block
+    const claude = buildAnthropicMessages(history, true);
+    const toolResultMsg = claude.find((m) =>
+      m.content.some((b) => (b as Record<string, unknown>).type === 'tool_result')
+    );
+    const trBlock = toolResultMsg?.content.find(
+      (b) => (b as Record<string, unknown>).type === 'tool_result'
+    ) as { content?: unknown[] } | undefined;
+    expect(Array.isArray(trBlock?.content)).toBe(true);
+    expect(trBlock?.content?.some((b) => (b as Record<string, unknown>).type === 'image')).toBe(true);
+
+    // Gemini includes inlineData alongside functionResponse
+    const gemini = buildGeminiContents(history, true);
+    const fnTurn = gemini.find((g) => g.parts.some((p) => Boolean((p as Record<string, unknown>).functionResponse)));
+    expect(fnTurn?.parts.some((p) => Boolean((p as Record<string, unknown>).inlineData))).toBe(true);
+
+    // OpenAI Chat Compat appends a follow-up user message with image_url after tool messages
+    const compat = buildChatCompatMessages('sys', history, true);
+    const lastMsg = compat[compat.length - 1]!;
+    expect(lastMsg.role).toBe('user');
+    expect(Array.isArray(lastMsg.content)).toBe(true);
+    expect((lastMsg.content as Array<Record<string, unknown>>).some((p) => p.type === 'image_url')).toBe(true);
+
+    // Non-vision omits tool image injection
+    const compatNoVision = buildChatCompatMessages('sys', history, false);
+    expect(compatNoVision[compatNoVision.length - 1]?.role).toBe('tool');
   });
 });

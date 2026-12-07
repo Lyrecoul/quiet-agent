@@ -51,6 +51,9 @@ export function estimateItemTokens(item: ConversationItem): number {
         for (const att of item.attachments) {
           if (att.textContent) {
             total += estimateTextTokens(att.textContent) + 18;
+            if (att.pageImages && att.pageImages.length > 0) {
+              total += att.pageImages.length * 1_100;
+            }
           } else if (att.imageDataUrl || att.kind === 'image') {
             total += Math.max(800, att.estimatedTokens || 1_100);
           } else {
@@ -65,7 +68,7 @@ export function estimateItemTokens(item: ConversationItem): number {
     case 'tool_call':
       return estimateTextTokens(item.toolName) + estimateTextTokens(item.argumentsJson) + 16;
     case 'tool_result':
-      return estimateTextTokens(item.outputText) + 12;
+      return estimateTextTokens(item.outputText) + 12 + (item.images?.length ?? 0) * 1_100;
     case 'compaction':
       return estimateTextTokens(item.summaryText) + 14;
     case 'reasoning':

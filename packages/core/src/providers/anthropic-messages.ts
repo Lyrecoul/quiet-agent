@@ -12,7 +12,7 @@ import {
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
 import {
   buildUserMessageTextWithAttachments,
-  getImageAttachments,
+  getAttachmentImages,
   parseImageDataUrl,
 } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
@@ -67,10 +67,9 @@ export function buildAnthropicMessages(
     switch (item.type) {
       case 'user_message': {
         const combinedText = buildUserMessageTextWithAttachments(item, supportsVision);
-        const images = supportsVision ? getImageAttachments(item.attachments) : [];
+        const images = supportsVision ? getAttachmentImages(item.attachments) : [];
         for (const img of images) {
-          if (!img.imageDataUrl) continue;
-          const parsed = parseImageDataUrl(img.imageDataUrl);
+          const parsed = parseImageDataUrl(img.dataUrl);
           if (parsed) {
             pushBlock('user', {
               type: 'image',
@@ -123,14 +122,39 @@ export function buildAnthropicMessages(
         });
         break;
       }
-      case 'tool_result':
-        pushBlock('user', {
-          type: 'tool_result',
-          tool_use_id: item.callId,
-          content: item.outputText,
-          is_error: item.isError,
-        });
+      case 'tool_result': {
+        const toolImages = supportsVision ? item.images ?? [] : [];
+        if (toolImages.length > 0) {
+          const blocks: unknown[] = [{ type: 'text', text: item.outputText }];
+          for (const img of toolImages) {
+            const parsed = parseImageDataUrl(img.dataUrl);
+            if (parsed) {
+              blocks.push({
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: parsed.mimeType,
+                  data: parsed.base64,
+                },
+              });
+            }
+          }
+          pushBlock('user', {
+            type: 'tool_result',
+            tool_use_id: item.callId,
+            content: blocks,
+            is_error: item.isError,
+          });
+        } else {
+          pushBlock('user', {
+            type: 'tool_result',
+            tool_use_id: item.callId,
+            content: item.outputText,
+            is_error: item.isError,
+          });
+        }
         break;
+      }
       case 'compaction':
         if (item.summaryText) {
           pushBlock('user', { type: 'text', text: `[上下文摘要]\n${item.summaryText}` });

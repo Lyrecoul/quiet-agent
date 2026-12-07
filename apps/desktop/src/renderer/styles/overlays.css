@@ -1040,3 +1040,101 @@
   line-height: 1.5;
   color: var(--text-muted);
 }
+
+/* =========================================================================
+   Window-Wide File Drag-and-Drop Overlay (Editorial Paper Veil)
+   ========================================================================= */
+.file-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-modal) - 5);
+  padding: var(--space-4);
+  display: flex;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--bg-canvas) 0%, transparent);
+  backdrop-filter: blur(0px);
+  -webkit-backdrop-filter: blur(0px);
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity var(--duration-base) var(--ease-out),
+    background var(--duration-base) var(--ease-out),
+    backdrop-filter var(--duration-base) var(--ease-out),
+    -webkit-backdrop-filter var(--duration-base) var(--ease-out),
+    visibility 0ms linear var(--duration-base);
+}
+.file-drop-overlay.open {
+  opacity: 1;
+  visibility: visible;
+  background: color-mix(in srgb, var(--bg-canvas) 58%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  transition:
+    opacity var(--duration-base) var(--ease-out),
+    background var(--duration-base) var(--ease-out),
+    backdrop-filter var(--duration-base) var(--ease-out),
+    -webkit-backdrop-filter var(--duration-base) var(--ease-out),
+    visibility 0ms linear 0ms;
+}
+.file-drop-frame {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-lg);
+  border: 1.5px dashed color-mix(in srgb, var(--accent) 44%, var(--border-strong));
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+  transform: scale(0.99);
+  transition: transform var(--duration-base) var(--ease-decel);
+}
+.file-drop-overlay.open .file-drop-frame {
+  transform: scale(1);
+}
+.file-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--space-2);
+  padding: var(--space-6) var(--space-8);
+  max-width: min(400px, calc(100vw - var(--space-12)));
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-modal);
+  transform: translateY(8px) scale(0.975);
+  transition: transform var(--duration-base) var(--ease-decel);
+}
+.file-drop-overlay.open .file-drop-card {
+  transform: translateY(0) scale(1);
+}
+.file-drop-icon {
+  width: var(--space-10);
+  height: var(--space-10);
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: var(--space-1);
+}
+.file-drop-title {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: var(--leading-tight);
+}
+.file-drop-desc {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  line-height: var(--leading-ui);
+}
+@media (prefers-reduced-motion: reduce) {
+  .file-drop-overlay,
+  .file-drop-frame,
+  .file-drop-card {
+    transition: opacity var(--duration-fast) linear;
+    transform: none;
+  }
+}

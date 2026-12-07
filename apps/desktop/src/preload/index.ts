@@ -5,6 +5,7 @@ import type {
   Conversation,
   ModelDefinition,
   ModelsDevProviderPreset,
+  ParseDocumentInput,
   ProviderConfig,
   ProviderId,
   QuietAgentBridge,
@@ -91,6 +92,8 @@ const bridge: Partial<QuietAgentBridge> = {
 
   getContextUsage: (conversationId: string, modelId?: string) =>
     ipcRenderer.invoke('context:usage', conversationId, modelId),
+  parseDocumentAttachment: (input: ParseDocumentInput) =>
+    ipcRenderer.invoke('documents:parse', input),
   compactContext: (conversationId: string) => ipcRenderer.invoke('context:compact', conversationId),
 
   getSandboxCapabilities: () => ipcRenderer.invoke('sandbox:capabilities'),

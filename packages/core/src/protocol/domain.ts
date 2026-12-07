@@ -54,7 +54,60 @@ export interface ArtifactDoc {
   updatedAt: string;
 }
 
-export type AttachmentKind = 'text' | 'image' | 'binary';
+export type AttachmentKind = 'text' | 'image' | 'document' | 'binary';
+
+export type DocumentFormat = 'pdf' | 'docx' | 'pptx' | 'xlsx';
+
+export type DocumentComplexityReason =
+  | 'images'
+  | 'math'
+  | 'scanned'
+  | 'diagrams'
+  | 'tables'
+  | 'embedded_objects';
+
+export interface DocumentPageSummary {
+  /** 1-based page / slide / sheet-page number. */
+  pageNumber: number;
+  /** Optional section / slide / worksheet title. */
+  title?: string;
+  charCount: number;
+  hasComplexLayout: boolean;
+  complexityReasons: DocumentComplexityReason[];
+  /** Compact single-line preview for index display. */
+  preview: string;
+}
+
+export interface RenderedPageImage {
+  pageNumber: number;
+  mimeType: string;
+  dataUrl: string;
+  label?: string;
+}
+
+export interface DocumentAttachmentMeta {
+  /** Persistent local document ID managed by LocalDocumentStore. */
+  docId: string;
+  format: DocumentFormat;
+  pageCount: number;
+  totalChars: number;
+  /** True when document exceeds inline budget and should be read on demand via document tools. */
+  pagedMode: boolean;
+  /** 1-based page numbers whose full text was inlined in `textContent`. */
+  inlinedTextPages: number[];
+  /** 1-based page numbers already rendered as images in `pageImages`. */
+  inlinedImagePages: number[];
+  /** 1-based page numbers flagged as containing complex visual elements (images/math/scanned/diagrams/tables). */
+  complexPages: number[];
+  /** Whether local page-to-image rendering is available for this document. */
+  canRenderPageImages: boolean;
+  /** Compact per-page index for table-of-contents and complexity navigation. */
+  pages: DocumentPageSummary[];
+  /** Deduplicated complexity reasons detected across the document. */
+  complexitySummary: DocumentComplexityReason[];
+  /** Optional diagnostic or guidance note (e.g. non-vision model or renderer fallback). */
+  note?: string;
+}
 
 export interface AttachmentItem {
   id: string;
@@ -64,11 +117,15 @@ export interface AttachmentItem {
   sizeBytes: number;
   kind?: AttachmentKind;
   localPath?: string;
-  /** UTF-8 decoded content for text/code/markdown/json/csv/log attachments. */
+  /** UTF-8 decoded content for text attachments or extracted text / index for parsed documents. */
   textContent?: string;
   /** Base64 Data URL (`data:image/...;base64,...`) for multimodal image attachments. */
   imageDataUrl?: string;
-  /** True when `textContent` was capped due to size limits. */
+  /** Rendered page images for small complex documents (capped to protect context budget). */
+  pageImages?: RenderedPageImage[];
+  /** Structured parsing metadata and page index for PDF / DOCX / PPTX / XLSX documents. */
+  documentMeta?: DocumentAttachmentMeta;
+  /** True when `textContent` was capped or switched to paged index mode due to size limits. */
   truncated?: boolean;
   estimatedTokens: number;
 }

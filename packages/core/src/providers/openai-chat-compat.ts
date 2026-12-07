@@ -10,7 +10,7 @@ import {
   type ResolvedCredentials,
 } from './adapter.js';
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
-import { buildUserMessageTextWithAttachments, getImageAttachments } from './attachments.js';
+import { buildUserMessageTextWithAttachments, getAttachmentImages } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
 
 const DEFAULT_COMPAT_BASE = 'https://api.deepseek.com/v1';
@@ -37,6 +37,26 @@ export function buildChatCompatMessages(
     function: { name: string; arguments: string };
   }> = [];
 
+  let pendingToolImages: Array<{ dataUrl: string; label?: string }> = [];
+
+  const flushToolImages = () => {
+    if (pendingToolImages.length === 0) return;
+    const labels = pendingToolImages.map((img) => img.label).filter(Boolean).join('、');
+    const parts: Array<Record<string, unknown>> = [
+      {
+        type: 'text',
+        text: labels
+          ? `[文档页面图像] 以下是刚调用工具渲染的页面图像（${labels}），请结合工具文本结果识别其中的公式、图表或版面细节：`
+          : '[文档页面图像] 以下是刚调用工具渲染的页面图像，请结合工具文本结果识别细节：',
+      },
+    ];
+    for (const img of pendingToolImages) {
+      parts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
+    }
+    messages.push({ role: 'user', content: parts });
+    pendingToolImages = [];
+  };
+
   const flushAssistant = () => {
     if (!pendingReasoning && !pendingAssistantText && pendingToolCalls.length === 0) return;
     const msg: Record<string, unknown> = {
@@ -56,20 +76,21 @@ export function buildChatCompatMessages(
   };
 
   for (const item of sanitized) {
+    if (item.type !== 'tool_result') {
+      flushToolImages();
+    }
     switch (item.type) {
       case 'user_message': {
         flushAssistant();
         const combinedText = buildUserMessageTextWithAttachments(item, supportsVision);
-        const images = supportsVision ? getImageAttachments(item.attachments) : [];
+        const images = supportsVision ? getAttachmentImages(item.attachments) : [];
         if (images.length > 0) {
           const parts: Array<Record<string, unknown>> = [];
           if (combinedText) {
             parts.push({ type: 'text', text: combinedText });
           }
           for (const img of images) {
-            if (img.imageDataUrl) {
-              parts.push({ type: 'image_url', image_url: { url: img.imageDataUrl } });
-            }
+            parts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
           }
           messages.push({ role: 'user', content: parts });
         } else {
@@ -105,6 +126,13 @@ export function buildChatCompatMessages(
           tool_call_id: item.callId,
           content: item.outputText,
         });
+        if (supportsVision && item.images && item.images.length > 0) {
+          for (const img of item.images) {
+            if (img.dataUrl) {
+              pendingToolImages.push({ dataUrl: img.dataUrl, label: img.label });
+            }
+          }
+        }
         break;
       case 'compaction':
         flushAssistant();
@@ -116,6 +144,7 @@ export function buildChatCompatMessages(
   }
 
   flushAssistant();
+  flushToolImages();
   return messages;
 }
 

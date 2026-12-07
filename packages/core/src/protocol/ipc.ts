@@ -61,6 +61,22 @@ export interface ProviderModelSyncResult {
   models: ModelDefinition[];
 }
 
+export interface ParseDocumentInput {
+  fileName: string;
+  mimeType?: string;
+  /** Raw file bytes transferred over Electron IPC. */
+  bytes: Uint8Array;
+  /** Whether the active model supports vision (controls upfront page rendering for small complex docs). */
+  preferVision?: boolean;
+}
+
+export interface ParseDocumentResult {
+  ok: boolean;
+  attachment?: AttachmentItem;
+  error?: string;
+  warning?: string;
+}
+
 export interface ModelsDevRefreshResult {
   ok: boolean;
   fetchedAt?: string;
@@ -129,6 +145,7 @@ export interface QuietAgentBridge {
 
   // Attachments & Context Compaction
   pickAttachments(): Promise<AttachmentItem[]>;
+  parseDocumentAttachment(input: ParseDocumentInput): Promise<ParseDocumentResult>;
   getContextUsage(conversationId: string, modelId?: string): Promise<ContextUsageSnapshot>;
   compactContext(conversationId: string): Promise<CompactContextResult>;
 

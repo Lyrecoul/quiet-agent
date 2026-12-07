@@ -88,6 +88,12 @@ export interface ToolCallItem extends BaseConversationItem {
   approvalAudit?: ToolApprovalAudit;
 }
 
+export interface ToolResultImage {
+  mimeType: string;
+  dataUrl: string;
+  label?: string;
+}
+
 export interface ToolResultItem extends BaseConversationItem {
   type: 'tool_result';
   callId: string;
@@ -95,6 +101,8 @@ export interface ToolResultItem extends BaseConversationItem {
   outputText: string;
   isError: boolean;
   artifactId?: string;
+  /** Optional multimodal images returned by tools (e.g. rendered document pages). */
+  images?: ToolResultImage[];
 }
 
 export interface AssistantMessageItem extends BaseConversationItem {

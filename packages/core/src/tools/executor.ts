@@ -9,7 +9,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
+import type { LocalDocumentStore } from '../documents/service.js';
 import type { ArtifactDoc } from '../protocol/domain.js';
+import type { ToolResultImage } from '../protocol/items.js';
 import type { SandboxBackend, SandboxCapabilities, SandboxPolicyConfig } from '../protocol/models.js';
 import {
   buildCommandSpawnSpec,
@@ -35,6 +37,12 @@ export interface WebSearchExecutionContext {
   fetchImpl?: SearchFetchImpl;
 }
 
+export interface DocumentExecutionContext {
+  store: LocalDocumentStore;
+  allowedDocIds?: readonly string[];
+  supportsVision: boolean;
+}
+
 export interface ToolExecutionContext {
   workspaceRoot?: string;
   conversationId: string;
@@ -43,6 +51,7 @@ export interface ToolExecutionContext {
   sandboxCapabilities?: SandboxCapabilities;
   bypassSandbox?: boolean;
   webSearch?: WebSearchExecutionContext;
+  documents?: DocumentExecutionContext;
 }
 
 export interface ToolExecutionOutput {
@@ -50,6 +59,7 @@ export interface ToolExecutionOutput {
   isError: boolean;
   summaryLabel: string;
   artifact?: ArtifactDoc;
+  images?: ToolResultImage[];
   sandboxed?: boolean;
   sandboxBackend?: SandboxBackend;
 }
@@ -257,6 +267,58 @@ export class LocalWorkspaceToolExecutor {
     args: Record<string, unknown>,
     ctx: ToolExecutionContext
   ): Promise<ToolExecutionOutput> {
+    if (toolName === 'read_attachment_pages' || toolName === 'search_attachment_document') {
+      if (!ctx.documents) {
+        return {
+          isError: true,
+          summaryLabel: '本地文档解析服务不可用',
+          outputText: '当前运行环境未挂载本地文档读取服务。',
+        };
+      }
+      try {
+        const docIdOrName = String(args.doc_id ?? args.docId ?? args.name ?? '').trim();
+        if (toolName === 'read_attachment_pages') {
+          const startPage = Number(args.start_page ?? args.startPage ?? 1);
+          const endPageRaw = args.end_page ?? args.endPage;
+          const endPage = endPageRaw !== undefined && endPageRaw !== null ? Number(endPageRaw) : undefined;
+          const rawMode = String(args.mode ?? 'auto').toLowerCase();
+          const mode = rawMode === 'text' || rawMode === 'vision' ? rawMode : 'auto';
+          const out = await ctx.documents.store.readPages({
+            docIdOrName,
+            startPage,
+            endPage,
+            mode,
+            supportsVision: ctx.documents.supportsVision,
+            allowedDocIds: ctx.documents.allowedDocIds,
+          });
+          return {
+            isError: out.isError,
+            summaryLabel: out.summaryLabel,
+            outputText: out.outputText,
+            images: out.images,
+          };
+        }
+
+        const query = String(args.query ?? '').trim();
+        const out = ctx.documents.store.searchDocument({
+          docIdOrName,
+          query,
+          allowedDocIds: ctx.documents.allowedDocIds,
+        });
+        return {
+          isError: out.isError,
+          summaryLabel: out.summaryLabel,
+          outputText: out.outputText,
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          summaryLabel: toolName === 'read_attachment_pages' ? '读取文档失败' : '检索文档失败',
+          outputText: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
     if (toolName === 'search_web' || toolName === 'scrape_web') {
       if (!ctx.webSearch) {
         return {

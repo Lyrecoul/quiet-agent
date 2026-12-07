@@ -19,3 +19,4 @@ export * from './providers/models-dev.js';
 export * from './providers/registry.js';
 export * from './search/types.js';
 export * from './search/providers.js';
+export * from './documents/tools.js';

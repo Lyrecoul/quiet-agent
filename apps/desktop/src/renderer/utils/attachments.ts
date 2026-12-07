@@ -7,6 +7,48 @@ const MAX_TEXT_PROBE_BYTES = 2_000_000;
 
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp']);
 
+const DOCUMENT_EXTENSIONS = new Set([
+  'pdf',
+  'docx',
+  'docm',
+  'pptx',
+  'pptm',
+  'xlsx',
+  'xlsm',
+  'doc',
+  'ppt',
+  'xls',
+]);
+
+const DOCUMENT_MIME_TYPES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/msword',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.ms-excel',
+]);
+
+export class DocumentAttachmentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DocumentAttachmentError';
+  }
+}
+
+export interface ReadAttachmentResult {
+  attachment: AttachmentItem;
+  warning?: string;
+}
+
+export function isRichDocumentFile(file: File): boolean {
+  const ext = getExtension(file.name);
+  if (DOCUMENT_EXTENSIONS.has(ext)) return true;
+  if (file.type && DOCUMENT_MIME_TYPES.has(file.type.toLowerCase())) return true;
+  return false;
+}
+
 const TEXT_EXTENSIONS = new Set([
   'txt',
   'md',
@@ -95,6 +137,73 @@ const TEXT_BASENAMES = new Set([
   '.eslintrc',
 ]);
 
+export interface DragFilesPreview {
+  fileCount: number;
+  allImages: boolean;
+}
+
+export interface ExtractedDropFiles {
+  files: File[];
+  skippedDirectories: string[];
+}
+
+export function isFileDragEvent(dataTransfer: DataTransfer | null): boolean {
+  if (!dataTransfer) return false;
+  const types = Array.from(dataTransfer.types ?? []);
+  if (types.includes('Files')) return true;
+  if (dataTransfer.items) {
+    for (const item of Array.from(dataTransfer.items)) {
+      if (item.kind === 'file') return true;
+    }
+  }
+  return false;
+}
+
+export function inspectDragFiles(dataTransfer: DataTransfer | null): DragFilesPreview {
+  if (!dataTransfer?.items || dataTransfer.items.length === 0) {
+    return { fileCount: 0, allImages: false };
+  }
+  const fileItems = Array.from(dataTransfer.items).filter((item) => item.kind === 'file');
+  if (fileItems.length === 0) {
+    return { fileCount: 0, allImages: false };
+  }
+  const allImages = fileItems.every((item) => item.type.startsWith('image/'));
+  return { fileCount: fileItems.length, allImages };
+}
+
+export function extractDroppedFiles(dataTransfer: DataTransfer | null): ExtractedDropFiles {
+  if (!dataTransfer) return { files: [], skippedDirectories: [] };
+
+  const files: File[] = [];
+  const skippedDirectories: string[] = [];
+
+  const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+  if (items.length > 0) {
+    let sawFileItem = false;
+    for (const item of items) {
+      if (item.kind !== 'file') continue;
+      sawFileItem = true;
+      const entry =
+        typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+      if (entry?.isDirectory) {
+        skippedDirectories.push(entry.name || '文件夹');
+        continue;
+      }
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    if (sawFileItem) {
+      return { files, skippedDirectories };
+    }
+  }
+
+  if (dataTransfer.files && dataTransfer.files.length > 0) {
+    return { files: Array.from(dataTransfer.files), skippedDirectories };
+  }
+
+  return { files: [], skippedDirectories };
+}
+
 export function formatAttachmentSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -170,12 +279,49 @@ async function looksLikeUtf8Text(file: File): Promise<boolean> {
   }
 }
 
-export async function readFileAsAttachment(file: File): Promise<AttachmentItem> {
+export async function readFileAsAttachment(
+  file: File,
+  options?: { preferVision?: boolean }
+): Promise<ReadAttachmentResult> {
   const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const ext = getExtension(file.name);
   const extLabel = ext ? ext.toUpperCase().slice(0, 4) : 'FILE';
   const lowerName = file.name.toLowerCase();
-  const mimeType = file.type || (IMAGE_EXTENSIONS.has(ext) ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : 'application/octet-stream');
+  const mimeType =
+    file.type || (IMAGE_EXTENSIONS.has(ext) ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : 'application/octet-stream');
+
+  // 0. Rich document attachment (PDF / DOCX / PPTX / XLSX) -> local main-process validation & parsing
+  if (isRichDocumentFile(file)) {
+    if (window.quietAgent?.parseDocumentAttachment) {
+      const rawBytes = new Uint8Array(await file.arrayBuffer());
+      const res = await window.quietAgent.parseDocumentAttachment({
+        fileName: file.name,
+        mimeType: file.type || undefined,
+        bytes: rawBytes,
+        preferVision: options?.preferVision ?? true,
+      });
+      if (!res.ok || !res.attachment) {
+        throw new DocumentAttachmentError(res.error ?? `「${file.name}」格式校验失败，请确认为合法文档`);
+      }
+      return {
+        attachment: res.attachment,
+        warning: res.warning,
+      };
+    }
+
+    return {
+      attachment: {
+        id,
+        name: file.name,
+        mimeType,
+        extLabel,
+        sizeBytes: file.size,
+        kind: 'binary',
+        estimatedTokens: 60,
+      },
+      warning: '当前浏览器预览模式不支持本地文档解析，请在 Electron 桌面端使用 PDF / DOCX 解析能力',
+    };
+  }
 
   // 1. Image attachment (multimodal vision)
   if (mimeType.startsWith('image/') && ext !== 'svg') {
@@ -183,14 +329,16 @@ export async function readFileAsAttachment(file: File): Promise<AttachmentItem> 
     const imageDataUrl = await maybeDownscaleImageDataUrl(rawDataUrl, mimeType, file.size);
     const outMimeMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,/.exec(imageDataUrl);
     return {
-      id,
-      name: file.name || `image.${ext || 'png'}`,
-      mimeType: outMimeMatch?.[1] ?? mimeType,
-      extLabel: ext ? ext.toUpperCase().slice(0, 4) : 'IMG',
-      sizeBytes: file.size,
-      kind: 'image',
-      imageDataUrl,
-      estimatedTokens: 1_100,
+      attachment: {
+        id,
+        name: file.name || `image.${ext || 'png'}`,
+        mimeType: outMimeMatch?.[1] ?? mimeType,
+        extLabel: ext ? ext.toUpperCase().slice(0, 4) : 'IMG',
+        sizeBytes: file.size,
+        kind: 'image',
+        imageDataUrl,
+        estimatedTokens: 1_100,
+      },
     };
   }
 
@@ -208,32 +356,47 @@ export async function readFileAsAttachment(file: File): Promise<AttachmentItem> 
     TEXT_BASENAMES.has(lowerName);
 
   if (isKnownText || (await looksLikeUtf8Text(file))) {
-    const rawText = await file.text();
-    const truncated = rawText.length > MAX_TEXT_CHARS;
+    let rawText: string;
+    let truncated = false;
+    let totalLabel = '';
+    if (file.size > MAX_TEXT_PROBE_BYTES) {
+      // Avoid loading multi-megabyte log/data files fully into memory just to truncate them
+      rawText = await file.slice(0, MAX_TEXT_CHARS * 4).text();
+      truncated = true;
+      totalLabel = `原始文件约 ${formatAttachmentSize(file.size)}`;
+    } else {
+      rawText = await file.text();
+      truncated = rawText.length > MAX_TEXT_CHARS;
+      totalLabel = `原始文件共 ${rawText.length.toLocaleString()} 字符`;
+    }
     const textContent = truncated
-      ? `${rawText.slice(0, MAX_TEXT_CHARS)}\n\n[已截断：原始文件共 ${rawText.length.toLocaleString()} 字符，仅保留前 ${MAX_TEXT_CHARS.toLocaleString()} 字符]`
+      ? `${rawText.slice(0, MAX_TEXT_CHARS)}\n\n[已截断：${totalLabel}，仅保留前 ${MAX_TEXT_CHARS.toLocaleString()} 字符]`
       : rawText;
     return {
-      id,
-      name: file.name,
-      mimeType: mimeType === 'application/octet-stream' ? 'text/plain' : mimeType,
-      extLabel,
-      sizeBytes: file.size,
-      kind: 'text',
-      textContent,
-      truncated,
-      estimatedTokens: Math.max(24, estimateTextTokens(textContent) + 20),
+      attachment: {
+        id,
+        name: file.name,
+        mimeType: mimeType === 'application/octet-stream' ? 'text/plain' : mimeType,
+        extLabel,
+        sizeBytes: file.size,
+        kind: 'text',
+        textContent,
+        truncated,
+        estimatedTokens: Math.max(24, estimateTextTokens(textContent) + 20),
+      },
     };
   }
 
-  // 3. Unsupported binary file (e.g. PDF / DOCX / archive)
+  // 3. Unsupported binary file
   return {
-    id,
-    name: file.name,
-    mimeType,
-    extLabel,
-    sizeBytes: file.size,
-    kind: 'binary',
-    estimatedTokens: 60,
+    attachment: {
+      id,
+      name: file.name,
+      mimeType,
+      extLabel,
+      sizeBytes: file.size,
+      kind: 'binary',
+      estimatedTokens: 60,
+    },
   };
 }

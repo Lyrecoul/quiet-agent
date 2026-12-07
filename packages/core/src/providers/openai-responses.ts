@@ -12,7 +12,7 @@ import {
   type ResolvedCredentials,
 } from './adapter.js';
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
-import { buildUserMessageTextWithAttachments, getImageAttachments } from './attachments.js';
+import { buildUserMessageTextWithAttachments, getAttachmentImages } from './attachments.js';
 
 const DEFAULT_OPENAI_BASE = 'https://api.openai.com/v1';
 
@@ -32,12 +32,10 @@ function buildResponsesInput(items: readonly ConversationItem[], supportsVision 
     switch (item.type) {
       case 'user_message': {
         const combinedText = buildUserMessageTextWithAttachments(item, supportsVision);
-        const images = supportsVision ? getImageAttachments(item.attachments) : [];
+        const images = supportsVision ? getAttachmentImages(item.attachments) : [];
         const content: unknown[] = [{ type: 'input_text', text: combinedText }];
         for (const img of images) {
-          if (img.imageDataUrl) {
-            content.push({ type: 'input_image', image_url: img.imageDataUrl });
-          }
+          content.push({ type: 'input_image', image_url: img.dataUrl });
         }
         input.push({
           type: 'message',
@@ -71,13 +69,29 @@ function buildResponsesInput(items: readonly ConversationItem[], supportsVision 
           arguments: item.argumentsJson,
         });
         break;
-      case 'tool_result':
-        input.push({
-          type: 'function_call_output',
-          call_id: item.callId,
-          output: item.outputText,
-        });
+      case 'tool_result': {
+        const toolImages = supportsVision ? item.images ?? [] : [];
+        if (toolImages.length > 0) {
+          const outputParts: unknown[] = [{ type: 'input_text', text: item.outputText }];
+          for (const img of toolImages) {
+            if (img.dataUrl) {
+              outputParts.push({ type: 'input_image', image_url: img.dataUrl });
+            }
+          }
+          input.push({
+            type: 'function_call_output',
+            call_id: item.callId,
+            output: outputParts,
+          });
+        } else {
+          input.push({
+            type: 'function_call_output',
+            call_id: item.callId,
+            output: item.outputText,
+          });
+        }
         break;
+      }
       case 'compaction':
         if (item.providerOpaque?.protocol === 'openai-responses') {
           input.push({
