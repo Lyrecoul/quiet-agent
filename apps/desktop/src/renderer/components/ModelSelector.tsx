@@ -345,26 +345,55 @@ export function ModelSelector() {
     [providers]
   );
 
+  const resolvedEffort = currentModel
+    ? (currentModel.id === activeModelId ? activeEffort : currentModel.defaultEffort)
+    : undefined;
+  const hasEffortTag = Boolean(currentModel && resolvedEffort && currentModel.supportedEfforts.length > 0);
+
   return (
-    <div className="popover-anchor">
+    <div className="popover-anchor model-popover-anchor">
       <div className={`model-split-trigger${isOpen ? ' open' : ''}${confirmFlash ? ' quiet-confirm' : ''}`}>
-        <button type="button" className="mst-main" title="切换模型" onClick={openList}>
+        <button
+          type="button"
+          className="mst-main"
+          title={currentModel ? `${currentModel.displayName} — 点击切换模型` : '切换模型'}
+          onClick={openList}
+        >
           {currentModel && (
             <ProviderBrandIcon
               provider={currentModel.providerId}
               name={providerNameById.get(currentModel.providerId)}
             />
           )}
-          <span>{currentModel ? currentModel.displayName : '未启用模型'}</span>
+          <span className="mst-main-label truncate">
+            {currentModel ? currentModel.displayName : '未启用模型'}
+          </span>
         </button>
         <span className="mst-divider" aria-hidden="true" />
         <button
           type="button"
           className="mst-effort"
-          title="直接调节当前模型思考层级与参数"
+          title={
+            currentModel
+              ? `${formatParam(currentModel)} — 直接调节当前模型思考层级与参数`
+              : '前往配置模型提供方'
+          }
           onClick={openDrill}
         >
-          <span>{currentModel ? formatParam(currentModel) : '去配置'}</span>
+          <span>
+            {currentModel ? (
+              hasEffortTag ? (
+                <>
+                  {THINKING_EFFORT_META[resolvedEffort!].shortLabel}
+                  <span className="mst-effort-ctx"> · {currentModel.contextLabel}</span>
+                </>
+              ) : (
+                currentModel.contextLabel
+              )
+            ) : (
+              '去配置'
+            )}
+          </span>
         </button>
       </div>
 

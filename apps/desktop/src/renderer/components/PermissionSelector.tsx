@@ -44,7 +44,7 @@ export function PermissionSelector() {
       <button
         type="button"
         className={`perm-trigger-pill${isOpen ? ' open' : ''}${current.isDangerous ? ' is-turbo' : ''}`}
-        title="切换 Agent 权限预设"
+        title={`权限预设：${current.label} — 点击切换`}
         onClick={(e) => {
           e.stopPropagation();
           setActivePopover(isOpen ? null : 'permission');
@@ -53,7 +53,7 @@ export function PermissionSelector() {
         <span className="perm-trig-icon">
           <PermissionShieldIcon preset={activePerm} />
         </span>
-        <span>{current.label}</span>
+        <span className="perm-trig-label">{current.label}</span>
         <ChevronDown className="perm-trig-chevron" size={12} strokeWidth={1.6} />
       </button>
 

@@ -15,10 +15,18 @@
 }
 
 /* Split-Action Model Trigger on Composer (Copilot + Quiet Paper Fusion) */
+.model-popover-anchor {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
 .model-split-trigger {
   display: inline-flex;
   align-items: center;
   height: 30px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   transition: background var(--duration-fast), border-color var(--duration-fast);
@@ -36,14 +44,22 @@
   height: 100%;
   font-size: 12.5px;
   color: var(--text-secondary);
+  white-space: nowrap;
   transition: color var(--duration-fast), background var(--duration-fast);
 }
 .mst-main {
-  padding: 0 8px 0 8px;
+  padding: 0 7px;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
   border-radius: var(--radius-sm) 0 0 var(--radius-sm);
 }
+.mst-main-label {
+  min-width: 0;
+}
 .mst-effort {
-  padding: 0 8px;
+  padding: 0 7px;
+  flex-shrink: 0;
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -582,13 +598,14 @@
   align-items: center;
   gap: 5px;
   height: 28px;
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: var(--radius-pill);
   font-size: 12.5px;
   color: var(--text-secondary);
   border: 1px solid var(--border-subtle);
   background: transparent;
   white-space: nowrap;
+  flex-shrink: 0;
   transition:
     background var(--duration-fast),
     color var(--duration-fast),
@@ -858,8 +875,8 @@
 .search-anchor-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  margin-left: 6px;
+  gap: 6px;
+  margin-left: 2px;
   flex-shrink: 0;
 }
 .composer-toolbar-sep {
@@ -896,11 +913,12 @@
   align-items: center;
   gap: 5px;
   height: 100%;
-  padding: 0 8px 0 9px;
+  padding: 0 7px 0 8px;
   font-size: 12.5px;
   color: inherit;
   white-space: nowrap;
-  max-width: 126px;
+  min-width: 0;
+  max-width: 118px;
   transition: background var(--duration-fast), color var(--duration-fast);
 }
 .search-split-main:hover {
@@ -926,7 +944,8 @@
   align-items: center;
   justify-content: center;
   height: 100%;
-  padding: 0 8px 0 6px;
+  padding: 0 7px 0 5px;
+  flex-shrink: 0;
   color: var(--text-muted);
   transition: background var(--duration-fast), color var(--duration-fast);
 }
@@ -954,6 +973,7 @@
   color: var(--text-muted);
 }
 .search-trig-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }

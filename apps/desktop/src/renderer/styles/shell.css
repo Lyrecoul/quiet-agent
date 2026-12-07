@@ -119,6 +119,7 @@
 .canvas-icon-btn {
   width: 30px;
   height: 30px;
+  flex-shrink: 0;
   border-radius: var(--radius-sm);
   display: inline-flex;
   align-items: center;

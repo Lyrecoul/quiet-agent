@@ -573,7 +573,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                     onClick={() => setAgentMode('chat')}
                   >
                     <Bot size={13} strokeWidth={1.6} />
-                    <span>自主任务</span>
+                    <span className="composer-mode-label">自主任务</span>
                   </button>
                 )}
                 <PermissionSelector />
@@ -586,7 +586,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                 onClick={() => setAgentMode('task')}
               >
                 <MessageSquare size={12.5} strokeWidth={1.6} />
-                <span>纯对话</span>
+                <span className="composer-mode-label">纯对话</span>
               </button>
             )}
 
@@ -629,14 +629,14 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
           <div className="composer-env-inner">
             <div className="composer-env-bar">
               <div className="env-items">
-                <span className="env-item">
-                  <Monitor size={13} strokeWidth={1.5} />
-                  <span>本地 · {activeProject.shortName}</span>
+                <span className="env-item env-item-project" title={`本地 · ${activeProject.shortName}`}>
+                  <Monitor size={13} strokeWidth={1.5} style={{ flexShrink: 0 }} />
+                  <span className="truncate">本地 · {activeProject.shortName}</span>
                 </span>
                 {activeProject.gitBranch && (
-                  <span className="env-item">
-                    <GitBranch size={13} strokeWidth={1.5} />
-                    <span>{activeProject.gitBranch}</span>
+                  <span className="env-item env-item-branch" title={activeProject.gitBranch}>
+                    <GitBranch size={13} strokeWidth={1.5} style={{ flexShrink: 0 }} />
+                    <span className="truncate">{activeProject.gitBranch}</span>
                   </span>
                 )}
                 {agentMode === 'chat' ? (
@@ -686,7 +686,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                 <span className="env-sep" aria-hidden="true" />
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className="btn-ghost env-hide-btn"
                   style={{ height: 20, fontSize: 11, padding: '0 6px' }}
                   onClick={() => setShowEnvBar(false)}
                 >
