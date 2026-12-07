@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -225,6 +225,13 @@ export function SettingsModal() {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const pmListScrollRef = useRef<HTMLDivElement | null>(null);
   const pmDetailScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+  }, [settingsTab]);
+
   useSmoothWheelScroll(bodyRef, {
     isSidebarFade: true,
     rebindKey: `${settingsTab}-${settingsOpen}`,

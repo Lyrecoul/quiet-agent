@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, type RefObject } from 'react';
 
 function hasScrollableDescendantForDelta(
   target: EventTarget | null,
@@ -37,6 +37,29 @@ export function useSmoothWheelScroll(
   elRef: RefObject<HTMLElement | null>,
   options?: { isSidebarFade?: boolean; rebindKey?: unknown }
 ) {
+  // Synchronously compute initial edge-fade classes BEFORE first paint so fades never
+  // start hidden and pop/flash in on mount, modal open, or tab switch.
+  useLayoutEffect(() => {
+    const el = elRef.current;
+    if (!el || !options?.isSidebarFade) return;
+
+    const top = el.scrollTop > 2;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 2;
+    el.classList.add('fade-no-anim');
+    el.classList.toggle('fade-top', top);
+    el.classList.toggle('fade-bottom', bottom);
+    el.classList.toggle('fade-both', top && bottom);
+    // Force style flush while transition is suppressed, then re-enable smooth scroll transitions
+    void el.offsetHeight;
+    const rafId = requestAnimationFrame(() => {
+      el.classList.remove('fade-no-anim');
+    });
+    return () => {
+      cancelAnimationFrame(rafId);
+      el.classList.remove('fade-no-anim');
+    };
+  }, [elRef, options?.isSidebarFade, options?.rebindKey]);
+
   useEffect(() => {
     const el = elRef.current;
     if (!el) return;
@@ -62,7 +85,6 @@ export function useSmoothWheelScroll(
 
     el.addEventListener('scroll', onScrollClass, { passive: true });
     updateSidebarFade();
-    const initRaf = requestAnimationFrame(updateSidebarFade);
 
     const ro = new ResizeObserver(updateSidebarFade);
     ro.observe(el);
@@ -77,7 +99,6 @@ export function useSmoothWheelScroll(
 
     if (prefersReduced) {
       return () => {
-        cancelAnimationFrame(initRaf);
         if (hideTimer) clearTimeout(hideTimer);
         el.removeEventListener('scroll', onScrollClass);
         ro.disconnect();
@@ -152,7 +173,6 @@ export function useSmoothWheelScroll(
     el.addEventListener('pointerdown', cancel, { passive: true });
 
     return () => {
-      cancelAnimationFrame(initRaf);
       cancel();
       if (hideTimer) clearTimeout(hideTimer);
       el.removeEventListener('scroll', onScrollClass);
