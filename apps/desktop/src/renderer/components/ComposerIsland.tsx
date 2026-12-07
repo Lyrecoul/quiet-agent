@@ -39,6 +39,7 @@ interface SlashCommandDef {
 
 const SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: '/plan', label: '/plan', desc: '先输出分步实施计划，确认后再动手修改' },
+  { cmd: '/title', label: '/title', desc: '立即用 AI 为当前会话生成标题' },
   { cmd: '/compact', label: '/compact', desc: '立即压缩当前会话的历史上下文' },
   { cmd: '/clear', label: '/clear', desc: '开启新的空白对话' },
 ];
@@ -78,6 +79,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   const sendMessage = useAppStore((s) => s.sendMessage);
   const stopGeneration = useAppStore((s) => s.stopGeneration);
   const compactContext = useAppStore((s) => s.compactContext);
+  const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const startNewConversation = useAppStore((s) => s.startNewConversation);
   const showToast = useAppStore((s) => s.showToast);
 
@@ -299,6 +301,15 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
 
   const applySuggestion = async (item: { key: string; kind: 'slash' | 'mention' }) => {
     if (item.kind === 'slash') {
+      if (item.key === '/title') {
+        setDraft('');
+        if (!activeConvId) {
+          showToast('当前尚无对话内容，无法生成标题');
+          return;
+        }
+        await generateConversationTitle(activeConvId, { force: true });
+        return;
+      }
       if (item.key === '/compact') {
         setDraft('');
         showToast('正在压缩较早上下文…');
@@ -341,6 +352,19 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   };
 
   const canSend = Boolean(draft.trim() || attachments.length > 0) && !runningId;
+
+  const handleSubmit = async () => {
+    if (attachments.length === 0 && draft.trim() === '/title') {
+      setDraft('');
+      if (!activeConvId) {
+        showToast('当前尚无对话内容，无法生成标题');
+        return;
+      }
+      await generateConversationTitle(activeConvId, { force: true });
+      return;
+    }
+    await sendMessage();
+  };
 
   return (
     <div className={`composer-dock${centered ? ' centered-empty' : ''}`} id="composerDock">
@@ -510,7 +534,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                 }
                 if (e.key === 'Enter' && !e.shiftKey && !composing) {
                   e.preventDefault();
-                  void sendMessage();
+                  void handleSubmit();
                 }
               }}
             />
@@ -592,7 +616,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
                 title="发送消息 (Enter)"
                 disabled={!canSend}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => void sendMessage()}
+                onClick={() => void handleSubmit()}
               >
                 <ArrowUp size={15} strokeWidth={2} />
               </button>

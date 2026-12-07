@@ -1399,3 +1399,43 @@
   line-height: 1.48;
   color: var(--text-secondary);
 }
+
+/* Tactile Paper Stepper (used for Every-N-Turns Title Refresh Interval) */
+.quiet-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+.quiet-stepper-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.quiet-stepper-btn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+.quiet-stepper-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.quiet-stepper-value {
+  min-width: 56px;
+  padding: 0 6px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  user-select: none;
+}

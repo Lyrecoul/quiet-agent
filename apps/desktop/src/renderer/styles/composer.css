@@ -120,12 +120,13 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 5px 8px;
+  padding: 5px 9px;
   border-radius: 9px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   font-size: 12px;
-  max-width: 188px;
+  min-width: 0;
+  max-width: min(340px, 100%);
   transform-origin: center bottom;
   backface-visibility: hidden;
 }
@@ -171,6 +172,7 @@
   display: grid;
   place-items: center;
   margin-left: 2px;
+  flex-shrink: 0;
 }
 .attach-remove:hover { color: var(--text-primary); }
 

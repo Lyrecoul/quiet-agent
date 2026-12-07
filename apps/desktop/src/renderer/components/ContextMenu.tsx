@@ -5,6 +5,7 @@ import {
   Pencil,
   Pin,
   Plus,
+  Sparkles,
   StopCircle,
   Trash2,
 } from 'lucide-react';
@@ -15,9 +16,11 @@ export function ContextMenu() {
   const projects = useAppStore((s) => s.projects);
   const conversations = useAppStore((s) => s.conversations);
   const runningConvId = useAppStore((s) => s.runningConvId);
+  const generatingTitleConvIds = useAppStore((s) => s.generatingTitleConvIds);
 
   const closeContextMenu = useAppStore((s) => s.closeContextMenu);
   const togglePinConversation = useAppStore((s) => s.togglePinConversation);
+  const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const moveConversationToProject = useAppStore((s) => s.moveConversationToProject);
   const archiveConversation = useAppStore((s) => s.archiveConversation);
   const deleteConversation = useAppStore((s) => s.deleteConversation);
@@ -32,6 +35,7 @@ export function ContextMenu() {
   const targetProject =
     !ctx.convId && ctx.projectId ? projects.find((p) => p.id === ctx.projectId) ?? null : null;
   const isConvRunning = Boolean(targetConv && runningConvId === targetConv.id);
+  const isConvGeneratingTitle = Boolean(targetConv && generatingTitleConvIds[targetConv.id]);
   const otherProjects = targetConv ? projects.filter((p) => p.id !== targetConv.projectId) : [];
 
   return (
@@ -168,6 +172,21 @@ export function ContextMenu() {
             <span className="ctx-item-left">
               <Pencil size={14} strokeWidth={1.5} />
               重命名
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="ctx-item"
+            disabled={isConvGeneratingTitle}
+            onClick={() => {
+              closeContextMenu();
+              void generateConversationTitle(targetConv.id, { force: true });
+            }}
+          >
+            <span className="ctx-item-left">
+              <Sparkles size={14} strokeWidth={1.5} />
+              {isConvGeneratingTitle ? '正在生成标题…' : 'AI 生成标题'}
             </span>
           </button>
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Folder, MessageSquare, Palette, Plus, Search, Settings } from 'lucide-react';
+import { Folder, MessageSquare, Palette, Plus, Search, Settings, Sparkles } from 'lucide-react';
 import type { ThemeId } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 
@@ -24,10 +24,12 @@ export function CommandPalette() {
   const open = useAppStore((s) => s.commandPaletteOpen);
   const setOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const conversations = useAppStore((s) => s.conversations);
+  const activeConvId = useAppStore((s) => s.activeConvId);
   const projects = useAppStore((s) => s.projects);
   const selectConversation = useAppStore((s) => s.selectConversation);
   const selectProject = useAppStore((s) => s.selectProject);
   const startNewConversation = useAppStore((s) => s.startNewConversation);
+  const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const openSettings = useAppStore((s) => s.openSettings);
   const setTheme = useAppStore((s) => s.setTheme);
 
@@ -78,6 +80,20 @@ export function CommandPalette() {
           setOpen(false);
         },
       },
+      ...(activeConvId
+        ? [
+            {
+              id: 'act:generate-title',
+              group: '快捷操作' as const,
+              label: 'AI 生成当前对话标题',
+              meta: '标题',
+              onSelect: () => {
+                setOpen(false);
+                void generateConversationTitle(activeConvId, { force: true });
+              },
+            },
+          ]
+        : []),
       {
         id: 'act:providers',
         group: '快捷操作',
@@ -117,7 +133,7 @@ export function CommandPalette() {
         (item.meta && item.meta.toLowerCase().includes(q)) ||
         item.group.includes(q)
     );
-  }, [query, conversations, projects, selectConversation, selectProject, startNewConversation, openSettings, setTheme, setOpen]);
+  }, [query, conversations, activeConvId, projects, selectConversation, selectProject, startNewConversation, generateConversationTitle, openSettings, setTheme, setOpen]);
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -177,6 +193,7 @@ export function CommandPalette() {
                   {entry.group === '会话' && <MessageSquare size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
                   {entry.group === '项目工作区' && <Folder size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
                   {entry.id === 'act:new' && <Plus size={14} strokeWidth={1.6} style={{ color: 'var(--text-muted)' }} />}
+                  {entry.id === 'act:generate-title' && <Sparkles size={14} strokeWidth={1.6} style={{ color: 'var(--accent)' }} />}
                   {entry.id === 'act:providers' && <Settings size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
                   {entry.id.startsWith('theme:') && <Palette size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
                   <span className="truncate">{entry.label}</span>

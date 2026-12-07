@@ -12,6 +12,7 @@ import {
   Minus,
   MoreVertical,
   PanelLeft,
+  Pencil,
   Pin,
   Plus,
   Search,
@@ -20,6 +21,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import type { ConversationTitleSource } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { AnimatedFolderIcon, BrandStarIcon } from './icons/BrandAndProviderIcons';
@@ -30,6 +32,7 @@ type WorkspaceFilter = 'all' | 'pinned' | 'working';
 interface HoverCardState {
   convId: string;
   title: string;
+  titleSource?: ConversationTitleSource;
   projectName: string;
   updatedAt: string;
   pinned: boolean;
@@ -54,6 +57,7 @@ export function Sidebar() {
   const activeConvId = useAppStore((s) => s.activeConvId);
   const runningConvId = useAppStore((s) => s.runningConvId);
   const pendingApprovalConvId = useAppStore((s) => s.pendingApprovalConvId);
+  const generatingTitleConvIds = useAppStore((s) => s.generatingTitleConvIds);
   const collapsedProjects = useAppStore((s) => s.collapsedProjects);
   const sidebarRenameTarget = useAppStore((s) => s.sidebarRenameTarget);
 
@@ -632,6 +636,7 @@ export function Sidebar() {
                       {projConvs.map((conv) => {
                         const isRunning = runningConvId === conv.id;
                         const isAwaitingApproval = pendingApprovalConvId === conv.id;
+                        const isGeneratingTitle = Boolean(generatingTitleConvIds[conv.id]);
                         const isSelected = selectMode && selectedSet.has(conv.id);
                         const isRenamingConv =
                           sidebarRenameTarget?.kind === 'conv' && sidebarRenameTarget.id === conv.id;
@@ -670,6 +675,7 @@ export function Sidebar() {
                                 scheduleHoverCard(e.currentTarget, {
                                   convId: conv.id,
                                   title: conv.title,
+                                  titleSource: conv.titleSource,
                                   projectName: proj.name,
                                   updatedAt: conv.updatedAt,
                                   pinned: conv.pinned,
@@ -721,7 +727,11 @@ export function Sidebar() {
                                     {isSelected && <Check size={10} strokeWidth={2.8} />}
                                   </span>
                                 </span>
-                                <span className="conv-title truncate">{conv.title}</span>
+                                <span
+                                  className={`conv-title truncate${isGeneratingTitle ? ' title-generating' : ''}`}
+                                >
+                                  {conv.title}
+                                </span>
 
                                 <div className="conv-meta-rest">
                                   {isAwaitingApproval ? (
@@ -947,6 +957,12 @@ export function Sidebar() {
               <div className="conv-hover-meta">
                 <Pin size={11.5} strokeWidth={1.7} />
                 <span>已固定置顶</span>
+              </div>
+            )}
+            {hoverCard.titleSource === 'manual' && (
+              <div className="conv-hover-meta">
+                <Pencil size={11.5} strokeWidth={1.6} />
+                <span>已手动命名 · 不自动覆盖</span>
               </div>
             )}
           </div>,

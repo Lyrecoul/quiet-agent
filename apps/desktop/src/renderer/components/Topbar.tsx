@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Folder, GitBranch, PanelRight, Pencil, Plus } from 'lucide-react';
+import { Check, ChevronDown, Folder, GitBranch, PanelRight, Pencil, Plus, Sparkles } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 
 export function Topbar() {
@@ -9,16 +9,19 @@ export function Topbar() {
   const activeConvId = useAppStore((s) => s.activeConvId);
   const activePopover = useAppStore((s) => s.activePopover);
   const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
+  const generatingTitleConvIds = useAppStore((s) => s.generatingTitleConvIds);
 
   const setActivePopover = useAppStore((s) => s.setActivePopover);
   const selectProject = useAppStore((s) => s.selectProject);
   const createProject = useAppStore((s) => s.createProject);
   const renameConversation = useAppStore((s) => s.renameConversation);
+  const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const toggleArtifactPane = useAppStore((s) => s.toggleArtifactPane);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0]!;
   const activeConv = conversations.find((c) => c.id === activeConvId) ?? null;
   const displayTitle = activeConv ? activeConv.title : '新对话';
+  const isGeneratingTitle = Boolean(activeConv && generatingTitleConvIds[activeConv.id]);
 
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(displayTitle);
@@ -31,7 +34,13 @@ export function Topbar() {
   useEffect(() => {
     setIsEditingTitle(false);
     setTitleDraft(displayTitle);
-  }, [activeConvId, displayTitle]);
+  }, [activeConvId]);
+
+  useEffect(() => {
+    if (!isEditingTitle) {
+      setTitleDraft(displayTitle);
+    }
+  }, [displayTitle, isEditingTitle]);
 
   useEffect(() => {
     if (isEditingTitle && titleInputRef.current) {
@@ -207,14 +216,23 @@ export function Topbar() {
 
           {/* Right Segment: Hover-Editable Title Field */}
           <div
-            className={`bc-title-field${isEditingTitle ? ' editing' : ''}`}
-            title={activeConv ? '点击或悬停编辑当前对话标题' : '新对话'}
+            className={`bc-title-field${isEditingTitle ? ' editing' : ''}${isGeneratingTitle ? ' generating' : ''}`}
+            title={
+              activeConv
+                ? activeConv.titleSource === 'manual'
+                  ? '点击编辑当前对话标题（已手动命名，不会自动覆盖）'
+                  : '点击或悬停编辑当前对话标题'
+                : '新对话'
+            }
             onClick={() => {
               if (!isEditingTitle) startEdit();
             }}
           >
             <span className="bc-morph-slot bc-title-slot">
-              <span key={activeConvId ?? 'empty'} className="bc-morph-text entering breadcrumb-current truncate">
+              <span
+                key={`${activeConvId ?? 'empty'}:${displayTitle}`}
+                className="bc-morph-text entering breadcrumb-current truncate"
+              >
                 {displayTitle}
               </span>
             </span>
@@ -238,6 +256,27 @@ export function Topbar() {
               onBlur={commitEdit}
               onClick={(e) => e.stopPropagation()}
             />
+            {activeConv && !isEditingTitle && (
+              <button
+                type="button"
+                className={`bc-edit-btn bc-title-gen-btn${isGeneratingTitle ? ' generating' : ''}`}
+                disabled={isGeneratingTitle}
+                title={
+                  isGeneratingTitle
+                    ? '正在生成会话标题…'
+                    : activeConv.titleSource === 'manual'
+                      ? 'AI 重新生成标题（将覆盖手动标题）'
+                      : 'AI 生成标题'
+                }
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void generateConversationTitle(activeConv.id, { force: true });
+                }}
+              >
+                <Sparkles size={12.5} strokeWidth={1.7} />
+              </button>
+            )}
             {activeConv && (
               <button
                 type="button"

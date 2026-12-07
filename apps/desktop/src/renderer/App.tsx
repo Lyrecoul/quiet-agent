@@ -36,6 +36,8 @@ export function App() {
   const handleRunEvent = useAppStore((s) => s.handleRunEvent);
   const hydrateFromDesktop = useAppStore((s) => s.hydrateFromDesktop);
   const applyModelsCatalogPayload = useAppStore((s) => s.applyModelsCatalogPayload);
+  const applyConversationTitleUpdated = useAppStore((s) => s.applyConversationTitleUpdated);
+  const setConversationTitleGenerating = useAppStore((s) => s.setConversationTitleGenerating);
 
   useEffect(() => {
     void hydrateFromDesktop();
@@ -47,6 +49,19 @@ export function App() {
     if (!window.quietAgent?.onModelsCatalogUpdated) return;
     return window.quietAgent.onModelsCatalogUpdated(applyModelsCatalogPayload);
   }, [applyModelsCatalogPayload]);
+
+  useEffect(() => {
+    const unsubUpdated = window.quietAgent?.onConversationTitleUpdated?.(
+      applyConversationTitleUpdated
+    );
+    const unsubGenerating = window.quietAgent?.onConversationTitleGenerating?.(
+      setConversationTitleGenerating
+    );
+    return () => {
+      unsubUpdated?.();
+      unsubGenerating?.();
+    };
+  }, [applyConversationTitleUpdated, setConversationTitleGenerating]);
 
   // Sync design tokens to <html> and <body>
   useEffect(() => {

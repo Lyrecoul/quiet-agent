@@ -1,16 +1,19 @@
 import { create } from 'zustand';
 import {
+  buildFallbackConversationTitle,
   CURATED_PROVIDER_PRESETS,
   DEFAULT_BUILTIN_SEARCH_PROVIDERS,
   DEFAULT_DECISION_MODEL_CONFIG,
   DEFAULT_MODEL_CATALOG,
   DEFAULT_SANDBOX_POLICY,
   DEFAULT_SEARCH_COMMON_OPTIONS,
+  DEFAULT_TITLE_GENERATION_CONFIG,
   DEFAULT_USER_SETTINGS,
   DEFAULT_WEB_SEARCH_SETTINGS,
   FixtureProviderAdapter,
   isSearchProviderReady,
   MVP_WORKSPACE_TOOLS,
+  shouldAutoGenerateTitle,
   type AgentMode,
   type ApprovalDecision,
   type ApprovalResolution,
@@ -19,7 +22,11 @@ import {
   type AttachmentItem,
   type ContextUsageSnapshot,
   type Conversation,
+  type ConversationItem,
+  type ConversationTitleGeneratingPayload,
+  type ConversationTitleUpdatedPayload,
   type DecisionModelConfig,
+  type GenerateConversationTitleResult,
   type LinkOpenPolicy,
   type ModelDefinition,
   type ModelsDevProviderPreset,
@@ -40,6 +47,7 @@ import {
   type SearchTestResult,
   type ThemeId,
   type ThinkingEffort,
+  type TitleGenerationConfig,
   type UserSettings,
   type WorkspaceProject,
 } from '@quiet-agent/core';
@@ -199,6 +207,7 @@ interface AppState {
   runningId: string | null;
   runningConvId: string | null;
   pendingApprovalConvId: string | null;
+  generatingTitleConvIds: Record<string, boolean>;
   sandboxCapabilities: SandboxCapabilities | null;
   sessionAllowRulesByConv: Record<string, string[]>;
 
@@ -212,6 +221,7 @@ interface AppState {
   setPermissionPreset: (preset: PermissionPresetId) => void;
   updateSandboxPolicy: (patch: Partial<SandboxPolicyConfig>) => void;
   updateDecisionModelConfig: (patch: Partial<DecisionModelConfig>) => void;
+  updateTitleGenerationConfig: (patch: Partial<TitleGenerationConfig>) => void;
   addApprovalRule: (input: {
     action: 'allow' | 'deny';
     toolName: string;
@@ -243,6 +253,12 @@ interface AppState {
   startNewConversation: () => void;
   startNewConversationInProject: (projectId: string) => void;
   renameConversation: (convId: string, newTitle: string) => void;
+  generateConversationTitle: (
+    convId: string,
+    options?: { force?: boolean; silent?: boolean }
+  ) => Promise<GenerateConversationTitleResult>;
+  applyConversationTitleUpdated: (payload: ConversationTitleUpdatedPayload) => void;
+  setConversationTitleGenerating: (payload: ConversationTitleGeneratingPayload) => void;
   moveConversationToProject: (convId: string, projectId: string) => void;
   togglePinConversation: (convId: string) => void;
   archiveConversation: (convId: string) => void;
@@ -379,6 +395,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   runningId: null,
   runningConvId: null,
   pendingApprovalConvId: null,
+  generatingTitleConvIds: {},
   sandboxCapabilities: null,
   sessionAllowRulesByConv: {},
 
@@ -438,6 +455,10 @@ export const useAppStore = create<AppState>((set, get) => ({
                   ...DEFAULT_SEARCH_COMMON_OPTIONS,
                   ...(settings.webSearch?.commonOptions ?? {}),
                 },
+              },
+              titleGeneration: {
+                ...DEFAULT_TITLE_GENERATION_CONFIG,
+                ...(settings.titleGeneration ?? {}),
               },
               activeModelId: validModel,
               activeThinkingEffort:
@@ -523,6 +544,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextDm = { ...DEFAULT_DECISION_MODEL_CONFIG, ...(get().settings.decisionModel ?? {}), ...patch };
     set((s) => ({ settings: { ...s.settings, decisionModel: nextDm } }));
     void window.quietAgent?.updateSettings?.({ decisionModel: nextDm });
+  },
+  updateTitleGenerationConfig: (patch) => {
+    const cur = {
+      ...DEFAULT_TITLE_GENERATION_CONFIG,
+      ...(get().settings.titleGeneration ?? {}),
+    };
+    const nextCfg: TitleGenerationConfig = {
+      ...cur,
+      ...patch,
+      everyNTurns: Math.max(
+        2,
+        Math.min(50, Math.floor(Number(patch.everyNTurns ?? cur.everyNTurns) || 3))
+      ),
+    };
+    set((s) => ({ settings: { ...s.settings, titleGeneration: nextCfg } }));
+    void window.quietAgent?.updateSettings?.({ titleGeneration: nextCfg });
   },
   addApprovalRule: (input) => {
     const cleanPattern = input.pattern?.trim() || undefined;
@@ -834,12 +871,160 @@ export const useAppStore = create<AppState>((set, get) => ({
   renameConversation: (convId, newTitle) => {
     const clean = newTitle.trim();
     if (!clean) return;
-    void window.quietAgent?.updateConversation?.(convId, { title: clean });
+    const cur = get().conversations.find((c) => c.id === convId);
+    if (cur && clean === cur.title) return;
+    void window.quietAgent?.updateConversation?.(convId, {
+      title: clean,
+      titleSource: 'manual',
+    });
+    set((s) => {
+      const nextGenerating = { ...s.generatingTitleConvIds };
+      delete nextGenerating[convId];
+      return {
+        conversations: s.conversations.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                title: clean,
+                titleSource: 'manual',
+                updatedAt: new Date().toISOString(),
+              }
+            : c
+        ),
+        generatingTitleConvIds: nextGenerating,
+      };
+    });
+  },
+
+  applyConversationTitleUpdated: (payload) => {
     set((s) => ({
       conversations: s.conversations.map((c) =>
-        c.id === convId ? { ...c, title: clean, updatedAt: new Date().toISOString() } : c
+        c.id === payload.conversationId
+          ? {
+              ...c,
+              title: payload.title,
+              titleSource: payload.titleSource,
+              titleAutoGeneratedAtTurn: payload.titleAutoGeneratedAtTurn,
+              updatedAt: payload.updatedAt,
+            }
+          : c
       ),
     }));
+  },
+
+  setConversationTitleGenerating: (payload) => {
+    set((s) => {
+      const next = { ...s.generatingTitleConvIds };
+      if (payload.generating) {
+        next[payload.conversationId] = true;
+      } else {
+        delete next[payload.conversationId];
+      }
+      return { generatingTitleConvIds: next };
+    });
+  },
+
+  generateConversationTitle: async (convId, options) => {
+    const force = options?.force ?? true;
+    const silent = options?.silent ?? false;
+
+    if (window.quietAgent?.generateConversationTitle) {
+      try {
+        const res = await window.quietAgent.generateConversationTitle(convId, { force });
+        if (res.status === 'ok' && res.conversation) {
+          get().applyConversationTitleUpdated({
+            conversationId: res.conversation.id,
+            title: res.conversation.title,
+            titleSource: res.conversation.titleSource ?? 'auto',
+            titleAutoGeneratedAtTurn: res.conversation.titleAutoGeneratedAtTurn,
+            updatedAt: res.conversation.updatedAt,
+          });
+        } else if (!silent && res.message) {
+          get().showToast(res.message);
+        }
+        return res;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '标题生成失败';
+        if (!silent) get().showToast(message);
+        return { status: 'error', message };
+      }
+    }
+
+    // Browser preview fallback (no Electron IPC)
+    const state = get();
+    const conv = state.conversations.find((c) => c.id === convId);
+    if (!conv) return { status: 'skipped', message: '会话不存在' };
+    const turns = state.turnsByConv[convId] ?? [];
+    const completedTurns = turns.filter((t) => t.status === 'completed').length;
+    const cfg = state.settings.titleGeneration ?? DEFAULT_TITLE_GENERATION_CONFIG;
+
+    if (!force && !shouldAutoGenerateTitle({ conversation: conv, completedTurns, config: cfg })) {
+      return { status: 'skipped' };
+    }
+    if (turns.length === 0) {
+      const message = '当前会话尚无内容，无法生成标题';
+      if (!silent) get().showToast(message);
+      return { status: 'skipped', message };
+    }
+
+    get().setConversationTitleGenerating({ conversationId: convId, generating: true });
+    try {
+      await new Promise((r) => setTimeout(r, 320));
+      const latestConv = get().conversations.find((c) => c.id === convId);
+      if (!latestConv || (!force && latestConv.titleSource === 'manual')) {
+        return { status: 'skipped', message: '标题已被手动修改，已保留您的标题' };
+      }
+      const syntheticItems: ConversationItem[] = turns.flatMap((t) => {
+        const out: ConversationItem[] = [
+          {
+            id: `${t.id}_u`,
+            conversationId: convId,
+            turnId: t.id,
+            createdAt: latestConv.updatedAt,
+            type: 'user_message',
+            text: t.userText,
+            attachmentIds: (t.attachments ?? []).map((a) => a.id),
+            attachments: t.attachments,
+          },
+        ];
+        const reply = t.streamChunks?.join('') ?? '';
+        if (reply.trim()) {
+          out.push({
+            id: `${t.id}_a`,
+            conversationId: convId,
+            turnId: t.id,
+            createdAt: latestConv.updatedAt,
+            type: 'assistant_message',
+            text: reply,
+            status: 'completed',
+            modelId: latestConv.modelId,
+          });
+        }
+        return out;
+      });
+      const generated = buildFallbackConversationTitle(syntheticItems);
+      if (!generated) {
+        const message = '无法从当前对话提取标题';
+        if (!silent) get().showToast(message);
+        return { status: 'skipped', message };
+      }
+      const updatedConv: Conversation = {
+        ...latestConv,
+        title: generated,
+        titleSource: 'auto',
+        titleAutoGeneratedAtTurn: Math.max(1, completedTurns),
+      };
+      get().applyConversationTitleUpdated({
+        conversationId: updatedConv.id,
+        title: updatedConv.title,
+        titleSource: 'auto',
+        titleAutoGeneratedAtTurn: updatedConv.titleAutoGeneratedAtTurn,
+        updatedAt: updatedConv.updatedAt,
+      });
+      return { status: 'ok', conversation: updatedConv, title: updatedConv.title };
+    } finally {
+      get().setConversationTitleGenerating({ conversationId: convId, generating: false });
+    }
   },
 
   moveConversationToProject: (convId, projectId) => {
@@ -900,9 +1085,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       const nextConvs = s.conversations.filter((c) => !idSet.has(c.id));
       const nextTurnsByConv = { ...s.turnsByConv };
       const nextSessionRules = { ...s.sessionAllowRulesByConv };
+      const nextGeneratingTitles = { ...s.generatingTitleConvIds };
       for (const id of uniqueIds) {
         delete nextTurnsByConv[id];
         delete nextSessionRules[id];
+        delete nextGeneratingTitles[id];
       }
 
       nextActiveId = activeDeleted
@@ -913,6 +1100,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         conversations: nextConvs,
         turnsByConv: nextTurnsByConv,
         sessionAllowRulesByConv: nextSessionRules,
+        generatingTitleConvIds: nextGeneratingTitles,
         activeConvId: nextActiveId,
         loadingConvId: s.loadingConvId && idSet.has(s.loadingConvId) ? null : s.loadingConvId,
         pendingApprovalConvId:
@@ -2171,6 +2359,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         const created = await window.quietAgent.createConversation({
           projectId: s.activeProjectId,
           title,
+          titleSource: 'placeholder',
         });
         convId = created.id;
         newlyCreatedConv = created;
@@ -2181,6 +2370,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           id: convId,
           projectId: s.activeProjectId,
           title,
+          titleSource: 'placeholder',
           pinned: false,
           archived: false,
           modelId: s.settings.activeModelId,
@@ -2262,6 +2452,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ runningId: turnId, runningConvId: convId });
     const model = s.models.find((m) => m.id === s.settings.activeModelId) ?? s.models[0]!;
     try {
+      let browserCompleted = false;
       for await (const ev of browserFixture.stream({
         runId: turnId,
         conversationId: convId,
@@ -2282,7 +2473,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         thinkingEffort: s.settings.activeThinkingEffort,
         signal: controller.signal,
       })) {
+        if (ev.type === 'run.completed') browserCompleted = true;
         get().handleRunEvent(ev);
+      }
+      if (browserCompleted && !controller.signal.aborted) {
+        void get().generateConversationTitle(convId, { force: false, silent: true });
       }
     } catch {
       get().handleRunEvent({ type: 'run.cancelled', runId: turnId, conversationId: convId });

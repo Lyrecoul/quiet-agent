@@ -7,6 +7,7 @@ import {
   EyeOff,
   Globe,
   KeyRound,
+  Minus,
   Plus,
   RefreshCw,
   Search,
@@ -21,6 +22,7 @@ import {
 import {
   DEFAULT_DECISION_MODEL_CONFIG,
   DEFAULT_SANDBOX_POLICY,
+  DEFAULT_TITLE_GENERATION_CONFIG,
   PERMISSION_PRESET_META,
   type DecisionModelMode,
   type LinkOpenPolicy,
@@ -34,6 +36,7 @@ import {
   type ReadingMeasureId,
   type SandboxMode,
   type ThemeId,
+  type TitleGenerationTiming,
 } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
@@ -145,6 +148,7 @@ export function SettingsModal() {
   const settings = useAppStore((s) => s.settings);
   const sandboxSettings = settings.sandbox ?? DEFAULT_SANDBOX_POLICY;
   const decisionModelSettings = settings.decisionModel ?? DEFAULT_DECISION_MODEL_CONFIG;
+  const titleGenSettings = settings.titleGeneration ?? DEFAULT_TITLE_GENERATION_CONFIG;
   const approvalRules = settings.approvalRules ?? [];
   const linkOpenPolicy = settings.linkOpenPolicy ?? 'ask';
   const trustedLinkDomains = settings.trustedLinkDomains ?? [];
@@ -163,6 +167,7 @@ export function SettingsModal() {
   const setPermissionPreset = useAppStore((s) => s.setPermissionPreset);
   const updateSandboxPolicy = useAppStore((s) => s.updateSandboxPolicy);
   const updateDecisionModelConfig = useAppStore((s) => s.updateDecisionModelConfig);
+  const updateTitleGenerationConfig = useAppStore((s) => s.updateTitleGenerationConfig);
   const addApprovalRule = useAppStore((s) => s.addApprovalRule);
   const removeApprovalRule = useAppStore((s) => s.removeApprovalRule);
   const sandboxCapabilities = useAppStore((s) => s.sandboxCapabilities);
@@ -839,7 +844,90 @@ export function SettingsModal() {
                   )}
                 </div>
 
-                {/* Section 4: Interaction & Display Preferences */}
+                {/* Section 4: Automatic Conversation Title Generation */}
+                <div className="settings-section-label" style={{ marginTop: 22 }}>
+                  <Sparkles size={12.5} strokeWidth={1.7} />
+                  <span>会话标题自动生成</span>
+                </div>
+
+                <div className="setting-row" style={{ borderTop: 'none', paddingTop: 4 }}>
+                  <div>
+                    <div className="setting-row-title">自动生成时机</div>
+                    <div className="setting-row-desc">
+                      手动重命名后的会话将被锁定，不再被自动覆盖（除非主动点击「AI 生成标题」或输入 <code className="mono">/title</code>）
+                    </div>
+                  </div>
+                  <GlisseSegmented<TitleGenerationTiming>
+                    value={titleGenSettings.timing}
+                    onChange={(timing) => updateTitleGenerationConfig({ timing })}
+                    options={[
+                      { value: 'off', label: '关闭' },
+                      { value: 'first_turn', label: '仅首轮' },
+                      { value: 'every_n_turns', label: '每 N 轮' },
+                      { value: 'every_turn', label: '每轮更新' },
+                    ]}
+                  />
+                </div>
+
+                {titleGenSettings.timing === 'every_n_turns' && (
+                  <div className="setting-row">
+                    <div>
+                      <div className="setting-row-title">更新间隔轮数 (N)</div>
+                      <div className="setting-row-desc">
+                        首轮对话结束后先生成初始标题，之后每新增 {titleGenSettings.everyNTurns} 轮对话自动精炼一次
+                      </div>
+                    </div>
+                    <div className="quiet-stepper" role="group" aria-label="每 N 轮更新间隔">
+                      <button
+                        type="button"
+                        className="quiet-stepper-btn"
+                        disabled={titleGenSettings.everyNTurns <= 2}
+                        title="减少轮数"
+                        onClick={() =>
+                          updateTitleGenerationConfig({
+                            everyNTurns: Math.max(2, titleGenSettings.everyNTurns - 1),
+                          })
+                        }
+                      >
+                        <Minus size={12.5} strokeWidth={1.8} />
+                      </button>
+                      <span className="quiet-stepper-value mono">
+                        每 {titleGenSettings.everyNTurns} 轮
+                      </span>
+                      <button
+                        type="button"
+                        className="quiet-stepper-btn"
+                        disabled={titleGenSettings.everyNTurns >= 20}
+                        title="增加轮数"
+                        onClick={() =>
+                          updateTitleGenerationConfig({
+                            everyNTurns: Math.min(20, titleGenSettings.everyNTurns + 1),
+                          })
+                        }
+                      >
+                        <Plus size={12.5} strokeWidth={1.8} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">标题生成模型</div>
+                    <div className="setting-row-desc">
+                      同时用于自动生成与手动触发「AI 生成标题」；推荐选用轻量低延迟模型（自动关闭深度思考）
+                    </div>
+                  </div>
+                  <div style={{ width: 224, flexShrink: 0 }}>
+                    <QuietSelect<string>
+                      value={titleGenSettings.modelId}
+                      options={decisionModelOptions}
+                      onChange={(modelId) => updateTitleGenerationConfig({ modelId })}
+                    />
+                  </div>
+                </div>
+
+                {/* Section 5: Interaction & Display Preferences */}
                 <div className="settings-section-label" style={{ marginTop: 22 }}>
                   对话与交互行为
                 </div>

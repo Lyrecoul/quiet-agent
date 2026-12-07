@@ -7,11 +7,14 @@ import {
   buildWebSearchTools,
   collectConversationDocumentIds,
   compactConversationHistory,
+  countCompletedConversationTurns,
   DEFAULT_MODEL_CATALOG,
+  DEFAULT_TITLE_GENERATION_CONFIG,
   detectSandboxCapabilities,
   DOCUMENT_ATTACHMENT_TOOLS,
   DocumentValidationError,
   fetchModelsDevCatalog,
+  generateConversationTitle,
   isSearchProviderReady,
   listWorkspaceFiles,
   LocalDocumentStore,
@@ -19,6 +22,7 @@ import {
   PendingApprovalRegistry,
   ProviderRegistry,
   runAgentLoop,
+  shouldAutoGenerateTitle,
   testSearchProvider,
   type AgentMode,
   type ApprovalDecision,
@@ -26,7 +30,12 @@ import {
   type CompactContextResult,
   type Conversation,
   type ConversationItem,
+  type ConversationTitleGeneratingPayload,
+  type ConversationTitleSource,
+  type ConversationTitleUpdatedPayload,
   type DecisionModelTarget,
+  type GenerateConversationTitleOptions,
+  type GenerateConversationTitleResult,
   type LocalToolDefinition,
   type ModelDefinition,
   type ModelsDevRefreshResult,
@@ -124,18 +133,67 @@ const registry = new ProviderRegistry();
 const approvalGate = new PendingApprovalRegistry();
 const activeRuns = new Map<string, AbortController>();
 const sessionAllowedByConv = new Map<string, Set<string>>();
+const activeTitleJobs = new Map<string, AbortController>();
+const titleVersionByConv = new Map<string, number>();
 let storage: LocalHarnessStorage;
 let documentStore: LocalDocumentStore;
+
+function estimateOffscreenHtmlHeight(html: string): number {
+  const imgCount = (html.match(/<img\b/gi) ?? []).length;
+  const blockCount = (html.match(/<(?:p|li|tr|h[1-6]|table)\b/gi) ?? []).length;
+  // Strip style block and data URIs before estimating prose character wrapping
+  const visibleText = html
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/data:[^"'\s>]+/gi, '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const estLines = Math.ceil(visibleText.length / 42);
+  const estimated = 280 + imgCount * 480 + blockCount * 22 + estLines * 24;
+  return Math.max(1280, Math.min(3600, estimated));
+}
+
+function cropTrailingWhiteMargin(image: Electron.NativeImage, minHeight = 640): Electron.NativeImage {
+  const { width, height } = image.getSize();
+  if (width <= 0 || height <= minHeight) return image;
+  const bmp = image.toBitmap({ scaleFactor: 1 });
+  if (bmp.length !== width * height * 4) return image;
+
+  const rowStride = width * 4;
+  let lastContentRow = -1;
+  // Scan bottom-up sampling every 4th pixel for sub-millisecond speed
+  for (let y = height - 1; y >= 0; y--) {
+    const rowStart = y * rowStride;
+    for (let x = 0; x < width; x += 4) {
+      const idx = rowStart + x * 4;
+      const b = bmp[idx]!;
+      const g = bmp[idx + 1]!;
+      const r = bmp[idx + 2]!;
+      if (r < 248 || g < 248 || b < 248) {
+        lastContentRow = y;
+        break;
+      }
+    }
+    if (lastContentRow >= 0) break;
+  }
+
+  if (lastContentRow < 0) return image;
+  const targetHeight = Math.max(minHeight, Math.min(height, lastContentRow + 56));
+  if (targetHeight >= height - 24) return image;
+  return image.crop({ x: 0, y: 0, width, height: targetHeight });
+}
 
 async function renderHtmlPageOffscreen(
   html: string
 ): Promise<{ mimeType: string; dataUrl: string } | null> {
   let win: BrowserWindow | null = null;
   try {
+    const captureWidth = 960;
+    const captureHeight = estimateOffscreenHtmlHeight(html);
     win = new BrowserWindow({
       show: false,
-      width: 960,
-      height: 1280,
+      width: captureWidth,
+      height: captureHeight,
       backgroundColor: '#ffffff',
       webPreferences: {
         offscreen: true,
@@ -147,10 +205,16 @@ async function renderHtmlPageOffscreen(
     });
     const encoded = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
     await win.loadURL(encoded);
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    const image = await win.webContents.capturePage({ x: 0, y: 0, width: 960, height: 1280 });
-    if (image.isEmpty()) return null;
-    const jpeg = image.toJPEG(85);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const rawImage = await win.webContents.capturePage({
+      x: 0,
+      y: 0,
+      width: captureWidth,
+      height: captureHeight,
+    });
+    if (rawImage.isEmpty()) return null;
+    const cropped = cropTrailingWhiteMargin(rawImage);
+    const jpeg = cropped.toJPEG(84);
     return {
       mimeType: 'image/jpeg',
       dataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
@@ -253,6 +317,207 @@ function broadcastModelsCatalogUpdated(): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed()) {
       win.webContents.send('models:catalogUpdated', payload);
+    }
+  }
+}
+
+function broadcastConversationTitleUpdated(payload: ConversationTitleUpdatedPayload): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('conversations:titleUpdated', payload);
+    }
+  }
+}
+
+function broadcastConversationTitleGenerating(payload: ConversationTitleGeneratingPayload): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('conversations:titleGenerating', payload);
+    }
+  }
+}
+
+function bumpTitleVersionAndAbort(conversationId: string): number {
+  const next = (titleVersionByConv.get(conversationId) ?? 0) + 1;
+  titleVersionByConv.set(conversationId, next);
+  const running = activeTitleJobs.get(conversationId);
+  if (running) {
+    activeTitleJobs.delete(conversationId);
+    running.abort();
+    broadcastConversationTitleGenerating({ conversationId, generating: false });
+  }
+  return next;
+}
+
+function resolveTitleGenerationTarget(
+  settings: UserSettings,
+  preferredModelId?: string
+): {
+  provider: ProviderConfig;
+  model: ModelDefinition;
+  apiKey?: string;
+} {
+  const allModels = storage.listModels();
+  const allProviders = storage.listProviders();
+  const titleCfg = settings.titleGeneration ?? DEFAULT_TITLE_GENERATION_CONFIG;
+
+  const tryResolveByModelId = (modelId: string | undefined) => {
+    if (!modelId) return null;
+    const model =
+      allModels.find((m) => m.id === modelId) ??
+      DEFAULT_MODEL_CATALOG.find((m) => m.id === modelId);
+    if (!model) return null;
+    const provider = allProviders.find((p) => p.id === model.providerId && p.enabled);
+    if (!provider) return null;
+    const apiKey =
+      provider.protocol === 'fixture' ? undefined : storage.getDecryptedApiKey(provider.id);
+    if (provider.protocol !== 'fixture' && provider.authMode !== 'none' && !apiKey) {
+      return null;
+    }
+    return { provider, model, apiKey };
+  };
+
+  if (titleCfg.modelId && titleCfg.modelId !== 'follow_active') {
+    const dedicated = tryResolveByModelId(titleCfg.modelId);
+    if (dedicated) return dedicated;
+  }
+
+  const preferred =
+    tryResolveByModelId(preferredModelId) ?? tryResolveByModelId(settings.activeModelId);
+  if (preferred) return preferred;
+
+  // Fallback to raw lookup so error message accurately reports the missing provider API key
+  const fallbackModelId =
+    (titleCfg.modelId && titleCfg.modelId !== 'follow_active' ? titleCfg.modelId : undefined) ??
+    preferredModelId ??
+    settings.activeModelId;
+  const fallbackModel =
+    allModels.find((m) => m.id === fallbackModelId) ??
+    DEFAULT_MODEL_CATALOG.find((m) => m.id === fallbackModelId) ??
+    allModels[0] ??
+    DEFAULT_MODEL_CATALOG[0]!;
+  const fallbackProvider =
+    allProviders.find((p) => p.id === fallbackModel.providerId) ??
+    allProviders.find((p) => p.protocol === 'fixture')!;
+  const fallbackApiKey =
+    fallbackProvider.protocol === 'fixture'
+      ? undefined
+      : storage.getDecryptedApiKey(fallbackProvider.id);
+
+  return {
+    provider: fallbackProvider,
+    model: fallbackModel,
+    apiKey: fallbackApiKey,
+  };
+}
+
+async function runConversationTitleGeneration(
+  conversationId: string,
+  options: { force: boolean; preferredModelId?: string }
+): Promise<GenerateConversationTitleResult> {
+  const conv = storage.listConversations().find((c) => c.id === conversationId);
+  if (!conv) {
+    return { status: 'skipped', message: '会话不存在' };
+  }
+
+  const settings = storage.getSettings();
+  const titleCfg = settings.titleGeneration ?? DEFAULT_TITLE_GENERATION_CONFIG;
+  const items = storage.getConversationItems(conversationId);
+  const completedTurns = countCompletedConversationTurns(items);
+
+  if (!options.force) {
+    if (
+      !shouldAutoGenerateTitle({
+        conversation: conv,
+        completedTurns,
+        config: titleCfg,
+      })
+    ) {
+      return { status: 'skipped' };
+    }
+  } else if (items.length === 0) {
+    return { status: 'skipped', message: '当前会话尚无内容，无法生成标题' };
+  }
+
+  // Abort any prior in-flight title generation for this conversation
+  const prevJob = activeTitleJobs.get(conversationId);
+  if (prevJob) {
+    prevJob.abort();
+  }
+  const controller = new AbortController();
+  activeTitleJobs.set(conversationId, controller);
+  const startVersion = titleVersionByConv.get(conversationId) ?? 0;
+
+  broadcastConversationTitleGenerating({ conversationId, generating: true });
+
+  try {
+    const target = resolveTitleGenerationTarget(
+      settings,
+      options.preferredModelId ?? conv.modelId ?? settings.activeModelId
+    );
+    const adapter = registry.get(target.provider.protocol);
+
+    const outcome = await generateConversationTitle({
+      conversationId,
+      items,
+      currentTitle: conv.title,
+      currentTitleSource: conv.titleSource,
+      provider: target.provider,
+      model: target.model,
+      credentials: { mode: target.provider.authMode, apiKey: target.apiKey },
+      adapter,
+      timeoutMs: titleCfg.timeoutMs,
+      signal: controller.signal,
+    });
+
+    if (outcome.status !== 'ok') {
+      return { status: outcome.status, message: outcome.message };
+    }
+
+    // Re-read latest conversation state to prevent race conditions with manual rename or deletion
+    const latestConv = storage.listConversations().find((c) => c.id === conversationId);
+    if (!latestConv) {
+      return { status: 'skipped', message: '会话已删除' };
+    }
+    if ((titleVersionByConv.get(conversationId) ?? 0) !== startVersion) {
+      return { status: 'skipped', message: '标题已被手动修改，已保留您的标题' };
+    }
+    if (!options.force && latestConv.titleSource === 'manual') {
+      return { status: 'skipped', message: '标题已被手动修改，已保留您的标题' };
+    }
+
+    const updated = storage.updateConversation(
+      conversationId,
+      {
+        title: outcome.title,
+        titleSource: 'auto',
+        titleAutoGeneratedAtTurn: Math.max(1, completedTurns),
+      },
+      { preserveUpdatedAt: true }
+    );
+
+    broadcastConversationTitleUpdated({
+      conversationId: updated.id,
+      title: updated.title,
+      titleSource: updated.titleSource ?? 'auto',
+      titleAutoGeneratedAtTurn: updated.titleAutoGeneratedAtTurn,
+      updatedAt: updated.updatedAt,
+    });
+
+    return {
+      status: 'ok',
+      conversation: updated,
+      title: updated.title,
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : '标题生成失败',
+    };
+  } finally {
+    if (activeTitleJobs.get(conversationId) === controller) {
+      activeTitleJobs.delete(conversationId);
+      broadcastConversationTitleGenerating({ conversationId, generating: false });
     }
   }
 }
@@ -407,18 +672,42 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('conversations:list', (_e, projectId?: string) => storage.listConversations(projectId));
-  ipcMain.handle('conversations:create', (_e, input: { projectId: string; title?: string }) =>
-    storage.createConversation(input)
+  ipcMain.handle(
+    'conversations:create',
+    (_e, input: { projectId: string; title?: string; titleSource?: ConversationTitleSource }) =>
+      storage.createConversation(input)
   );
   ipcMain.handle(
     'conversations:update',
     (
       _e,
       conversationId: string,
-      patch: Partial<Pick<Conversation, 'title' | 'pinned' | 'archived' | 'projectId'>>
-    ) => storage.updateConversation(conversationId, patch)
+      patch: Partial<
+        Pick<
+          Conversation,
+          'title' | 'titleSource' | 'titleAutoGeneratedAtTurn' | 'pinned' | 'archived' | 'projectId'
+        >
+      >
+    ) => {
+      if (patch.title !== undefined && patch.titleSource !== 'auto') {
+        const cur = storage.listConversations().find((c) => c.id === conversationId);
+        if (patch.titleSource === 'manual' || (cur && patch.title.trim() !== cur.title)) {
+          bumpTitleVersionAndAbort(conversationId);
+        }
+      }
+      return storage.updateConversation(conversationId, patch);
+    }
+  );
+  ipcMain.handle(
+    'conversations:generateTitle',
+    (_e, conversationId: string, options?: GenerateConversationTitleOptions) =>
+      runConversationTitleGeneration(conversationId, {
+        force: options?.force ?? true,
+      })
   );
   ipcMain.handle('conversations:delete', (_e, conversationId: string) => {
+    bumpTitleVersionAndAbort(conversationId);
+    titleVersionByConv.delete(conversationId);
     storage.deleteConversation(conversationId);
     sessionAllowedByConv.delete(conversationId);
   });
@@ -690,6 +979,7 @@ function registerIpcHandlers(): void {
           attachedDocIds.length > 0
         );
 
+        let runCompletedCleanly = false;
         for await (const ev of runAgentLoop({
           runId,
           conversationId: input.conversationId,
@@ -731,7 +1021,17 @@ function registerIpcHandlers(): void {
           if (ev.type === 'artifact.upserted') {
             storage.upsertArtifact(input.conversationId, ev.artifact);
           }
+          if (ev.type === 'run.completed') {
+            runCompletedCleanly = true;
+          }
           emit(ev);
+        }
+
+        if (runCompletedCleanly && !controller.signal.aborted) {
+          void runConversationTitleGeneration(input.conversationId, {
+            force: false,
+            preferredModelId: input.modelId,
+          });
         }
       } catch (err) {
         if (controller.signal.aborted) {

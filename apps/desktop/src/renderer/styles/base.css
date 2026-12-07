@@ -101,13 +101,14 @@ button:focus-visible {
   background-color: var(--border-strong);
 }
 @supports (scrollbar-color: auto) {
-  .stage-scroll, .artifact-body, .settings-body, .ms-list, .spec-view {
+  .stage-scroll, .artifact-body, .settings-body, .attach-preview-body, .ms-list, .spec-view {
     scrollbar-width: thin;
     scrollbar-color: transparent transparent;
   }
   .stage-scroll:hover, .stage-scroll.is-scrolling,
   .artifact-body:hover, .artifact-body.is-scrolling,
   .settings-body:hover, .settings-body.is-scrolling,
+  .attach-preview-body:hover, .attach-preview-body.is-scrolling,
   .ms-list:hover, .ms-list.is-scrolling,
   .spec-view:hover, .spec-view.is-scrolling {
     scrollbar-color: var(--border-default) transparent;

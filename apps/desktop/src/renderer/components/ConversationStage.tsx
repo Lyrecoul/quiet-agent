@@ -18,7 +18,6 @@ import {
   Shield,
   Sparkles,
   Terminal,
-  X,
 } from 'lucide-react';
 import type { AgentMode, AttachmentItem } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
@@ -29,6 +28,7 @@ import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
 import { ApprovalCard } from './ApprovalCard';
 import { HighlightedCode } from './HighlightedCode';
+import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import type { ChatTurn, CompactionBannerState, TraceStepItem } from '../data/seedData';
 import { formatTokensCompact } from '../utils/time';
 import { formatAttachmentSize } from '../utils/attachments';
@@ -607,21 +607,14 @@ export function ConversationStage() {
     await editTurnPrompt(activeConvId, targetId, nextText);
   }, [activeConvId, editingTurnId, editingInitialText, editTurnPrompt, runningId]);
 
+  const handleClosePreview = useCallback(() => {
+    setPreviewAttachment(null);
+  }, []);
+
   useEffect(() => {
     setEditingTurnId(null);
     setPreviewAttachment(null);
   }, [activeConvId]);
-
-  useEffect(() => {
-    if (!previewAttachment) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setPreviewAttachment(null);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [previewAttachment]);
 
   useEffect(() => {
     if (!editingTurnId) return;
@@ -853,17 +846,19 @@ export function ConversationStage() {
                                   type="button"
                                   className="user-attach-file-pill"
                                   title={
-                                    att.textContent !== undefined
+                                    att.textContent !== undefined || (att.pageImages && att.pageImages.length > 0)
                                       ? `${att.name} · ${formatAttachmentSize(att.sizeBytes)}（点击预览内容）`
                                       : `${att.name} · ${formatAttachmentSize(att.sizeBytes)}`
                                   }
                                   onClick={() => {
-                                    if (att.textContent !== undefined) setPreviewAttachment(att);
+                                    if (att.textContent !== undefined || (att.pageImages && att.pageImages.length > 0)) {
+                                      setPreviewAttachment(att);
+                                    }
                                   }}
                                 >
                                   <Paperclip size={11.5} strokeWidth={1.7} />
                                   <span className="mono user-attach-ext">{att.extLabel}</span>
-                                  <span className="truncate">{att.name}</span>
+                                  <span className="user-attach-name truncate">{att.name}</span>
                                   <span className="mono user-attach-size">
                                     {att.documentMeta
                                       ? `${att.documentMeta.pageCount}页 · ${formatAttachmentSize(att.sizeBytes)}`
@@ -1304,70 +1299,7 @@ export function ConversationStage() {
 
       {!isEmpty && <ComposerIsland showScrollDown={showScrollDown} onScrollToLatest={scrollToLatest} />}
 
-      {previewAttachment && (
-        <div
-          className="modal-backdrop open"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setPreviewAttachment(null);
-          }}
-        >
-          <div
-            className="attach-preview-modal elevated-popover"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`预览附件 ${previewAttachment.name}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="attach-preview-head">
-              <div className="attach-preview-title">
-                <span className="mono user-attach-ext">{previewAttachment.extLabel}</span>
-                <span className="truncate">{previewAttachment.name}</span>
-                <span className="mono user-attach-size">
-                  {formatAttachmentSize(previewAttachment.sizeBytes)}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="canvas-icon-btn"
-                style={{ width: 26, height: 26 }}
-                aria-label="关闭预览"
-                onClick={() => setPreviewAttachment(null)}
-              >
-                <X size={15} strokeWidth={1.6} />
-              </button>
-            </div>
-            <div className="attach-preview-body">
-              {previewAttachment.imageDataUrl ? (
-                <img
-                  src={previewAttachment.imageDataUrl}
-                  alt={previewAttachment.name}
-                  className="attach-preview-img"
-                />
-              ) : (
-                <>
-                  {previewAttachment.pageImages && previewAttachment.pageImages.length > 0 && (
-                    <div className="attach-preview-pages">
-                      {previewAttachment.pageImages.map((pageImg) => (
-                        <figure key={pageImg.pageNumber} className="attach-preview-page-card">
-                          <img
-                            src={pageImg.dataUrl}
-                            alt={pageImg.label ?? `第 ${pageImg.pageNumber} 页`}
-                            className="attach-preview-page-img"
-                          />
-                          <figcaption className="mono">
-                            {pageImg.label ?? `第 ${pageImg.pageNumber} 页`}
-                          </figcaption>
-                        </figure>
-                      ))}
-                    </div>
-                  )}
-                  <pre className="attach-preview-text mono">{previewAttachment.textContent ?? ''}</pre>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <AttachmentPreviewModal attachment={previewAttachment} onClose={handleClosePreview} />
     </div>
   );
 }

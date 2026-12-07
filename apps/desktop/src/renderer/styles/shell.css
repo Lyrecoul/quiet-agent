@@ -1186,6 +1186,27 @@ body.sticky-prompt-mode .topbar::before {
 .bc-edit-btn .ico-check { display: none; }
 .bc-title-field.editing .bc-edit-btn .ico-pencil { display: none; }
 .bc-title-field.editing .bc-edit-btn .ico-check { display: block; }
+.bc-title-gen-btn:hover {
+  color: var(--accent);
+}
+.bc-title-field.generating .bc-title-gen-btn {
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.bc-title-field.generating .bc-title-gen-btn svg {
+  animation: quietTitlePulse 1.3s ease-in-out infinite;
+}
+.bc-title-field.generating .breadcrumb-current,
+.conv-title.title-generating {
+  animation: quietTitlePulse 1.3s ease-in-out infinite;
+}
+@keyframes quietTitlePulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
 
 .topbar-right {
   display: flex;
