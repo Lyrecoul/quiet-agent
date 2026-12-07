@@ -102,6 +102,8 @@ export interface AgentLoopParams {
   credentials: ResolvedCredentials;
   adapter: ProviderAdapter;
   systemPrompt: string;
+  compactionSystemPrompt?: string;
+  decisionModelSystemPrompt?: string;
   initialHistory: ConversationItem[];
   thinkingEffort: ThinkingEffort | null;
   permissionPreset: PermissionPresetId;
@@ -189,6 +191,8 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     credentials,
     adapter,
     systemPrompt,
+    compactionSystemPrompt,
+    decisionModelSystemPrompt,
     thinkingEffort,
     permissionPreset,
     workspaceRoot,
@@ -247,6 +251,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
             credentials,
             adapter,
             systemPrompt,
+            compactionSystemPrompt,
             tools,
             preserveRecentTurns: 2,
             minTokensToCompact: 1_200,
@@ -514,6 +519,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
             sandboxNetworkAllowed,
             config: decisionModelConfig,
             target: decisionModelTarget,
+            systemPrompt: decisionModelSystemPrompt,
             signal,
           });
 

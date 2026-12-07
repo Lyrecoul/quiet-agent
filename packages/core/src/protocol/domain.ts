@@ -9,6 +9,10 @@ import {
   type ThinkingEffort,
 } from './models.js';
 import { DEFAULT_WEB_SEARCH_SETTINGS, type WebSearchSettings } from '../search/types.js';
+import {
+  DEFAULT_SYSTEM_PROMPT_SETTINGS,
+  type SystemPromptSettings,
+} from '../prompts/system-prompts.js';
 
 export type ThemeId = 'default' | 'warm' | 'xuan' | 'bamboo' | 'mist' | 'ink';
 export type ProseFontId = 'serif' | 'sans' | 'mono';
@@ -196,6 +200,7 @@ export interface UserSettings {
   trustedLinkDomains: string[];
   webSearch: WebSearchSettings;
   titleGeneration: TitleGenerationConfig;
+  systemPrompts: SystemPromptSettings;
 }
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
@@ -219,4 +224,5 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   trustedLinkDomains: [],
   webSearch: DEFAULT_WEB_SEARCH_SETTINGS,
   titleGeneration: DEFAULT_TITLE_GENERATION_CONFIG,
+  systemPrompts: DEFAULT_SYSTEM_PROMPT_SETTINGS,
 };

@@ -7,6 +7,7 @@ import type {
 } from '../protocol/models.js';
 import type { ProviderAdapter, ResolvedCredentials } from '../providers/adapter.js';
 import type { ToolRiskLevel } from '../tools/types.js';
+import { DEFAULT_DECISION_SYSTEM_PROMPT } from '../prompts/system-prompts.js';
 
 export interface DecisionModelTarget {
   provider: ProviderConfig;
@@ -30,19 +31,10 @@ export interface DecisionModelEvaluationInput {
   sandboxNetworkAllowed: boolean;
   config: DecisionModelConfig;
   target: DecisionModelTarget;
+  /** Optional custom system prompt override for the decision model gatekeeper. */
+  systemPrompt?: string;
   signal: AbortSignal;
 }
-
-const DECISION_SYSTEM_PROMPT = `You are a strict local-agent security & approval gatekeeper for Quiet Agent.
-Your job is to evaluate a single pending tool call and return ONLY a compact JSON object (no prose outside JSON).
-
-Rules:
-1. Approve ("approve") ONLY when the tool call is clearly aligned with the user's stated intent, stays safely bounded (or runs inside an active OS sandbox), and does not risk data loss, credential exfiltration, privilege escalation, or unintended side effects outside the workspace.
-2. Ask the human ("ask") whenever intent is ambiguous, the command mutates external state (git push, package publish, network POST), installs untrusted packages, modifies files outside the workspace, or runs arbitrary obfuscated/chained shell scripts.
-3. Recommend deny ("deny") when the command appears malicious, exfiltrates secrets/keys, destroys data irreversibly, or tries to escape sandbox/workspace boundaries.
-4. Be conservative: when uncertain, prefer "ask" with lower confidence.
-5. Output STRICT JSON matching this exact schema:
-{"verdict":"approve"|"ask"|"deny","confidence":0.0,"riskCategory":"safe_readonly"|"workspace_mutation"|"build_or_test"|"package_or_network"|"destructive"|"data_exfiltration"|"unknown","reason":"简短中文理由（不超过40字）"}`;
 
 function truncateString(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -185,7 +177,7 @@ export async function evaluateWithDecisionModel(
       provider: target.provider,
       model: target.model,
       credentials: target.credentials,
-      systemPrompt: DECISION_SYSTEM_PROMPT,
+      systemPrompt: input.systemPrompt?.trim() || DEFAULT_DECISION_SYSTEM_PROMPT,
       items: [
         {
           id: `${evalTurnId}_u`,

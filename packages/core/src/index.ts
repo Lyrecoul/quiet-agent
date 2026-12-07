@@ -8,6 +8,7 @@ export * from './policy/permissions.js';
 export * from './policy/decision-model.js';
 export * from './context/compaction.js';
 export * from './context/title-generation.js';
+export * from './prompts/system-prompts.js';
 export * from './providers/adapter.js';
 export * from './providers/attachments.js';
 export * from './providers/sse.js';

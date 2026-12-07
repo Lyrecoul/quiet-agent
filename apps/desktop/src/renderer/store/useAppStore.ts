@@ -7,12 +7,14 @@ import {
   DEFAULT_MODEL_CATALOG,
   DEFAULT_SANDBOX_POLICY,
   DEFAULT_SEARCH_COMMON_OPTIONS,
+  DEFAULT_SYSTEM_PROMPT_SETTINGS,
   DEFAULT_TITLE_GENERATION_CONFIG,
   DEFAULT_USER_SETTINGS,
   DEFAULT_WEB_SEARCH_SETTINGS,
   FixtureProviderAdapter,
   isSearchProviderReady,
   MVP_WORKSPACE_TOOLS,
+  normalizeSystemPromptSettings,
   shouldAutoGenerateTitle,
   type AgentMode,
   type ApprovalDecision,
@@ -33,6 +35,7 @@ import {
   type OutputMode,
   type PermissionPresetId,
   type PlanReviewPolicy,
+  type PromptPreset,
   type ProseFontId,
   type ProviderConfig,
   type ProviderId,
@@ -45,6 +48,8 @@ import {
   type SearchProviderConfig,
   type SearchProviderOptions,
   type SearchTestResult,
+  type SystemPromptSettings,
+  type SystemPromptSlotId,
   type ThemeId,
   type ThinkingEffort,
   type TitleGenerationConfig,
@@ -72,7 +77,7 @@ export type ActivePopover =
   | 'context'
   | 'more';
 
-export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search';
+export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search' | 'prompts';
 
 export interface ContextMenuState {
   open: boolean;
@@ -222,6 +227,17 @@ interface AppState {
   updateSandboxPolicy: (patch: Partial<SandboxPolicyConfig>) => void;
   updateDecisionModelConfig: (patch: Partial<DecisionModelConfig>) => void;
   updateTitleGenerationConfig: (patch: Partial<TitleGenerationConfig>) => void;
+  setSystemPromptOverride: (slotId: SystemPromptSlotId, content: string | null) => void;
+  resetSystemPrompt: (slotId: SystemPromptSlotId) => void;
+  resetAllSystemPrompts: () => void;
+  setGlobalPromptAppend: (content: string) => void;
+  savePromptPreset: (input: {
+    id?: string;
+    name: string;
+    description?: string;
+    content: string;
+  }) => PromptPreset;
+  deletePromptPreset: (presetId: string) => void;
   addApprovalRule: (input: {
     action: 'allow' | 'deny';
     toolName: string;
@@ -460,6 +476,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 ...DEFAULT_TITLE_GENERATION_CONFIG,
                 ...(settings.titleGeneration ?? {}),
               },
+              systemPrompts: normalizeSystemPromptSettings(settings.systemPrompts),
               activeModelId: validModel,
               activeThinkingEffort:
                 settings.activeThinkingEffort !== undefined
@@ -560,6 +577,75 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
     set((s) => ({ settings: { ...s.settings, titleGeneration: nextCfg } }));
     void window.quietAgent?.updateSettings?.({ titleGeneration: nextCfg });
+  },
+  setSystemPromptOverride: (slotId, content) => {
+    const cur = normalizeSystemPromptSettings(get().settings.systemPrompts);
+    const nextOverrides = { ...cur.overrides };
+    if (content === null || content.trim().length === 0) {
+      delete nextOverrides[slotId];
+    } else {
+      nextOverrides[slotId] = content;
+    }
+    const nextPrompts: SystemPromptSettings = normalizeSystemPromptSettings({
+      ...cur,
+      overrides: nextOverrides,
+    });
+    set((s) => ({ settings: { ...s.settings, systemPrompts: nextPrompts } }));
+    void window.quietAgent?.updateSettings?.({ systemPrompts: nextPrompts });
+  },
+  resetSystemPrompt: (slotId) => {
+    get().setSystemPromptOverride(slotId, null);
+  },
+  resetAllSystemPrompts: () => {
+    const cur = normalizeSystemPromptSettings(get().settings.systemPrompts);
+    const nextPrompts: SystemPromptSettings = {
+      ...DEFAULT_SYSTEM_PROMPT_SETTINGS,
+      presets: cur.presets,
+    };
+    set((s) => ({ settings: { ...s.settings, systemPrompts: nextPrompts } }));
+    void window.quietAgent?.updateSettings?.({ systemPrompts: nextPrompts });
+  },
+  setGlobalPromptAppend: (content) => {
+    const cur = normalizeSystemPromptSettings(get().settings.systemPrompts);
+    const nextPrompts: SystemPromptSettings = normalizeSystemPromptSettings({
+      ...cur,
+      globalAppend: content,
+    });
+    set((s) => ({ settings: { ...s.settings, systemPrompts: nextPrompts } }));
+    void window.quietAgent?.updateSettings?.({ systemPrompts: nextPrompts });
+  },
+  savePromptPreset: (input) => {
+    const cur = normalizeSystemPromptSettings(get().settings.systemPrompts);
+    const now = new Date().toISOString();
+    const trimmedName = input.name.trim() || '未命名提示词预设';
+    const existingIdx = input.id ? cur.presets.findIndex((p) => p.id === input.id) : -1;
+    const saved: PromptPreset = {
+      id:
+        existingIdx >= 0
+          ? cur.presets[existingIdx]!.id
+          : `preset_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: trimmedName,
+      description: input.description?.trim() || undefined,
+      content: input.content,
+      updatedAt: now,
+    };
+    const nextPresets =
+      existingIdx >= 0
+        ? cur.presets.map((p, idx) => (idx === existingIdx ? saved : p))
+        : [saved, ...cur.presets];
+    const nextPrompts: SystemPromptSettings = { ...cur, presets: nextPresets };
+    set((s) => ({ settings: { ...s.settings, systemPrompts: nextPrompts } }));
+    void window.quietAgent?.updateSettings?.({ systemPrompts: nextPrompts });
+    return saved;
+  },
+  deletePromptPreset: (presetId) => {
+    const cur = normalizeSystemPromptSettings(get().settings.systemPrompts);
+    const nextPrompts: SystemPromptSettings = {
+      ...cur,
+      presets: cur.presets.filter((p) => p.id !== presetId),
+    };
+    set((s) => ({ settings: { ...s.settings, systemPrompts: nextPrompts } }));
+    void window.quietAgent?.updateSettings?.({ systemPrompts: nextPrompts });
   },
   addApprovalRule: (input) => {
     const cleanPattern = input.pattern?.trim() || undefined;

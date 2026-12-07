@@ -7,6 +7,7 @@ import {
   buildWebSearchTools,
   collectConversationDocumentIds,
   compactConversationHistory,
+  composeAgentSystemPrompt,
   countCompletedConversationTurns,
   DEFAULT_MODEL_CATALOG,
   DEFAULT_TITLE_GENERATION_CONFIG,
@@ -21,6 +22,7 @@ import {
   MVP_WORKSPACE_TOOLS,
   PendingApprovalRegistry,
   ProviderRegistry,
+  resolveSystemPrompt,
   runAgentLoop,
   shouldAutoGenerateTitle,
   testSearchProvider,
@@ -96,34 +98,39 @@ function resolveActiveWebSearch(
  */
 function resolveAgentModeConfig(
   mode: AgentMode | undefined,
+  settings: UserSettings,
   webSearch?: ResolvedWebSearchRuntime,
   hasAttachedDocuments = false
 ): ResolvedAgentModeConfig {
   const hasWebSearch = Boolean(webSearch && webSearch.tools.length > 0);
   const hasScrape = Boolean(webSearch?.tools.some((t) => t.name === 'scrape_web'));
   const webSearchGuidance = hasWebSearch
-    ? ` Live web search is enabled via ${webSearch!.context.config.name} (${hasScrape ? '`search_web` and `scrape_web`' : '`search_web`'}). Use it whenever up-to-date facts, recent documentation, or verification are helpful, and cite sources using standard Markdown links [Title](url).`
-    : '';
+    ? `Live web search is enabled via ${webSearch!.context.config.name} (${hasScrape ? '`search_web` and `scrape_web`' : '`search_web`'}). Use it whenever up-to-date facts, recent documentation, or verification are helpful, and cite sources using standard Markdown links [Title](url).`
+    : undefined;
   const docGuidance = hasAttachedDocuments
-    ? ' The conversation includes locally parsed document attachments (PDF/DOCX/PPTX/XLSX). For large or multi-page documents in paged mode, use `search_attachment_document` to locate relevant pages and `read_attachment_pages` to read only the needed page ranges on demand. For pages flagged with complex layout (images, math formulas, scanned pages, diagrams), prefer `mode="auto"` or `mode="vision"` (up to 3 pages per call) when visual inspection is needed.'
-    : '';
+    ? 'The conversation includes locally parsed document attachments (PDF/DOCX/PPTX/XLSX). For large or multi-page documents in paged mode, use `search_attachment_document` to locate relevant pages and `read_attachment_pages` to read only the needed page ranges on demand. For pages flagged with complex layout (images, math formulas, scanned pages, diagrams), prefer `mode="auto"` or `mode="vision"` (up to 3 pages per call) when visual inspection is needed.'
+    : undefined;
 
   const extraTools: LocalToolDefinition[] = [
     ...(hasWebSearch ? webSearch!.tools : []),
     ...(hasAttachedDocuments ? DOCUMENT_ATTACHMENT_TOOLS : []),
   ];
 
+  const systemPrompt = composeAgentSystemPrompt({
+    mode,
+    settings: settings.systemPrompts,
+    dynamicSections: [webSearchGuidance, docGuidance],
+  });
+
   if (mode === 'task') {
     return {
-      systemPrompt:
-        `You are Quiet Agent in Autonomous Task Mode — a calm, methodical local-first engineering agent. Inspect relevant workspace files before making changes, keep edits minimal and clean, verify results with workspace tools when appropriate, and report clearly in Markdown. If the user starts with /plan, present a concise step-by-step plan first and wait for confirmation before modifying files.${webSearchGuidance}${docGuidance}`,
+      systemPrompt,
       tools: [...MVP_WORKSPACE_TOOLS, ...extraTools],
       maxSteps: 36,
     };
   }
   return {
-    systemPrompt:
-      `You are Quiet Agent in Conversational Chat Mode — a calm, clear, and thoughtful assistant for Q&A, writing, explanation, and reviewing user-provided text, images, or documents. Answer in clear Markdown. Local workspace tools (file system and terminal execution) are not mounted in Chat Mode; if the user explicitly asks to inspect or modify local files or run shell commands, politely let them know they can switch to 「自主任务」 mode.${webSearchGuidance}${docGuidance}`,
+    systemPrompt,
     tools: extraTools,
     maxSteps: extraTools.length > 0 ? 14 : 6,
   };
@@ -466,6 +473,7 @@ async function runConversationTitleGeneration(
       model: target.model,
       credentials: { mode: target.provider.authMode, apiKey: target.apiKey },
       adapter,
+      systemPrompt: resolveSystemPrompt(settings.systemPrompts, 'titleGeneration'),
       timeoutMs: titleCfg.timeoutMs,
       signal: controller.signal,
     });
@@ -725,7 +733,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('context:usage', (_e, conversationId: string, requestedModelId?: string) => {
     const settings = storage.getSettings();
     const webSearchRuntime = resolveActiveWebSearch(settings);
-    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, webSearchRuntime);
+    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, webSearchRuntime);
     const allModels = storage.listModels();
     const targetModelId = requestedModelId ?? settings.activeModelId;
     const model =
@@ -745,7 +753,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('context:compact', async (_e, conversationId: string): Promise<CompactContextResult> => {
     const settings = storage.getSettings();
     const webSearchRuntime = resolveActiveWebSearch(settings);
-    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, webSearchRuntime);
+    const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, webSearchRuntime);
     const allModels = storage.listModels();
     const model =
       allModels.find((m) => m.id === settings.activeModelId) ??
@@ -785,6 +793,7 @@ function registerIpcHandlers(): void {
         credentials: { mode: provider.authMode, apiKey },
         adapter,
         systemPrompt: modeCfg.systemPrompt,
+        compactionSystemPrompt: resolveSystemPrompt(settings.systemPrompts, 'contextCompaction'),
         tools: modeCfg.tools,
         automatic: false,
       });
@@ -975,6 +984,7 @@ function registerIpcHandlers(): void {
         const attachedDocIds = collectConversationDocumentIds(initialHistory);
         const modeCfg = resolveAgentModeConfig(
           input.agentMode,
+          settings,
           webSearchRuntime,
           attachedDocIds.length > 0
         );
@@ -989,6 +999,8 @@ function registerIpcHandlers(): void {
           credentials: { mode: provider.authMode, apiKey },
           adapter,
           systemPrompt: modeCfg.systemPrompt,
+          compactionSystemPrompt: resolveSystemPrompt(settings.systemPrompts, 'contextCompaction'),
+          decisionModelSystemPrompt: resolveSystemPrompt(settings.systemPrompts, 'decisionModel'),
           initialHistory,
           thinkingEffort: input.thinkingEffort,
           permissionPreset: input.permissionPreset,

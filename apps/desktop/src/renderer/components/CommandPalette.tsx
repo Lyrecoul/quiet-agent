@@ -114,6 +114,16 @@ export function CommandPalette() {
           openSettings('search');
         },
       },
+      {
+        id: 'act:prompts',
+        group: '快捷操作',
+        label: '管理系统提示词（Agent / 标题生成 / 上下文压缩 / 决策模型）',
+        meta: '提示词',
+        onSelect: () => {
+          setOpen(false);
+          openSettings('prompts');
+        },
+      },
       ...(Object.keys(THEME_NAMES) as ThemeId[]).map((tid) => ({
         id: `theme:${tid}`,
         group: '快捷操作' as const,

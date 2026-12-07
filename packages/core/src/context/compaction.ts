@@ -3,18 +3,11 @@ import type { CompactionItem, ConversationItem } from '../protocol/items.js';
 import type { ModelDefinition, ProviderConfig, ThinkingEffort } from '../protocol/models.js';
 import type { ProviderAdapter, ResolvedCredentials } from '../providers/adapter.js';
 import type { LocalToolDefinition } from '../tools/types.js';
+import { DEFAULT_COMPACTION_SYSTEM_PROMPT } from '../prompts/system-prompts.js';
 
 export const DEFAULT_AUTO_COMPACT_THRESHOLD = 0.8;
 export const DEFAULT_AUTO_COMPACT_MIN_HISTORY_TOKENS = 4_000;
 export const DEFAULT_MANUAL_MIN_TOKENS_TO_COMPACT = 320;
-
-const COMPACTION_SYSTEM_PROMPT = `你是一个高精度的对话上下文压缩引擎。你的任务是将较早的对话与工具调用记录压缩成一份紧凑、高信息密度的结构化 Markdown 摘要，供后续对话无缝衔接。
-
-要求：
-1. 使用与原对话一致的语言（中文对话用中文）。
-2. 必须保留所有关键技术事实：用户核心目标与约束、已完成的工作、涉及的文件路径/符号名/命令结论、已做出的设计或修复决策、尚未解决的问题或下一步计划。
-3. 丢弃冗长的寒暄、重复试错过程与大段原始工具输出（只提炼关键结论）。
-4. 控制在 250~700 字以内，使用清晰的分组小标题与短要点。不要输出任何开场白或元说明。`;
 
 /**
  * Estimates token count for mixed CJK + ASCII/code text without external tokenizer dependencies.
@@ -363,6 +356,8 @@ export interface CompactConversationParams {
   credentials: ResolvedCredentials;
   adapter: ProviderAdapter;
   systemPrompt?: string;
+  /** Optional custom system prompt used when invoking the model to summarize compacted history. */
+  compactionSystemPrompt?: string;
   tools?: readonly LocalToolDefinition[];
   attachmentsTokens?: number;
   preserveRecentTurns?: number;
@@ -412,6 +407,7 @@ export async function compactConversationHistory(
     credentials,
     adapter,
     systemPrompt,
+    compactionSystemPrompt,
     tools,
     attachmentsTokens = 0,
     preserveRecentTurns = 2,
@@ -493,7 +489,7 @@ export async function compactConversationHistory(
         provider,
         model,
         credentials,
-        systemPrompt: COMPACTION_SYSTEM_PROMPT,
+        systemPrompt: compactionSystemPrompt?.trim() || DEFAULT_COMPACTION_SYSTEM_PROMPT,
         items: [summaryRequestItem],
         tools: [],
         thinkingEffort: pickCompactionThinkingEffort(model),

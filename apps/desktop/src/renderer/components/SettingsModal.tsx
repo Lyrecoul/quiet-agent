@@ -10,6 +10,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  ScrollText,
   Search,
   Shield,
   ShieldCheck,
@@ -44,6 +45,7 @@ import { GlisseSegmented } from './GlisseSegmented';
 import { QuietSelect, type QuietSelectOption } from './QuietSelect';
 import { ProviderBrandIcon } from './icons/BrandAndProviderIcons';
 import { SearchSettingsTab } from './SearchSettingsTab';
+import { PromptsSettingsTab } from './PromptsSettingsTab';
 
 const PAPER_SWATCHES: {
   id: ThemeId;
@@ -294,7 +296,9 @@ export function SettingsModal() {
         ? 'Agent 与权限'
         : settingsTab === 'search'
           ? '联网搜索'
-          : '模型提供方';
+          : settingsTab === 'prompts'
+            ? '系统提示词管理'
+            : '模型提供方';
 
   const handleSaveProvider = async () => {
     if (!activeProvider) return;
@@ -443,6 +447,16 @@ export function SettingsModal() {
             <Globe size={15} strokeWidth={1.5} />
             联网搜索
           </button>
+
+          <div className="settings-nav-group">定制与扩展</div>
+          <button
+            type="button"
+            className={`nav-item${settingsTab === 'prompts' ? ' active' : ''}`}
+            onClick={() => setSettingsTab('prompts')}
+          >
+            <ScrollText size={15} strokeWidth={1.5} />
+            提示词管理
+          </button>
         </nav>
 
         <div className="settings-content">
@@ -481,7 +495,7 @@ export function SettingsModal() {
           </div>
 
           <div
-            className={`settings-body${settingsTab === 'providers' || settingsTab === 'search' ? ' providers-body' : ''}`}
+            className={`settings-body${settingsTab === 'providers' || settingsTab === 'search' || settingsTab === 'prompts' ? ' providers-body' : ''}`}
             ref={bodyRef}
           >
             {settingsTab === 'appearance' && (
@@ -925,6 +939,24 @@ export function SettingsModal() {
                       onChange={(modelId) => updateTitleGenerationConfig({ modelId })}
                     />
                   </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">自定义系统提示词</div>
+                    <div className="setting-row-desc">
+                      集中管理自动标题生成、自主任务、自由对话、上下文压缩与安全决策提示词
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-subtle"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
+                    onClick={() => setSettingsTab('prompts')}
+                  >
+                    <span>前往提示词管理</span>
+                    <ChevronRight size={13.5} strokeWidth={1.6} />
+                  </button>
                 </div>
 
                 {/* Section 5: Interaction & Display Preferences */}
@@ -1597,6 +1629,8 @@ export function SettingsModal() {
             )}
 
             {settingsTab === 'search' && <SearchSettingsTab settingsOpen={settingsOpen} />}
+
+            {settingsTab === 'prompts' && <PromptsSettingsTab settingsOpen={settingsOpen} />}
           </div>
         </div>
       </div>

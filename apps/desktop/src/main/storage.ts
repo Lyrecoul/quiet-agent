@@ -11,10 +11,12 @@ import {
   DEFAULT_MODEL_CATALOG,
   DEFAULT_SANDBOX_POLICY,
   DEFAULT_SEARCH_COMMON_OPTIONS,
+  DEFAULT_SYSTEM_PROMPT_SETTINGS,
   DEFAULT_TITLE_GENERATION_CONFIG,
   DEFAULT_USER_SETTINGS,
   DEFAULT_WEB_SEARCH_SETTINGS,
   enrichModelWithModelsDev,
+  normalizeSystemPromptSettings,
   type ApprovalRule,
   type ArtifactDoc,
   type Conversation,
@@ -153,6 +155,7 @@ export class LocalHarnessStorage {
         ...DEFAULT_TITLE_GENERATION_CONFIG,
         ...(storedSettings.titleGeneration ?? {}),
       },
+      systemPrompts: normalizeSystemPromptSettings(storedSettings.systemPrompts),
     };
     this.secrets = readJsonSafe<Record<string, SecretEnvelope>>(this.secretsPath, {});
     const storedProviders = readJsonSafe<ProviderConfig[]>(this.providersPath, DEFAULT_PROVIDERS);
@@ -272,6 +275,21 @@ export class LocalHarnessStorage {
             ...patch.titleGeneration,
           }
         : this.settings.titleGeneration,
+      systemPrompts: patch.systemPrompts
+        ? normalizeSystemPromptSettings({
+            ...DEFAULT_SYSTEM_PROMPT_SETTINGS,
+            ...this.settings.systemPrompts,
+            ...patch.systemPrompts,
+            overrides:
+              patch.systemPrompts.overrides !== undefined
+                ? patch.systemPrompts.overrides
+                : this.settings.systemPrompts.overrides,
+            presets:
+              patch.systemPrompts.presets !== undefined
+                ? patch.systemPrompts.presets
+                : this.settings.systemPrompts.presets,
+          })
+        : this.settings.systemPrompts,
     };
     atomicWriteJson(this.settingsPath, this.settings);
     return this.settings;
