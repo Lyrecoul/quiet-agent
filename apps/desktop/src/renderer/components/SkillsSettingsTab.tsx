@@ -75,6 +75,9 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
   const [markdownDraft, setMarkdownDraft] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const lastNoticeRef = useRef<{ ok: boolean; text: string } | null>(null);
+  if (notice) lastNoticeRef.current = notice;
+  const displayedNotice = notice ?? lastNoticeRef.current;
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -91,6 +94,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     rebindKey: `skills-list-${settingsOpen}-${skills.length}-${filterText}`,
   });
   useSmoothWheelScroll(detailScrollRef, {
+    isSidebarFade: true,
     rebindKey: `skills-detail-${settingsOpen}-${installingView}-${installMode}-${selectedId}`,
   });
 
@@ -361,7 +365,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
           <div className="pm-scroll-fade bottom" aria-hidden="true" />
         </div>
 
-        <div className="pm-list-footer" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div className="pm-list-footer">
           <button
             type="button"
             className="btn-subtle pm-add-btn"
@@ -378,7 +382,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
               type="button"
               className="btn-ghost pm-add-btn"
               disabled={busyAction !== null}
-              style={{ fontSize: 12, justifyContent: 'center' }}
+              style={{ fontSize: 12 }}
               onClick={() => void handleUpdateAll()}
             >
               <RefreshCw
@@ -393,13 +397,20 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
       </div>
 
       {/* Right Column: Install Wizard OR Selected Skill Detail */}
-      <div className="pm-detail-col" ref={detailScrollRef}>
-        {notice && (
-          <div className={`ext-callout ${notice.ok ? 'info' : 'err'}`}>
-            {notice.ok && <Check size={14} strokeWidth={2} style={{ color: 'var(--status-success)', flexShrink: 0, marginTop: 1 }} />}
-            <span>{notice.text}</span>
+      <div className="pm-detail-scroll-wrap">
+        <div className="pm-detail-col" ref={detailScrollRef}>
+          <div className={`ext-notice-collapse${notice ? ' open' : ''}`} aria-hidden={!notice}>
+            <div className="ext-notice-inner">
+              {displayedNotice && (
+                <div className={`ext-callout ${displayedNotice.ok ? 'info' : 'err'}`}>
+                  {displayedNotice.ok && (
+                    <Check size={14} strokeWidth={2} style={{ color: 'var(--status-success)', flexShrink: 0, marginTop: 1 }} />
+                  )}
+                  <span>{displayedNotice.text}</span>
+                </div>
+              )}
+            </div>
           </div>
-        )}
 
         {installingView || !activeSkill ? (
           <>
@@ -860,6 +871,9 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
             </section>
           </>
         )}
+        </div>
+        <div className="pm-scroll-fade top detail" aria-hidden="true" />
+        <div className="pm-scroll-fade bottom detail" aria-hidden="true" />
       </div>
     </div>
   );

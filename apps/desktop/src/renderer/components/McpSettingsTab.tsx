@@ -19,10 +19,8 @@ import {
 import {
   DEFAULT_MCP_TIMEOUT_MS,
   isSensitiveKeyName,
-  MCP_STARTER_PRESETS,
   sanitizeMcpSlug,
   type McpServerSnapshot,
-  type McpStarterPreset,
   type McpTransportType,
   type SaveMcpServerInput,
   type ToolRiskLevel,
@@ -184,6 +182,9 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const lastNoticeRef = useRef<{ ok: boolean; text: string } | null>(null);
+  if (notice) lastNoticeRef.current = notice;
+  const displayedNotice = notice ?? lastNoticeRef.current;
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [logsOpen, setLogsOpen] = useState(false);
 
@@ -201,6 +202,7 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     rebindKey: `mcp-list-${settingsOpen}-${mcpServers.length}-${filterText}`,
   });
   useSmoothWheelScroll(detailScrollRef, {
+    isSidebarFade: true,
     rebindKey: `mcp-detail-${settingsOpen}-${addingView}-${addMode}-${selectedId}`,
   });
 
@@ -252,18 +254,18 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     }
   }, [addingView, activeSnap?.config.id, activeSnap?.config.updatedAt]);
 
-  const resetNewForm = (preset?: McpStarterPreset) => {
-    setNameDraft(preset?.name ?? '');
-    setSlugDraft(preset?.slug ?? '');
-    setTransportDraft(preset?.transport ?? 'stdio');
+  const resetNewForm = () => {
+    setNameDraft('');
+    setSlugDraft('');
+    setTransportDraft('stdio');
     setEnabledDraft(true);
     setAutoConnectDraft(true);
-    setAvailableInChatDraft(preset?.availableInChat ?? true);
+    setAvailableInChatDraft(true);
     setTimeoutSecDraft('30');
-    setCommandDraft(preset?.command ?? '');
-    setArgsDraft(formatArgsString(preset?.args));
+    setCommandDraft('');
+    setArgsDraft('');
     setCwdDraft('');
-    setUrlDraft(preset?.url ?? '');
+    setUrlDraft('');
     setKvRows([]);
     setNotice(null);
   };
@@ -555,7 +557,7 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
           <input
             type="text"
             className="provider-input"
-            placeholder="例如：Filesystem / GitHub / Context7"
+            placeholder="例如：GitHub / Context7"
             value={nameDraft}
             onChange={(e) => setNameDraft(e.target.value)}
           />
@@ -611,7 +613,7 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
               <input
                 type="text"
                 className="provider-input mono"
-                placeholder="留空默认继承应用工作目录"
+                placeholder="留空继承默认目录"
                 value={cwdDraft}
                 onChange={(e) => setCwdDraft(e.target.value)}
               />
@@ -778,7 +780,7 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
           <div className="pm-scroll-fade bottom" aria-hidden="true" />
         </div>
 
-        <div className="pm-list-footer" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div className="pm-list-footer">
           <button
             type="button"
             className="btn-subtle pm-add-btn"
@@ -794,7 +796,7 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
           <button
             type="button"
             className="btn-ghost pm-add-btn"
-            style={{ fontSize: 12, justifyContent: 'center' }}
+            style={{ fontSize: 12 }}
             onClick={() => {
               setAddMode('json');
               setAddingView(true);
@@ -808,82 +810,61 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
       </div>
 
       {/* Right Column: Add / Import Wizard OR Selected Server Detail */}
-      <div className="pm-detail-col" ref={detailScrollRef}>
-        {notice && (
-          <div className={`ext-callout ${notice.ok ? 'info' : 'err'}`}>
-            {notice.ok ? (
-              <Check size={14} strokeWidth={2} style={{ color: 'var(--status-success)', flexShrink: 0, marginTop: 1 }} />
-            ) : (
-              <AlertTriangle size={14} strokeWidth={1.6} style={{ flexShrink: 0, marginTop: 1 }} />
-            )}
-            <span>{notice.text}</span>
-          </div>
-        )}
-
-        {addingView || !activeSnap ? (
-          <>
-            <div className="pm-detail-header">
-              <div className="pm-detail-title">
-                <span className="ext-detail-icon">
-                  <PlugZap size={15} strokeWidth={1.5} />
-                </span>
-                <div style={{ minWidth: 0 }}>
-                  <h4>添加 MCP 服务器</h4>
-                  <span className="ext-detail-sub">
-                    接入 Model Context Protocol 外部工具与数据源，支持 <code className="mono">stdio</code>、<code className="mono">Streamable HTTP</code> 与 <code className="mono">SSE</code>。
-                  </span>
+      <div className="pm-detail-scroll-wrap">
+        <div className="pm-detail-col" ref={detailScrollRef}>
+          <div className={`ext-notice-collapse${notice ? ' open' : ''}`} aria-hidden={!notice}>
+            <div className="ext-notice-inner">
+              {displayedNotice && (
+                <div className={`ext-callout ${displayedNotice.ok ? 'info' : 'err'}`}>
+                  {displayedNotice.ok ? (
+                    <Check size={14} strokeWidth={2} style={{ color: 'var(--status-success)', flexShrink: 0, marginTop: 1 }} />
+                  ) : (
+                    <AlertTriangle size={14} strokeWidth={1.6} style={{ flexShrink: 0, marginTop: 1 }} />
+                  )}
+                  <span>{displayedNotice.text}</span>
                 </div>
-              </div>
-              {activeSnap && (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  style={{ fontSize: 12 }}
-                  onClick={() => setAddingView(false)}
-                >
-                  返回列表
-                </button>
               )}
             </div>
+          </div>
 
-            <div style={{ display: 'flex', alignItems: 'center' }}>
-              <GlisseSegmented<AddMode>
-                value={addMode}
-                onChange={setAddMode}
-                options={[
-                  { value: 'form', label: '模板与表单' },
-                  { value: 'json', label: '粘贴 JSON 导入' },
-                ]}
-              />
-            </div>
-
-            {addMode === 'form' ? (
-              <>
-                <section className="pm-section">
-                  <div className="pm-section-head">
-                    <span className="pm-step-title">常用快捷模板（点击填充下方表单）</span>
+          {addingView || !activeSnap ? (
+            <>
+              <div className="pm-detail-header">
+                <div className="pm-detail-title">
+                  <span className="ext-detail-icon">
+                    <PlugZap size={15} strokeWidth={1.5} />
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <h4>添加 MCP 服务器</h4>
+                    <span className="ext-detail-sub">
+                      接入 Model Context Protocol 外部工具与数据源，支持 <code className="mono">stdio</code>、<code className="mono">Streamable HTTP</code> 与 <code className="mono">SSE</code>。
+                    </span>
                   </div>
-                  <div className="ext-card-grid">
-                    {MCP_STARTER_PRESETS.map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        className="ext-template-card"
-                        style={{ textAlign: 'left' }}
-                        onClick={() => resetNewForm(preset)}
-                      >
-                        <div className="ext-template-head">
-                          <span className="ext-template-title">{preset.name}</span>
-                          <span className="provider-protocol-tag">
-                            {TRANSPORT_LABELS[preset.transport]}
-                          </span>
-                        </div>
-                        <p className="ext-template-desc">{preset.tagline}</p>
-                      </button>
-                    ))}
-                  </div>
-                </section>
+                </div>
+                {activeSnap && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ fontSize: 12 }}
+                    onClick={() => setAddingView(false)}
+                  >
+                    返回列表
+                  </button>
+                )}
+              </div>
 
+              <div style={{ display: 'flex', alignItems: 'center' }}>
+                <GlisseSegmented<AddMode>
+                  value={addMode}
+                  onChange={setAddMode}
+                  options={[
+                    { value: 'form', label: '手动配置' },
+                    { value: 'json', label: '粘贴 JSON 导入' },
+                  ]}
+                />
+              </div>
+
+              {addMode === 'form' ? (
                 <section className="pm-section">
                   <div className="pm-section-head">
                     <span className="pm-step-title">连接参数</span>
@@ -913,8 +894,7 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                     </div>
                   </div>
                 </section>
-              </>
-            ) : (
+              ) : (
               <section className="pm-section">
                 <div className="pm-section-head">
                   <span className="pm-step-title">粘贴标准 mcpServers JSON 配置</span>
@@ -1201,6 +1181,9 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
             )}
           </>
         )}
+        </div>
+        <div className="pm-scroll-fade top detail" aria-hidden="true" />
+        <div className="pm-scroll-fade bottom detail" aria-hidden="true" />
       </div>
     </div>
   );

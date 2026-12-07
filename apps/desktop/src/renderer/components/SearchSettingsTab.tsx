@@ -73,6 +73,7 @@ export function SearchSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     rebindKey: `search-${settingsOpen}-${searchProviders.length}-${filterText}`,
   });
   useSmoothWheelScroll(detailScrollRef, {
+    isSidebarFade: true,
     rebindKey: `search-detail-${settingsOpen}-${selectedId}`,
   });
 
@@ -214,7 +215,8 @@ export function SearchSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
 
       {/* Right Search Provider Detail */}
       {activeProvider && activeMeta && (
-        <div className="pm-detail-col" ref={detailScrollRef}>
+        <div className="pm-detail-scroll-wrap">
+          <div className="pm-detail-col" ref={detailScrollRef}>
           <div className="pm-detail-header">
             <div className="pm-detail-title">
               <ProviderBrandIcon provider={activeProvider.type} name={activeProvider.name} colored />
@@ -820,6 +822,9 @@ export function SearchSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
               </div>
             )}
           </section>
+          </div>
+          <div className="pm-scroll-fade top detail" aria-hidden="true" />
+          <div className="pm-scroll-fade bottom detail" aria-hidden="true" />
         </div>
       )}
     </div>

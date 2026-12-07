@@ -85,6 +85,7 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
     rebindKey: `prompts-list-${settingsOpen}-${promptSettings.presets.length}`,
   });
   useSmoothWheelScroll(detailScrollRef, {
+    isSidebarFade: true,
     rebindKey: `prompts-detail-${settingsOpen}-${selection.kind}-${selection.kind === 'slot' ? selection.slotId : selection.kind === 'preset' ? selection.presetId : 'other'}`,
   });
 
@@ -314,7 +315,8 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
       </div>
 
       {/* Right Column: Prompt Editor & Details */}
-      <div className="pm-detail-col" ref={detailScrollRef}>
+      <div className="pm-detail-scroll-wrap">
+        <div className="pm-detail-col" ref={detailScrollRef}>
         {selection.kind === 'slot' && activeSlotMeta && (
           <>
             <div className="pm-detail-header">
@@ -627,7 +629,7 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
                   <input
                     type="text"
                     className="provider-input"
-                    placeholder="例如：严谨架构师 / 英文学术润色"
+                    placeholder="例如：严谨架构师 / 英文润色"
                     value={presetNameDraft}
                     onChange={(e) => setPresetNameDraft(e.target.value)}
                   />
@@ -699,6 +701,9 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
             </section>
           </>
         )}
+        </div>
+        <div className="pm-scroll-fade top detail" aria-hidden="true" />
+        <div className="pm-scroll-fade bottom detail" aria-hidden="true" />
       </div>
     </div>
   );

@@ -225,12 +225,18 @@ export function SettingsModal() {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const pmListScrollRef = useRef<HTMLDivElement | null>(null);
   const pmDetailScrollRef = useRef<HTMLDivElement | null>(null);
-  useSmoothWheelScroll(bodyRef, { rebindKey: settingsTab });
+  useSmoothWheelScroll(bodyRef, {
+    isSidebarFade: true,
+    rebindKey: `${settingsTab}-${settingsOpen}`,
+  });
   useSmoothWheelScroll(pmListScrollRef, {
     isSidebarFade: true,
     rebindKey: `${settingsTab}-${settingsOpen}-${providers.length}`,
   });
-  useSmoothWheelScroll(pmDetailScrollRef, { rebindKey: `${settingsTab}-${settingsOpen}-${addingProvider}` });
+  useSmoothWheelScroll(pmDetailScrollRef, {
+    isSidebarFade: true,
+    rebindKey: `${settingsTab}-${settingsOpen}-${addingProvider}-${selectedProviderId}`,
+  });
 
   const activeProvider =
     providers.find((p) => p.id === selectedProviderId) ?? providers[0] ?? null;
@@ -518,10 +524,11 @@ export function SettingsModal() {
             </div>
           </div>
 
-          <div
-            className={`settings-body${settingsTab === 'providers' || settingsTab === 'search' || settingsTab === 'prompts' || settingsTab === 'skills' || settingsTab === 'mcp' ? ' providers-body' : ''}`}
-            ref={bodyRef}
-          >
+          <div className="settings-body-wrap">
+            <div
+              className={`settings-body${settingsTab === 'providers' || settingsTab === 'search' || settingsTab === 'prompts' || settingsTab === 'skills' || settingsTab === 'mcp' ? ' providers-body' : ''}`}
+              ref={bodyRef}
+            >
             {settingsTab === 'appearance' && (
               <>
                 <div className="preview-frame">
@@ -1164,7 +1171,8 @@ export function SettingsModal() {
 
                 {/* Right Column: Add Provider Workspace OR Active Provider Detail */}
                 {addingProvider ? (
-                  <div className="pm-detail-col" ref={pmDetailScrollRef}>
+                  <div className="pm-detail-scroll-wrap">
+                    <div className="pm-detail-col" ref={pmDetailScrollRef}>
                     <div className="pm-detail-header">
                       <div className="pm-detail-title">
                         <div className="pm-create-icon">
@@ -1325,10 +1333,14 @@ export function SettingsModal() {
                         </button>
                       </div>
                     </div>
+                    </div>
+                    <div className="pm-scroll-fade top detail" aria-hidden="true" />
+                    <div className="pm-scroll-fade bottom detail" aria-hidden="true" />
                   </div>
                 ) : (
                   activeProvider && (
-                    <div className="pm-detail-col" ref={pmDetailScrollRef}>
+                    <div className="pm-detail-scroll-wrap">
+                      <div className="pm-detail-col" ref={pmDetailScrollRef}>
                     <div className="pm-detail-header">
                       <div className="pm-detail-title">
                         <ProviderBrandIcon provider={activeProvider.id} name={activeProvider.name} colored />
@@ -1646,7 +1658,10 @@ export function SettingsModal() {
                         )}
                       </div>
                     </section>
-                  </div>
+                      </div>
+                      <div className="pm-scroll-fade top detail" aria-hidden="true" />
+                      <div className="pm-scroll-fade bottom detail" aria-hidden="true" />
+                    </div>
                   )
                 )}
               </div>
@@ -1659,6 +1674,9 @@ export function SettingsModal() {
             {settingsTab === 'skills' && <SkillsSettingsTab settingsOpen={settingsOpen} />}
 
             {settingsTab === 'mcp' && <McpSettingsTab settingsOpen={settingsOpen} />}
+            </div>
+            <div className="pm-scroll-fade top body" aria-hidden="true" />
+            <div className="pm-scroll-fade bottom body" aria-hidden="true" />
           </div>
         </div>
       </div>

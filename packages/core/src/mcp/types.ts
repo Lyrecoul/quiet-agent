@@ -96,16 +96,3 @@ export interface McpImportResult {
   message: string;
   snapshots: McpServerSnapshot[];
 }
-
-export interface McpStarterPreset {
-  id: string;
-  name: string;
-  slug: string;
-  tagline: string;
-  transport: McpTransportType;
-  command?: string;
-  args?: string[];
-  url?: string;
-  availableInChat: boolean;
-  envHint?: string;
-}

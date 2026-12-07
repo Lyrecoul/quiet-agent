@@ -2,55 +2,12 @@ import type { AgentMode } from '../protocol/models.js';
 import type { ToolJsonSchema, ToolJsonSchemaProperty, ToolRiskLevel } from '../tools/types.js';
 import type {
   McpServerSnapshot,
-  McpStarterPreset,
   McpToolAnnotations,
   McpTransportType,
   SaveMcpServerInput,
 } from './types.js';
 
 export const DEFAULT_MCP_TIMEOUT_MS = 30_000;
-
-export const MCP_STARTER_PRESETS: readonly McpStarterPreset[] = [
-  {
-    id: 'preset-filesystem',
-    name: 'Filesystem',
-    slug: 'filesystem',
-    tagline: '访问指定本地目录的文件读写与目录检索（stdio）',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@modelcontextprotocol/server-filesystem', '/path/to/allowed/dir'],
-    availableInChat: false,
-  },
-  {
-    id: 'preset-fetch',
-    name: 'Fetch',
-    slug: 'fetch',
-    tagline: '抓取并转换网页正文为 Markdown（uvx stdio）',
-    transport: 'stdio',
-    command: 'uvx',
-    args: ['mcp-server-fetch'],
-    availableInChat: true,
-  },
-  {
-    id: 'preset-memory',
-    name: 'Memory',
-    slug: 'memory',
-    tagline: '基于本地知识图谱的持久记忆服务（stdio）',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@modelcontextprotocol/server-memory'],
-    availableInChat: true,
-  },
-  {
-    id: 'preset-context7',
-    name: 'Context7 Docs',
-    slug: 'context7',
-    tagline: '实时查询主流开源库最新官方文档（Streamable HTTP）',
-    transport: 'streamable-http',
-    url: 'https://mcp.context7.com/mcp',
-    availableInChat: true,
-  },
-];
 
 export function sanitizeMcpSlug(raw: string, fallback = 'server'): string {
   const cleaned = raw
