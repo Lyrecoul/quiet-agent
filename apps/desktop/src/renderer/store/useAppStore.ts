@@ -29,7 +29,11 @@ import {
   type ConversationTitleUpdatedPayload,
   type DecisionModelConfig,
   type GenerateConversationTitleResult,
+  type InstallSkillInput,
   type LinkOpenPolicy,
+  type McpActionResult,
+  type McpImportResult,
+  type McpServerSnapshot,
   type ModelDefinition,
   type ModelsDevProviderPreset,
   type OutputMode,
@@ -44,6 +48,7 @@ import {
   type RunEvent,
   type SandboxCapabilities,
   type SandboxPolicyConfig,
+  type SaveMcpServerInput,
   type SearchCommonOptions,
   type SearchProviderConfig,
   type SearchProviderOptions,
@@ -56,7 +61,6 @@ import {
   type SkillUserState,
   type SystemPromptSettings,
   type SystemPromptSlotId,
-  type InstallSkillInput,
   type ThemeId,
   type ThinkingEffort,
   type TitleGenerationConfig,
@@ -84,7 +88,7 @@ export type ActivePopover =
   | 'context'
   | 'more';
 
-export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search' | 'prompts' | 'skills';
+export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search' | 'prompts' | 'skills' | 'mcp';
 
 export interface ContextMenuState {
   open: boolean;
@@ -192,6 +196,7 @@ interface AppState {
   providers: ProviderConfig[];
   searchProviders: SearchProviderConfig[];
   skills: SkillRecord[];
+  mcpServers: McpServerSnapshot[];
   modelsDevPresets: ModelsDevProviderPreset[];
   modelsDevFetchedAt: string | null;
   attachments: AttachmentItem[];
@@ -341,6 +346,16 @@ interface AppState {
   pickSkillSource: (mode: 'directory' | 'file') => Promise<string | null>;
   insertSkillIntoComposer: (slug: string) => void;
 
+  refreshMcpServers: () => Promise<McpServerSnapshot[]>;
+  applyMcpSnapshots: (snapshots: McpServerSnapshot[]) => void;
+  saveMcpServer: (input: SaveMcpServerInput, options?: { connect?: boolean }) => Promise<McpActionResult>;
+  deleteMcpServer: (serverId: string) => Promise<{ ok: boolean; message: string }>;
+  connectMcpServer: (serverId: string) => Promise<McpActionResult>;
+  disconnectMcpServer: (serverId: string) => Promise<McpActionResult>;
+  refreshMcpTools: (serverId: string) => Promise<McpActionResult>;
+  setMcpToolEnabled: (serverId: string, toolName: string, enabled: boolean) => Promise<void>;
+  importMcpServersJson: (rawJson: string) => Promise<McpImportResult>;
+
   setDraft: (text: string) => void;
   addAttachment: (att: AttachmentItem) => void;
   ingestAttachmentFiles: (files: FileList | File[] | null) => Promise<number>;
@@ -399,6 +414,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   providers: INITIAL_PROVIDERS,
   searchProviders: DEFAULT_BUILTIN_SEARCH_PROVIDERS,
   skills: [],
+  mcpServers: [],
   modelsDevPresets: CURATED_PROVIDER_PRESETS,
   modelsDevFetchedAt: null,
   attachments: [],
@@ -448,6 +464,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         conversations,
         sandboxCaps,
         skills,
+        mcpServers,
       ] = await Promise.all([
         bridge.getSettings?.(),
         bridge.listProviders?.(),
@@ -458,6 +475,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         bridge.listConversations?.(),
         bridge.getSandboxCapabilities?.(),
         bridge.listSkills?.(get().activeProjectId),
+        bridge.listMcpServers?.(),
       ]);
       set((s) => {
         const baseModels = remoteModels && remoteModels.length > 0 ? remoteModels : s.models;
@@ -535,6 +553,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           searchProviders:
             searchProviders && searchProviders.length > 0 ? searchProviders : s.searchProviders,
           skills: Array.isArray(skills) ? skills : s.skills,
+          mcpServers: Array.isArray(mcpServers) ? mcpServers : s.mcpServers,
           modelsDevPresets:
             presetsPayload?.presets && presetsPayload.presets.length > 0
               ? presetsPayload.presets
@@ -1855,6 +1874,94 @@ export const useAppStore = create<AppState>((set, get) => ({
     const prefix = `/${slug} `;
     const nextDraft = current.startsWith(prefix) ? current : `${prefix}${current}`;
     set({ draft: nextDraft, settingsOpen: false });
+  },
+
+  refreshMcpServers: async () => {
+    if (!window.quietAgent?.listMcpServers) return get().mcpServers;
+    const list = await window.quietAgent.listMcpServers();
+    set({ mcpServers: list });
+    return list;
+  },
+
+  applyMcpSnapshots: (snapshots) => set({ mcpServers: snapshots }),
+
+  saveMcpServer: async (input, options) => {
+    if (!window.quietAgent?.saveMcpServer) {
+      return { ok: false, message: '请在桌面端环境中保存 MCP 服务器配置' };
+    }
+    const res = await window.quietAgent.saveMcpServer(input, options);
+    await get().refreshMcpServers();
+    return res;
+  },
+
+  deleteMcpServer: async (serverId) => {
+    if (!window.quietAgent?.deleteMcpServer) {
+      return { ok: false, message: '请在桌面端环境中删除 MCP 服务器' };
+    }
+    const res = await window.quietAgent.deleteMcpServer(serverId);
+    await get().refreshMcpServers();
+    return res;
+  },
+
+  connectMcpServer: async (serverId) => {
+    if (!window.quietAgent?.connectMcpServer) {
+      return { ok: false, message: '请在桌面端环境中连接 MCP 服务器' };
+    }
+    const res = await window.quietAgent.connectMcpServer(serverId);
+    await get().refreshMcpServers();
+    return res;
+  },
+
+  disconnectMcpServer: async (serverId) => {
+    if (!window.quietAgent?.disconnectMcpServer) {
+      return { ok: false, message: '请在桌面端环境中断开 MCP 服务器' };
+    }
+    const res = await window.quietAgent.disconnectMcpServer(serverId);
+    await get().refreshMcpServers();
+    return res;
+  },
+
+  refreshMcpTools: async (serverId) => {
+    if (!window.quietAgent?.refreshMcpTools) {
+      return { ok: false, message: '请在桌面端环境中刷新 MCP 工具列表' };
+    }
+    const res = await window.quietAgent.refreshMcpTools(serverId);
+    await get().refreshMcpServers();
+    return res;
+  },
+
+  setMcpToolEnabled: async (serverId, toolName, enabled) => {
+    set((s) => ({
+      mcpServers: s.mcpServers.map((snap) => {
+        if (snap.config.id !== serverId) return snap;
+        const nextSet = new Set(snap.config.disabledTools);
+        if (enabled) nextSet.delete(toolName);
+        else nextSet.add(toolName);
+        return {
+          ...snap,
+          config: { ...snap.config, disabledTools: Array.from(nextSet) },
+        };
+      }),
+    }));
+    if (window.quietAgent?.setMcpToolEnabled) {
+      await window.quietAgent.setMcpToolEnabled(serverId, toolName, enabled);
+    }
+  },
+
+  importMcpServersJson: async (rawJson) => {
+    if (!window.quietAgent?.importMcpServersJson) {
+      return {
+        ok: false,
+        importedCount: 0,
+        message: '请在桌面端环境中导入 MCP JSON 配置',
+        snapshots: get().mcpServers,
+      };
+    }
+    const res = await window.quietAgent.importMcpServersJson(rawJson);
+    if (Array.isArray(res.snapshots)) {
+      set({ mcpServers: res.snapshots });
+    }
+    return res;
   },
 
   setDraft: (draft) => set({ draft }),

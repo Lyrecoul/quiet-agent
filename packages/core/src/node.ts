@@ -6,5 +6,7 @@ export * from './documents/ooxml.js';
 export * from './documents/pdf.js';
 export * from './documents/service.js';
 export * from './skills/manager.js';
+export * from './mcp/client.js';
+export * from './mcp/manager.js';
 export * from './tools/executor.js';
 export * from './runtime/agent-loop.js';

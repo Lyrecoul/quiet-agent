@@ -1,0 +1,326 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildMcpNamespacedToolName,
+  buildMcpPromptSection,
+  inferMcpToolRisk,
+  parseMcpServersJson,
+  sanitizeMcpInputSchema,
+} from './helpers.js';
+import { McpServerManager, type McpResolvedSecrets } from './manager.js';
+import type { McpFetchImpl } from './client.js';
+import type { McpServerConfig } from './types.js';
+import { LocalWorkspaceToolExecutor } from '../tools/executor.js';
+
+const MOCK_STDIO_MCP_SCRIPT = `
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.id === undefined) return;
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'mock-stdio-mcp', version: '0.9.0' }
+      }
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        tools: [
+          {
+            name: 'echo_note',
+            description: 'Echoes text with env secret indicator',
+            annotations: { readOnlyHint: true },
+            inputSchema: {
+              type: 'object',
+              properties: { text: { type: 'string', description: 'Text to echo' } },
+              required: ['text']
+            }
+          },
+          {
+            name: 'delete_item',
+            description: 'Destructive test tool',
+            annotations: { destructiveHint: true },
+            inputSchema: { type: 'object', properties: { id: { type: 'string' } } }
+          }
+        ]
+      }
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'tools/call') {
+    const name = msg.params && msg.params.name;
+    const args = (msg.params && msg.params.arguments) || {};
+    if (name === 'echo_note') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [
+            { type: 'text', text: 'ECHO:' + String(args.text || '') + '|KEY=' + String(process.env.TEST_SECRET_KEY || '') }
+          ]
+        }
+      }) + '\\n');
+      return;
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { isError: true, content: [{ type: 'text', text: 'Unknown tool' }] }
+    }) + '\\n');
+  }
+});
+`;
+
+describe('MCP helpers & JSON import parser', () => {
+  it('builds safe <=64 char namespaced tool names and sanitizes schemas', () => {
+    expect(buildMcpNamespacedToolName('context7', 'resolve-library-id')).toBe(
+      'mcp__context7__resolve-library-id'
+    );
+    const longName = buildMcpNamespacedToolName(
+      'very-long-server-name-here',
+      'extremely_long_mcp_tool_method_name_that_exceeds_sixty_four_characters'
+    );
+    expect(longName.length).toBeLessThanOrEqual(64);
+    expect(longName).toMatch(/^[a-zA-Z0-9_-]+$/);
+
+    const schema = sanitizeMcpInputSchema({
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        query: { type: ['string', 'null'], description: 'Search query' },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['query', 'missing_field'],
+    });
+    expect(schema).toEqual({
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query' },
+        tags: { type: 'array', description: '', items: { type: 'string' } },
+      },
+      required: ['query'],
+    });
+
+    expect(inferMcpToolRisk({ readOnlyHint: true })).toBe('read');
+    expect(inferMcpToolRisk({ destructiveHint: true })).toBe('command_sensitive');
+    expect(inferMcpToolRisk({ openWorldHint: true })).toBe('network');
+    expect(inferMcpToolRisk(undefined)).toBe('write');
+  });
+
+  it('parses standard mcpServers JSON and separates sensitive env/header secrets', () => {
+    const parsed = parseMcpServersJson(
+      JSON.stringify({
+        mcpServers: {
+          github: {
+            command: 'npx',
+            args: ['-y', '@modelcontextprotocol/server-github'],
+            env: {
+              GITHUB_PERSONAL_ACCESS_TOKEN: 'ghp_secret_123',
+              LOG_LEVEL: 'info',
+            },
+          },
+          context7: {
+            url: 'https://mcp.context7.com/mcp',
+            headers: {
+              Authorization: 'Bearer secret_tok',
+              'X-Client': 'quiet-agent',
+            },
+          },
+        },
+      })
+    );
+
+    expect(parsed).toHaveLength(2);
+    const gh = parsed[0]!;
+    expect(gh.transport).toBe('stdio');
+    expect(gh.env).toEqual({ LOG_LEVEL: 'info' });
+    expect(gh.secretEnv).toEqual({ GITHUB_PERSONAL_ACCESS_TOKEN: 'ghp_secret_123' });
+
+    const c7 = parsed[1]!;
+    expect(c7.transport).toBe('streamable-http');
+    expect(c7.headers).toEqual({ 'X-Client': 'quiet-agent' });
+    expect(c7.secretHeaders).toEqual({ Authorization: 'Bearer secret_tok' });
+  });
+});
+
+describe('McpServerManager real stdio & Streamable HTTP integration', () => {
+  it('connects to a real stdio MCP server, discovers tools, filters disabled tools, and executes via executor', async () => {
+    const manager = new McpServerManager({
+      secretResolver: (serverId): McpResolvedSecrets => {
+        if (serverId === 'srv_stdio') {
+          return { env: { TEST_SECRET_KEY: 'top_secret_42' }, headers: {} };
+        }
+        return { env: {}, headers: {} };
+      },
+    });
+
+    const config: McpServerConfig = {
+      id: 'srv_stdio',
+      name: 'Mock Stdio',
+      slug: 'mock_stdio',
+      transport: 'stdio',
+      enabled: true,
+      autoConnect: true,
+      availableInChat: true,
+      timeoutMs: 10_000,
+      command: process.execPath,
+      args: ['-e', MOCK_STDIO_MCP_SCRIPT],
+      disabledTools: ['delete_item'],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    try {
+      const rt = await manager.connect(config);
+      expect(rt.status).toBe('connected');
+      expect(rt.serverInfo?.name).toBe('mock-stdio-mcp');
+      expect(rt.tools).toHaveLength(2);
+      expect(rt.tools[0]!.defaultRisk).toBe('read');
+      expect(rt.tools[1]!.defaultRisk).toBe('command_sensitive');
+
+      // Disabled tool is excluded from active mounted tools
+      const mounted = manager.getActiveTools([config], 'chat');
+      expect(mounted).toHaveLength(1);
+      expect(mounted[0]!.name).toBe('mcp__mock_stdio__echo_note');
+
+      // Prompt summary reflects connected server
+      const promptSection = buildMcpPromptSection(manager.getSnapshots([config]), 'chat');
+      expect(promptSection).toContain('Mock Stdio');
+      expect(promptSection).toContain('mcp__mock_stdio__echo_note');
+
+      // Execute via LocalWorkspaceToolExecutor without workspaceRoot
+      const executor = new LocalWorkspaceToolExecutor();
+      const res = await executor.execute(
+        'mcp__mock_stdio__echo_note',
+        { text: 'hello' },
+        {
+          conversationId: 'conv_mcp',
+          signal: new AbortController().signal,
+          mcp: { manager },
+        }
+      );
+      expect(res.isError).toBe(false);
+      expect(res.outputText).toBe('ECHO:hello|KEY=top_secret_42');
+    } finally {
+      await manager.disconnectAll();
+    }
+  });
+
+  it('connects over Streamable HTTP with Mcp-Session-Id and SSE responses', async () => {
+    let observedAuth: string | null = null;
+    let observedSessionId: string | null = null;
+
+    const mockFetch: McpFetchImpl = async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      observedAuth = headers.get('Authorization');
+      if (init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        id?: number;
+        method?: string;
+        params?: Record<string, unknown>;
+      };
+      if (body.method === 'initialize') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2025-03-26',
+              serverInfo: { name: 'remote-http-mcp', version: '1.0.0' },
+            },
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              'Mcp-Session-Id': 'sess_abc123',
+            },
+          }
+        );
+      }
+      if (body.method === 'notifications/initialized') {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === 'tools/list') {
+        observedSessionId = headers.get('Mcp-Session-Id');
+        const sseBody = `event: message\ndata: ${JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            tools: [
+              {
+                name: 'lookup_docs',
+                description: 'Lookup library docs',
+                annotations: { readOnlyHint: true },
+                inputSchema: { type: 'object', properties: { lib: { type: 'string' } } },
+              },
+            ],
+          },
+        })}\n\n`;
+        return new Response(sseBody, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      if (body.method === 'tools/call') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [{ type: 'text', text: `Docs for ${String((body.params?.arguments as Record<string, unknown>)?.lib)}` }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const manager = new McpServerManager({
+      secretResolver: () => ({ env: {}, headers: { Authorization: 'Bearer tok_http' } }),
+      fetchImpl: mockFetch,
+    });
+
+    const config: McpServerConfig = {
+      id: 'srv_http',
+      name: 'Docs HTTP',
+      slug: 'docs_http',
+      transport: 'streamable-http',
+      enabled: true,
+      autoConnect: true,
+      availableInChat: true,
+      timeoutMs: 10_000,
+      url: 'https://mcp.example.com/mcp',
+      disabledTools: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const rt = await manager.connect(config);
+    expect(rt.status).toBe('connected');
+    expect(observedAuth).toBe('Bearer tok_http');
+    expect(observedSessionId).toBe('sess_abc123');
+    expect(rt.tools).toHaveLength(1);
+
+    const out = await manager.callNamespacedTool('mcp__docs_http__lookup_docs', { lib: 'react' });
+    expect(out.isError).toBe(false);
+    expect(out.outputText).toBe('Docs for react');
+
+    await manager.disconnectAll();
+  });
+});

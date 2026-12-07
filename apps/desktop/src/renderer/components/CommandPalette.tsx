@@ -134,6 +134,16 @@ export function CommandPalette() {
           openSettings('skills');
         },
       },
+      {
+        id: 'act:mcp',
+        group: '快捷操作',
+        label: '配置 MCP 服务器（stdio / Streamable HTTP / SSE 工具接入）',
+        meta: 'MCP',
+        onSelect: () => {
+          setOpen(false);
+          openSettings('mcp');
+        },
+      },
       ...(Object.keys(THEME_NAMES) as ThemeId[]).map((tid) => ({
         id: `theme:${tid}`,
         group: '快捷操作' as const,

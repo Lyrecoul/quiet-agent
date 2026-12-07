@@ -26,3 +26,5 @@ export * from './skills/types.js';
 export * from './skills/parser.js';
 export * from './skills/tools.js';
 export * from './skills/templates.js';
+export * from './mcp/types.js';
+export * from './mcp/helpers.js';

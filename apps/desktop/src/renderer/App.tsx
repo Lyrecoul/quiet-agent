@@ -36,6 +36,7 @@ export function App() {
   const handleRunEvent = useAppStore((s) => s.handleRunEvent);
   const hydrateFromDesktop = useAppStore((s) => s.hydrateFromDesktop);
   const applyModelsCatalogPayload = useAppStore((s) => s.applyModelsCatalogPayload);
+  const applyMcpSnapshots = useAppStore((s) => s.applyMcpSnapshots);
   const applyConversationTitleUpdated = useAppStore((s) => s.applyConversationTitleUpdated);
   const setConversationTitleGenerating = useAppStore((s) => s.setConversationTitleGenerating);
 
@@ -49,6 +50,11 @@ export function App() {
     if (!window.quietAgent?.onModelsCatalogUpdated) return;
     return window.quietAgent.onModelsCatalogUpdated(applyModelsCatalogPayload);
   }, [applyModelsCatalogPayload]);
+
+  useEffect(() => {
+    if (!window.quietAgent?.onMcpStatusUpdated) return;
+    return window.quietAgent.onMcpStatusUpdated(applyMcpSnapshots);
+  }, [applyMcpSnapshots]);
 
   useEffect(() => {
     const unsubUpdated = window.quietAgent?.onConversationTitleUpdated?.(

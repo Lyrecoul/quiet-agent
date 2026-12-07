@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import {
   buildContextUsageSnapshot,
+  buildMcpPromptSection,
   buildSkillsPromptSection,
   buildWebSearchTools,
   collectConversationDocumentIds,
@@ -22,7 +23,9 @@ import {
   listWorkspaceFiles,
   LocalDocumentStore,
   LocalSkillsManager,
+  McpServerManager,
   MVP_WORKSPACE_TOOLS,
+  parseMcpServersJson,
   PendingApprovalRegistry,
   ProviderRegistry,
   resolveSystemPrompt,
@@ -44,6 +47,9 @@ import {
   type GenerateConversationTitleResult,
   type InstallSkillInput,
   type LocalToolDefinition,
+  type McpActionResult,
+  type McpImportResult,
+  type McpServerSnapshot,
   type ModelDefinition,
   type ModelsDevRefreshResult,
   type ParseDocumentInput,
@@ -51,6 +57,7 @@ import {
   type ProviderConfig,
   type ProviderId,
   type RunEvent,
+  type SaveMcpServerInput,
   type SaveSearchProviderInput,
   type SkillRecord,
   type SkillUserState,
@@ -111,11 +118,14 @@ function resolveAgentModeConfig(
     hasAttachedDocuments?: boolean;
     skills?: readonly SkillRecord[];
     invokedSkillSlugs?: readonly string[];
+    mcpTools?: readonly LocalToolDefinition[];
+    mcpSnapshots?: readonly McpServerSnapshot[];
   }
 ): ResolvedAgentModeConfig {
   const webSearch = options?.webSearch;
   const hasAttachedDocuments = Boolean(options?.hasAttachedDocuments);
   const enabledSkills = (options?.skills ?? []).filter((s) => s.enabled);
+  const mcpTools = options?.mcpTools ?? [];
   const hasWebSearch = Boolean(webSearch && webSearch.tools.length > 0);
   const hasScrape = Boolean(webSearch?.tools.some((t) => t.name === 'scrape_web'));
   const webSearchGuidance = hasWebSearch
@@ -128,17 +138,21 @@ function resolveAgentModeConfig(
     skills: enabledSkills,
     explicitlyInvokedSlugs: options?.invokedSkillSlugs,
   });
+  const mcpSection = options?.mcpSnapshots
+    ? buildMcpPromptSection(options.mcpSnapshots, mode)
+    : undefined;
 
   const extraTools: LocalToolDefinition[] = [
     ...(hasWebSearch ? webSearch!.tools : []),
     ...(hasAttachedDocuments ? DOCUMENT_ATTACHMENT_TOOLS : []),
     ...(enabledSkills.length > 0 ? SKILL_TOOLS : []),
+    ...mcpTools,
   ];
 
   const systemPrompt = composeAgentSystemPrompt({
     mode,
     settings: settings.systemPrompts,
-    dynamicSections: [webSearchGuidance, docGuidance, skillsSection],
+    dynamicSections: [webSearchGuidance, docGuidance, skillsSection, mcpSection],
   });
 
   if (mode === 'task') {
@@ -164,6 +178,17 @@ const titleVersionByConv = new Map<string, number>();
 let storage: LocalHarnessStorage;
 let documentStore: LocalDocumentStore;
 let skillsManager: LocalSkillsManager;
+let mcpManager: McpServerManager;
+
+function broadcastMcpStatusUpdated(): void {
+  if (!storage || !mcpManager) return;
+  const snapshots = mcpManager.getSnapshots(storage.listMcpServers());
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('mcp:statusUpdated', snapshots);
+    }
+  }
+}
 
 function resolveProjectRootById(projectId?: string): string | undefined {
   if (!projectId) return storage.listProjects()[0]?.rootPath;
@@ -715,6 +740,128 @@ function registerIpcHandlers(): void {
     return res.canceled ? null : (res.filePaths[0] ?? null);
   });
 
+  ipcMain.handle('mcp:list', () => mcpManager.getSnapshots(storage.listMcpServers()));
+  ipcMain.handle(
+    'mcp:save',
+    async (
+      _e,
+      input: SaveMcpServerInput,
+      options?: { connect?: boolean }
+    ): Promise<McpActionResult> => {
+      try {
+        const saved = storage.saveMcpServer(input);
+        if (!saved.enabled) {
+          await mcpManager.disconnect(saved.id);
+        } else if (options?.connect) {
+          const rt = await mcpManager.connect(saved);
+          const snapshot: McpServerSnapshot = { config: saved, runtime: rt };
+          return {
+            ok: rt.status === 'connected',
+            message:
+              rt.status === 'connected'
+                ? `已连接「${saved.name}」（发现 ${rt.tools.length} 个工具）`
+                : rt.lastError || `连接「${saved.name}」失败`,
+            snapshot,
+          };
+        } else {
+          broadcastMcpStatusUpdated();
+        }
+        return {
+          ok: true,
+          message: `已保存「${saved.name}」`,
+          snapshot: {
+            config: saved,
+            runtime: mcpManager.getRuntimeState(saved.id),
+          },
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : '保存 MCP 服务器配置失败',
+        };
+      }
+    }
+  );
+  ipcMain.handle('mcp:delete', async (_e, serverId: string) => {
+    await mcpManager.disconnect(serverId, { removeRuntime: true });
+    const removed = storage.deleteMcpServer(serverId);
+    broadcastMcpStatusUpdated();
+    return {
+      ok: removed,
+      message: removed ? '已删除 MCP 服务器' : '未找到该 MCP 服务器',
+    };
+  });
+  ipcMain.handle('mcp:connect', async (_e, serverId: string): Promise<McpActionResult> => {
+    const cfg = storage.listMcpServers().find((s) => s.id === serverId);
+    if (!cfg) return { ok: false, message: '未找到对应的 MCP 服务器' };
+    const rt = await mcpManager.connect(cfg);
+    return {
+      ok: rt.status === 'connected',
+      message:
+        rt.status === 'connected'
+          ? `已连接「${cfg.name}」（${rt.tools.length} 个工具）`
+          : rt.lastError || '连接失败',
+      snapshot: { config: cfg, runtime: rt },
+    };
+  });
+  ipcMain.handle('mcp:disconnect', async (_e, serverId: string): Promise<McpActionResult> => {
+    const cfg = storage.listMcpServers().find((s) => s.id === serverId);
+    const rt = await mcpManager.disconnect(serverId);
+    return {
+      ok: true,
+      message: cfg ? `已断开「${cfg.name}」` : '已断开连接',
+      snapshot: cfg ? { config: cfg, runtime: rt } : undefined,
+    };
+  });
+  ipcMain.handle('mcp:refreshTools', async (_e, serverId: string): Promise<McpActionResult> => {
+    const cfg = storage.listMcpServers().find((s) => s.id === serverId);
+    if (!cfg) return { ok: false, message: '未找到对应的 MCP 服务器' };
+    const rt = await mcpManager.refreshTools(cfg);
+    return {
+      ok: rt.status === 'connected' && !rt.lastError,
+      message: rt.lastError
+        ? rt.lastError
+        : `已刷新工具列表（共 ${rt.tools.length} 个工具）`,
+      snapshot: { config: cfg, runtime: rt },
+    };
+  });
+  ipcMain.handle(
+    'mcp:setToolEnabled',
+    (_e, serverId: string, toolName: string, enabled: boolean): McpServerSnapshot | null => {
+      const updated = storage.setMcpToolEnabled(serverId, toolName, enabled);
+      if (!updated) return null;
+      broadcastMcpStatusUpdated();
+      return { config: updated, runtime: mcpManager.getRuntimeState(serverId) };
+    }
+  );
+  ipcMain.handle('mcp:importJson', async (_e, rawJson: string): Promise<McpImportResult> => {
+    try {
+      const parsedList = parseMcpServersJson(rawJson);
+      const savedConfigs = parsedList.map((item) => storage.saveMcpServer(item));
+      broadcastMcpStatusUpdated();
+      // Auto-connect imported enabled servers in background
+      for (const cfg of savedConfigs) {
+        if (cfg.enabled && cfg.autoConnect) {
+          void mcpManager.connect(cfg);
+        }
+      }
+      const snapshots = mcpManager.getSnapshots(storage.listMcpServers());
+      return {
+        ok: true,
+        importedCount: savedConfigs.length,
+        message: `已导入 ${savedConfigs.length} 个 MCP 服务器`,
+        snapshots,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        importedCount: 0,
+        message: err instanceof Error ? err.message : '导入 JSON 失败',
+        snapshots: mcpManager.getSnapshots(storage.listMcpServers()),
+      };
+    }
+  });
+
   ipcMain.handle('projects:list', () => storage.listProjects());
   ipcMain.handle('projects:create', (_e, input: { name: string; rootPath?: string }) =>
     storage.createProject(input)
@@ -796,9 +943,14 @@ function registerIpcHandlers(): void {
     const workspaceRoot = resolveProjectRootById(conv?.projectId);
     const webSearchRuntime = resolveActiveWebSearch(settings);
     const skills = skillsManager.listSkills(workspaceRoot);
+    const mcpConfigs = storage.listMcpServers();
+    const mcpSnapshots = mcpManager.getSnapshots(mcpConfigs);
+    const mcpTools = mcpManager.getActiveTools(mcpConfigs, settings.activeAgentMode);
     const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, {
       webSearch: webSearchRuntime,
       skills,
+      mcpTools,
+      mcpSnapshots,
     });
     const allModels = storage.listModels();
     const targetModelId = requestedModelId ?? settings.activeModelId;
@@ -822,9 +974,14 @@ function registerIpcHandlers(): void {
     const workspaceRoot = resolveProjectRootById(conv?.projectId);
     const webSearchRuntime = resolveActiveWebSearch(settings);
     const skills = skillsManager.listSkills(workspaceRoot);
+    const mcpConfigs = storage.listMcpServers();
+    const mcpSnapshots = mcpManager.getSnapshots(mcpConfigs);
+    const mcpTools = mcpManager.getActiveTools(mcpConfigs, settings.activeAgentMode);
     const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, {
       webSearch: webSearchRuntime,
       skills,
+      mcpTools,
+      mcpSnapshots,
     });
     const allModels = storage.listModels();
     const model =
@@ -1060,11 +1217,16 @@ function registerIpcHandlers(): void {
         const invokedSkillSlugs = Array.from(
           new Set([...(input.activeSkillSlugs ?? []), ...parsedInvocations.slugs])
         );
+        const mcpConfigs = storage.listMcpServers();
+        const mcpSnapshots = mcpManager.getSnapshots(mcpConfigs);
+        const mcpTools = mcpManager.getActiveTools(mcpConfigs, input.agentMode);
         const modeCfg = resolveAgentModeConfig(input.agentMode, settings, {
           webSearch: webSearchRuntime,
           hasAttachedDocuments: attachedDocIds.length > 0,
           skills: availableSkills,
           invokedSkillSlugs,
+          mcpTools,
+          mcpSnapshots,
         });
 
         let runCompletedCleanly = false;
@@ -1099,6 +1261,7 @@ function registerIpcHandlers(): void {
                   workspaceRoot: project?.rootPath,
                 }
               : undefined,
+          mcp: mcpTools.length > 0 ? { manager: mcpManager } : undefined,
           tools: modeCfg.tools,
           maxSteps: modeCfg.maxSteps,
           approvalGate,
@@ -1173,8 +1336,19 @@ app.whenReady().then(() => {
     managedDir: join(app.getPath('userData'), 'quiet-agent-data', 'skills'),
     statePath: join(app.getPath('userData'), 'quiet-agent-data', 'skills-state.json'),
   });
+  mcpManager = new McpServerManager({
+    secretResolver: (serverId) => storage.getMcpServerSecrets(serverId),
+    onStateChanged: () => broadcastMcpStatusUpdated(),
+  });
   registerIpcHandlers();
   createWindow();
+
+  // Auto-connect enabled MCP servers in background without blocking window startup
+  for (const cfg of storage.listMcpServers()) {
+    if (cfg.enabled && cfg.autoConnect) {
+      void mcpManager.connect(cfg);
+    }
+  }
 
   // Silently hydrate preset model metadata from models.dev in the background if cache is stale
   if (storage.isModelsDevStale()) {
@@ -1186,6 +1360,12 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  if (mcpManager) {
+    void mcpManager.disconnectAll();
+  }
 });
 
 app.on('window-all-closed', () => {

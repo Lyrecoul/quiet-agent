@@ -1691,3 +1691,51 @@
   font-size: 11.5px;
   color: var(--text-muted);
 }
+
+.pm-status-dot.connecting {
+  background: var(--status-warning);
+}
+.pm-status-dot.err {
+  background: var(--status-danger);
+}
+.provider-protocol-tag.warn {
+  color: var(--status-warning);
+  border-color: color-mix(in srgb, var(--status-warning) 32%, var(--border-subtle));
+}
+.mcp-kv-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+.mcp-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mcp-kv-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mcp-secret-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: color var(--duration-fast), border-color var(--duration-fast), background var(--duration-fast);
+}
+.mcp-secret-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}

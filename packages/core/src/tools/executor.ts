@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import type { LocalDocumentStore } from '../documents/service.js';
+import type { McpServerManager } from '../mcp/manager.js';
 import type { LocalSkillsManager } from '../skills/manager.js';
 import type { ArtifactDoc } from '../protocol/domain.js';
 import type { ToolResultImage } from '../protocol/items.js';
@@ -49,6 +50,10 @@ export interface SkillExecutionContext {
   workspaceRoot?: string;
 }
 
+export interface McpExecutionContext {
+  manager: McpServerManager;
+}
+
 export interface ToolExecutionContext {
   workspaceRoot?: string;
   conversationId: string;
@@ -59,6 +64,7 @@ export interface ToolExecutionContext {
   webSearch?: WebSearchExecutionContext;
   documents?: DocumentExecutionContext;
   skills?: SkillExecutionContext;
+  mcp?: McpExecutionContext;
 }
 
 export interface ToolExecutionOutput {
@@ -274,6 +280,17 @@ export class LocalWorkspaceToolExecutor {
     args: Record<string, unknown>,
     ctx: ToolExecutionContext
   ): Promise<ToolExecutionOutput> {
+    if (toolName.startsWith('mcp__')) {
+      if (!ctx.mcp) {
+        return {
+          isError: true,
+          summaryLabel: 'MCP 服务不可用',
+          outputText: '当前运行环境未挂载 MCP 客户端管理器。',
+        };
+      }
+      return ctx.mcp.manager.callNamespacedTool(toolName, args, ctx.signal);
+    }
+
     if (toolName === 'use_skill') {
       if (!ctx.skills) {
         return {

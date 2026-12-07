@@ -8,6 +8,7 @@ import type {
   ConversationTitleUpdatedPayload,
   GenerateConversationTitleOptions,
   InstallSkillInput,
+  McpServerSnapshot,
   ModelDefinition,
   ModelsDevProviderPreset,
   ParseDocumentInput,
@@ -15,6 +16,7 @@ import type {
   ProviderId,
   QuietAgentBridge,
   RunEvent,
+  SaveMcpServerInput,
   SaveSearchProviderInput,
   SkillUserState,
   StartRunInput,
@@ -63,6 +65,25 @@ const bridge: Partial<QuietAgentBridge> = {
     ipcRenderer.invoke('skills:saveMarkdown', skillId, rawMarkdown),
   removeSkill: (skillId: string) => ipcRenderer.invoke('skills:remove', skillId),
   pickSkillSource: (mode: 'directory' | 'file') => ipcRenderer.invoke('skills:pickSource', mode),
+
+  listMcpServers: () => ipcRenderer.invoke('mcp:list'),
+  saveMcpServer: (input: SaveMcpServerInput, options?: { connect?: boolean }) =>
+    ipcRenderer.invoke('mcp:save', input, options),
+  deleteMcpServer: (serverId: string) => ipcRenderer.invoke('mcp:delete', serverId),
+  connectMcpServer: (serverId: string) => ipcRenderer.invoke('mcp:connect', serverId),
+  disconnectMcpServer: (serverId: string) => ipcRenderer.invoke('mcp:disconnect', serverId),
+  refreshMcpTools: (serverId: string) => ipcRenderer.invoke('mcp:refreshTools', serverId),
+  setMcpToolEnabled: (serverId: string, toolName: string, enabled: boolean) =>
+    ipcRenderer.invoke('mcp:setToolEnabled', serverId, toolName, enabled),
+  importMcpServersJson: (rawJson: string) => ipcRenderer.invoke('mcp:importJson', rawJson),
+  onMcpStatusUpdated: (listener: (snapshots: McpServerSnapshot[]) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: McpServerSnapshot[]) =>
+      listener(payload);
+    ipcRenderer.on('mcp:statusUpdated', handler);
+    return () => {
+      ipcRenderer.off('mcp:statusUpdated', handler);
+    };
+  },
   onModelsCatalogUpdated: (
     listener: (payload: {
       fetchedAt?: string;

@@ -41,6 +41,7 @@ import { detectSandboxCapabilities } from '../sandbox/sandbox.js';
 import {
   LocalWorkspaceToolExecutor,
   type DocumentExecutionContext,
+  type McpExecutionContext,
   type SkillExecutionContext,
   type WebSearchExecutionContext,
 } from '../tools/executor.js';
@@ -112,6 +113,7 @@ export interface AgentLoopParams {
   webSearch?: WebSearchExecutionContext;
   documents?: DocumentExecutionContext;
   skills?: SkillExecutionContext;
+  mcp?: McpExecutionContext;
   tools?: LocalToolDefinition[];
   executor?: LocalWorkspaceToolExecutor;
   approvalGate: ApprovalGate;
@@ -134,6 +136,13 @@ export interface AgentLoopParams {
 }
 
 function formatApprovalTarget(toolName: string, args: Record<string, unknown>): string {
+  if (toolName.startsWith('mcp__')) {
+    const parts = toolName.split('__');
+    const serverPart = parts[1] ?? 'mcp';
+    const methodPart = parts.slice(2).join('__') || toolName;
+    const argsBrief = Object.keys(args).length > 0 ? ` · ${JSON.stringify(args).slice(0, 72)}` : '';
+    return `MCP ${serverPart}/${methodPart}${argsBrief}`;
+  }
   if (toolName === 'use_skill') {
     const filePart = typeof args.file === 'string' && args.file.trim() ? ` · ${args.file.trim()}` : '';
     return `use_skill · ${String(args.slug ?? '')}${filePart}`;
@@ -205,6 +214,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     webSearch,
     documents,
     skills,
+    mcp,
     approvalGate,
     sandboxPolicy,
     decisionModelConfig,
@@ -693,6 +703,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         webSearch,
         documents,
         skills,
+        mcp,
       });
       const durationMs = Date.now() - startedAt;
 

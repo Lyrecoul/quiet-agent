@@ -9,6 +9,7 @@ import {
   Globe,
   KeyRound,
   Minus,
+  Plug,
   Plus,
   RefreshCw,
   ScrollText,
@@ -48,6 +49,7 @@ import { ProviderBrandIcon } from './icons/BrandAndProviderIcons';
 import { SearchSettingsTab } from './SearchSettingsTab';
 import { PromptsSettingsTab } from './PromptsSettingsTab';
 import { SkillsSettingsTab } from './SkillsSettingsTab';
+import { McpSettingsTab } from './McpSettingsTab';
 
 const PAPER_SWATCHES: {
   id: ThemeId;
@@ -302,7 +304,9 @@ export function SettingsModal() {
             ? '系统提示词管理'
             : settingsTab === 'skills'
               ? 'Skills 技能管理'
-              : '模型提供方';
+              : settingsTab === 'mcp'
+                ? 'MCP 服务器'
+                : '模型提供方';
 
   const handleSaveProvider = async () => {
     if (!activeProvider) return;
@@ -469,6 +473,14 @@ export function SettingsModal() {
             <BookOpen size={15} strokeWidth={1.5} />
             Skills 技能
           </button>
+          <button
+            type="button"
+            className={`nav-item${settingsTab === 'mcp' ? ' active' : ''}`}
+            onClick={() => setSettingsTab('mcp')}
+          >
+            <Plug size={15} strokeWidth={1.5} />
+            MCP 服务器
+          </button>
         </nav>
 
         <div className="settings-content">
@@ -507,7 +519,7 @@ export function SettingsModal() {
           </div>
 
           <div
-            className={`settings-body${settingsTab === 'providers' || settingsTab === 'search' || settingsTab === 'prompts' || settingsTab === 'skills' ? ' providers-body' : ''}`}
+            className={`settings-body${settingsTab === 'providers' || settingsTab === 'search' || settingsTab === 'prompts' || settingsTab === 'skills' || settingsTab === 'mcp' ? ' providers-body' : ''}`}
             ref={bodyRef}
           >
             {settingsTab === 'appearance' && (
@@ -1645,6 +1657,8 @@ export function SettingsModal() {
             {settingsTab === 'prompts' && <PromptsSettingsTab settingsOpen={settingsOpen} />}
 
             {settingsTab === 'skills' && <SkillsSettingsTab settingsOpen={settingsOpen} />}
+
+            {settingsTab === 'mcp' && <McpSettingsTab settingsOpen={settingsOpen} />}
           </div>
         </div>
       </div>

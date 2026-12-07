@@ -8,6 +8,7 @@ import {
   DEFAULT_BUILTIN_PROVIDERS,
   DEFAULT_BUILTIN_SEARCH_PROVIDERS,
   DEFAULT_DECISION_MODEL_CONFIG,
+  DEFAULT_MCP_TIMEOUT_MS,
   DEFAULT_MODEL_CATALOG,
   DEFAULT_SANDBOX_POLICY,
   DEFAULT_SEARCH_COMMON_OPTIONS,
@@ -17,16 +18,19 @@ import {
   DEFAULT_WEB_SEARCH_SETTINGS,
   enrichModelWithModelsDev,
   normalizeSystemPromptSettings,
+  sanitizeMcpSlug,
   type ApprovalRule,
   type ArtifactDoc,
   type Conversation,
   type ConversationItem,
   type ConversationTitleSource,
+  type McpServerConfig,
   type ModelDefinition,
   type ModelsDevProviderPreset,
   type ModelsDevSnapshot,
   type ProviderConfig,
   type ProviderId,
+  type SaveMcpServerInput,
   type SaveSearchProviderInput,
   type SearchProviderConfig,
   type SearchProviderCredentials,
@@ -102,6 +106,7 @@ export class LocalHarnessStorage {
   private readonly secretsPath: string;
   private readonly modelsPath: string;
   private readonly modelsDevPath: string;
+  private readonly mcpServersPath: string;
   private readonly workspacePath: string;
 
   private settings: UserSettings;
@@ -110,6 +115,7 @@ export class LocalHarnessStorage {
   private secrets: Record<string, SecretEnvelope>;
   private models: ModelDefinition[];
   private modelsDev: ModelsDevSnapshot | null;
+  private mcpServers: McpServerConfig[];
   private workspace: WorkspaceSnapshot;
 
   constructor() {
@@ -122,6 +128,7 @@ export class LocalHarnessStorage {
     this.secretsPath = join(this.dir, 'secrets.enc.json');
     this.modelsPath = join(this.dir, 'models.json');
     this.modelsDevPath = join(this.dir, 'models-dev.json');
+    this.mcpServersPath = join(this.dir, 'mcp-servers.json');
     this.workspacePath = join(this.dir, 'workspace.json');
 
     const storedSettings = readJsonSafe<Partial<UserSettings>>(this.settingsPath, {});
@@ -194,6 +201,13 @@ export class LocalHarnessStorage {
     }
 
     this.modelsDev = readJsonSafe<ModelsDevSnapshot | null>(this.modelsDevPath, null);
+    this.mcpServers = readJsonSafe<McpServerConfig[]>(this.mcpServersPath, []).map((srv) => ({
+      ...srv,
+      slug: sanitizeMcpSlug(srv.slug || srv.name),
+      disabledTools: Array.isArray(srv.disabledTools) ? srv.disabledTools : [],
+      secretEnvKeys: this.collectMcpSecretKeys(srv.id, 'env'),
+      secretHeaderKeys: this.collectMcpSecretKeys(srv.id, 'header'),
+    }));
     this.models = readJsonSafe<ModelDefinition[]>(
       this.modelsPath,
       DEFAULT_MODEL_CATALOG.map((m) => ({ ...m, enabled: true, source: 'builtin' as const }))
@@ -846,5 +860,176 @@ export class LocalHarnessStorage {
     else arr.push(artifact);
     this.workspace.artifactsByConv[conversationId] = arr;
     atomicWriteJson(this.workspacePath, this.workspace);
+  }
+
+  // ---- MCP Servers & Encrypted Secrets ----
+
+  private collectMcpSecretKeys(serverId: string, kind: 'env' | 'header'): string[] {
+    const prefix = `mcp:${serverId}:${kind}:`;
+    return Object.keys(this.secrets)
+      .filter((k) => k.startsWith(prefix) && Boolean(this.secrets[k]?.value))
+      .map((k) => k.slice(prefix.length))
+      .sort();
+  }
+
+  listMcpServers(): McpServerConfig[] {
+    return this.mcpServers.map((s) => ({
+      ...s,
+      secretEnvKeys: this.collectMcpSecretKeys(s.id, 'env'),
+      secretHeaderKeys: this.collectMcpSecretKeys(s.id, 'header'),
+    }));
+  }
+
+  getMcpServerSecrets(serverId: string): {
+    env: Record<string, string>;
+    headers: Record<string, string>;
+  } {
+    const env: Record<string, string> = {};
+    const headers: Record<string, string> = {};
+
+    for (const key of this.collectMcpSecretKeys(serverId, 'env')) {
+      const val = this.getDecryptedApiKey(`mcp:${serverId}:env:${key}`);
+      if (val !== undefined) env[key] = val;
+    }
+    for (const key of this.collectMcpSecretKeys(serverId, 'header')) {
+      const val = this.getDecryptedApiKey(`mcp:${serverId}:header:${key}`);
+      if (val !== undefined) headers[key] = val;
+    }
+    return { env, headers };
+  }
+
+  saveMcpServer(input: SaveMcpServerInput): McpServerConfig {
+    const now = new Date().toISOString();
+    const existingIdx = input.id
+      ? this.mcpServers.findIndex((s) => s.id === input.id)
+      : -1;
+    const existing = existingIdx >= 0 ? this.mcpServers[existingIdx]! : null;
+    const id =
+      existing?.id ??
+      `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    // Update encrypted secrets for env & headers
+    let secretsDirty = false;
+    if (input.secretEnv) {
+      for (const [k, v] of Object.entries(input.secretEnv)) {
+        const cleanK = k.trim();
+        if (!cleanK) continue;
+        const secretId = `mcp:${id}:env:${cleanK}`;
+        if (v === null) {
+          delete this.secrets[secretId];
+          secretsDirty = true;
+        } else if (typeof v === 'string' && v.trim().length > 0) {
+          this.setSecret(secretId, v);
+        }
+      }
+    }
+    if (input.secretHeaders) {
+      for (const [k, v] of Object.entries(input.secretHeaders)) {
+        const cleanK = k.trim();
+        if (!cleanK) continue;
+        const secretId = `mcp:${id}:header:${cleanK}`;
+        if (v === null) {
+          delete this.secrets[secretId];
+          secretsDirty = true;
+        } else if (typeof v === 'string' && v.trim().length > 0) {
+          this.setSecret(secretId, v);
+        }
+      }
+    }
+    if (secretsDirty) {
+      atomicWriteJson(this.secretsPath, this.secrets);
+    }
+
+    const cleanName = input.name.trim() || 'MCP Server';
+    const baseSlug = sanitizeMcpSlug(input.slug || cleanName);
+    let uniqueSlug = baseSlug;
+    let suffix = 2;
+    while (
+      this.mcpServers.some((s) => s.id !== id && s.slug === uniqueSlug)
+    ) {
+      uniqueSlug = sanitizeMcpSlug(`${baseSlug}_${suffix++}`);
+    }
+
+    const nextConfig: McpServerConfig = {
+      id,
+      name: cleanName,
+      slug: uniqueSlug,
+      transport: input.transport,
+      enabled: input.enabled,
+      autoConnect: input.autoConnect,
+      availableInChat: input.availableInChat,
+      timeoutMs: Math.max(
+        3_000,
+        Math.min(180_000, Number(input.timeoutMs) || DEFAULT_MCP_TIMEOUT_MS)
+      ),
+      command: input.transport === 'stdio' ? input.command?.trim() || undefined : undefined,
+      args:
+        input.transport === 'stdio' && Array.isArray(input.args)
+          ? input.args.filter((a) => typeof a === 'string')
+          : undefined,
+      cwd: input.transport === 'stdio' ? input.cwd?.trim() || undefined : undefined,
+      env:
+        input.transport === 'stdio' && input.env && Object.keys(input.env).length > 0
+          ? input.env
+          : undefined,
+      secretEnvKeys: this.collectMcpSecretKeys(id, 'env'),
+      url: input.transport !== 'stdio' ? input.url?.trim() || undefined : undefined,
+      headers:
+        input.transport !== 'stdio' && input.headers && Object.keys(input.headers).length > 0
+          ? input.headers
+          : undefined,
+      secretHeaderKeys: this.collectMcpSecretKeys(id, 'header'),
+      disabledTools: Array.isArray(input.disabledTools)
+        ? input.disabledTools
+        : existing?.disabledTools ?? [],
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+
+    if (existingIdx >= 0) {
+      this.mcpServers[existingIdx] = nextConfig;
+    } else {
+      this.mcpServers.push(nextConfig);
+    }
+    atomicWriteJson(this.mcpServersPath, this.mcpServers);
+    return nextConfig;
+  }
+
+  deleteMcpServer(serverId: string): boolean {
+    const before = this.mcpServers.length;
+    this.mcpServers = this.mcpServers.filter((s) => s.id !== serverId);
+    if (this.mcpServers.length === before) return false;
+
+    const envPrefix = `mcp:${serverId}:env:`;
+    const headerPrefix = `mcp:${serverId}:header:`;
+    let secretsDirty = false;
+    for (const key of Object.keys(this.secrets)) {
+      if (key.startsWith(envPrefix) || key.startsWith(headerPrefix)) {
+        delete this.secrets[key];
+        secretsDirty = true;
+      }
+    }
+    if (secretsDirty) {
+      atomicWriteJson(this.secretsPath, this.secrets);
+    }
+    atomicWriteJson(this.mcpServersPath, this.mcpServers);
+    return true;
+  }
+
+  setMcpToolEnabled(serverId: string, toolName: string, enabled: boolean): McpServerConfig | null {
+    const idx = this.mcpServers.findIndex((s) => s.id === serverId);
+    if (idx === -1) return null;
+    const cur = this.mcpServers[idx]!;
+    const set = new Set(cur.disabledTools);
+    if (enabled) set.delete(toolName);
+    else set.add(toolName);
+    const updated: McpServerConfig = {
+      ...cur,
+      disabledTools: Array.from(set),
+      updatedAt: new Date().toISOString(),
+    };
+    this.mcpServers[idx] = updated;
+    atomicWriteJson(this.mcpServersPath, this.mcpServers);
+    return updated;
   }
 }

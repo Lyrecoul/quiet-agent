@@ -30,6 +30,12 @@ import type {
   SkillUpdateResult,
   SkillUserState,
 } from '../skills/types.js';
+import type {
+  McpActionResult,
+  McpImportResult,
+  McpServerSnapshot,
+  SaveMcpServerInput,
+} from '../mcp/types.js';
 
 export type SaveSearchProviderInput = Omit<
   SearchProviderConfig,
@@ -172,6 +178,17 @@ export interface QuietAgentBridge {
   saveSkillMarkdown(skillId: string, rawMarkdown: string): Promise<SkillInstallResult>;
   removeSkill(skillId: string): Promise<SkillRemoveResult>;
   pickSkillSource(mode: 'directory' | 'file'): Promise<string | null>;
+
+  // MCP (Model Context Protocol) servers & tool discovery
+  listMcpServers(): Promise<McpServerSnapshot[]>;
+  saveMcpServer(input: SaveMcpServerInput, options?: { connect?: boolean }): Promise<McpActionResult>;
+  deleteMcpServer(serverId: string): Promise<{ ok: boolean; message: string }>;
+  connectMcpServer(serverId: string): Promise<McpActionResult>;
+  disconnectMcpServer(serverId: string): Promise<McpActionResult>;
+  refreshMcpTools(serverId: string): Promise<McpActionResult>;
+  setMcpToolEnabled(serverId: string, toolName: string, enabled: boolean): Promise<McpServerSnapshot | null>;
+  importMcpServersJson(rawJson: string): Promise<McpImportResult>;
+  onMcpStatusUpdated(listener: (snapshots: McpServerSnapshot[]) => void): () => void;
 
   // Workspaces & Conversations
   listProjects(): Promise<WorkspaceProject[]>;
