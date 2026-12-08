@@ -17,6 +17,7 @@ import { WindowFileDropOverlay } from './components/WindowFileDropOverlay';
 import { WindowControls } from './components/WindowControls';
 import { PaperBackgroundLayer } from './components/PaperBackgroundLayer';
 import { installMathSelectionHandlers } from './utils/mathSelection';
+import { installPanguDomAutoSpacing } from './utils/panguDom';
 
 const FONT_MAP = {
   serif: 'var(--font-serif)',
@@ -93,6 +94,11 @@ export function App() {
   useEffect(() => {
     document.body.classList.toggle('sticky-prompt-mode', settings.stickyPromptMode);
   }, [settings.stickyPromptMode]);
+
+  useEffect(() => {
+    if (!(settings.autoPanguSpacing ?? true)) return;
+    return installPanguDomAutoSpacing(document.body);
+  }, [settings.autoPanguSpacing]);
 
   // Wire Electron IPC streaming events when running inside Electron, coalescing
   // high-frequency delta tokens per animation frame so rapid streaming never starves UI rendering.

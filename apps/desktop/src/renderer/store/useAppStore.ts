@@ -272,6 +272,7 @@ interface AppState {
   setProseFont: (font: ProseFontId) => void;
   setReadingMeasure: (measure: ReadingMeasureId) => void;
   setStickyPromptMode: (enabled: boolean) => void;
+  setAutoPanguSpacing: (enabled: boolean) => void;
   updateCanvasBackground: (patch: Partial<CanvasBackgroundSettings>) => void;
   pickCanvasBackgroundImage: () => Promise<{ ok: boolean; canceled?: boolean; error?: string }>;
   uploadCanvasBackgroundFile: (file: File) => Promise<{ ok: boolean; error?: string }>;
@@ -652,6 +653,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   setStickyPromptMode: (stickyPromptMode) => {
     set((s) => ({ settings: { ...s.settings, stickyPromptMode } }));
     void window.quietAgent?.updateSettings?.({ stickyPromptMode });
+  },
+  setAutoPanguSpacing: (autoPanguSpacing) => {
+    set((s) => ({ settings: { ...s.settings, autoPanguSpacing } }));
+    void window.quietAgent?.updateSettings?.({ autoPanguSpacing });
   },
   updateCanvasBackground: (patch) => {
     const cur = normalizeCanvasBackgroundSettings(get().settings.canvasBackground);

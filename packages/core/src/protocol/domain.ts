@@ -266,6 +266,7 @@ export interface UserSettings {
   proseFont: ProseFontId;
   readingMeasure: ReadingMeasureId;
   stickyPromptMode: boolean;
+  autoPanguSpacing: boolean;
   outputMode: OutputMode;
   permissionPreset: PermissionPresetId;
   planReviewPolicy: PlanReviewPolicy;
@@ -293,6 +294,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   proseFont: 'serif',
   readingMeasure: 'standard',
   stickyPromptMode: false,
+  autoPanguSpacing: true,
   outputMode: 'stream',
   permissionPreset: 'auto',
   planReviewPolicy: 'always_ask',

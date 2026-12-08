@@ -262,6 +262,10 @@ export class LocalHarnessStorage {
     this.settings = {
       ...DEFAULT_USER_SETTINGS,
       ...storedSettings,
+      autoPanguSpacing:
+        typeof storedSettings.autoPanguSpacing === 'boolean'
+          ? storedSettings.autoPanguSpacing
+          : DEFAULT_USER_SETTINGS.autoPanguSpacing,
       sandbox: {
         ...DEFAULT_SANDBOX_POLICY,
         ...(storedSettings.sandbox ?? {}),

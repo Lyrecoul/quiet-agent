@@ -207,6 +207,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
   const setProseFont = useAppStore((s) => s.setProseFont);
   const setReadingMeasure = useAppStore((s) => s.setReadingMeasure);
   const setStickyPromptMode = useAppStore((s) => s.setStickyPromptMode);
+  const setAutoPanguSpacing = useAppStore((s) => s.setAutoPanguSpacing);
   const updateCanvasBackground = useAppStore((s) => s.updateCanvasBackground);
   const pickCanvasBackgroundImage = useAppStore((s) => s.pickCanvasBackgroundImage);
   const uploadCanvasBackgroundFile = useAppStore((s) => s.uploadCanvasBackgroundFile);
@@ -724,7 +725,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                       </div>
                       <h3 className="preview-heading">留一点空白</h3>
                       <p className="preview-body">
-                        思考可以很安静。打开一页纸，把繁琐交给 Agent，让文字和想法慢慢成为自己的形状。Quiet words,
+                        思考可以很安静。打开一页纸，把繁琐交给Agent，在2026年让文字和想法慢慢成为自己的形状。Quiet words,
                         written slowly.
                       </p>
                     </div>
@@ -1035,6 +1036,23 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                       { value: 'off', label: '随流气泡' },
                       { value: 'on', label: '通栏挂顶' },
                     ]}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">中英文自动加空格</div>
+                    <div className="setting-row-desc">
+                      按 Pangu 排版规范自动在中文与英文、数字之间留白，代码、公式与输入框保持原样
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.autoPanguSpacing ?? true}
+                    aria-label="开启中英文自动加空格"
+                    className={`quiet-switch${(settings.autoPanguSpacing ?? true) ? ' on' : ''}`}
+                    onClick={() => setAutoPanguSpacing(!(settings.autoPanguSpacing ?? true))}
                   />
                 </div>
               </>
