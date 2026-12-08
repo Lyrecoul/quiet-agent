@@ -853,6 +853,187 @@
   transition: background var(--duration-base) var(--ease-out), border-color var(--duration-base);
 }
 
+/* =========================================================================
+   Custom Paper Canvas Background Layer + Theme-Matched Color Filters
+   ========================================================================= */
+.paper-bg-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  border-radius: inherit;
+}
+.paper-bg-stage {
+  position: absolute;
+  inset: 0;
+  isolation: isolate;
+  opacity: var(--paper-bg-opacity, 0.22);
+  transition: opacity 180ms var(--ease-out);
+}
+.paper-bg-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  transform: scale(var(--paper-bg-scale, 1));
+  transform-origin: center center;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+  transition: filter 240ms var(--ease-out), transform 200ms var(--ease-out);
+}
+.paper-bg-stage[data-filter="none"] .paper-bg-image {
+  filter: blur(var(--paper-bg-blur, 0px)) var(--paper-bg-raw-img);
+}
+.paper-bg-stage[data-filter="harmony"] .paper-bg-image {
+  filter: blur(var(--paper-bg-blur, 0px)) var(--paper-filter-harmony-img);
+}
+.paper-bg-stage[data-filter="duotone"] .paper-bg-image {
+  filter: blur(var(--paper-bg-blur, 0px)) var(--paper-filter-duotone-img);
+}
+.paper-bg-tint {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: background 240ms var(--ease-out), opacity 240ms var(--ease-out);
+}
+.paper-bg-stage[data-filter="harmony"] .paper-bg-tint {
+  background: var(--paper-filter-harmony-tint);
+  mix-blend-mode: color;
+  opacity: var(--paper-filter-harmony-tint-opacity, 0.65);
+}
+.paper-bg-stage[data-filter="duotone"] .paper-bg-tint {
+  background: var(--paper-filter-duotone-shadow);
+  mix-blend-mode: screen;
+  opacity: 1;
+}
+.paper-bg-duotone-hi {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--paper-filter-duotone-highlight);
+  mix-blend-mode: multiply;
+  opacity: 1;
+  transition: background 240ms var(--ease-out);
+}
+
+/* Soft Reading-Column Mist: preserves crisp serif prose legibility over detailed wallpapers */
+.paper-bg-reading-veil {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      ellipse min(calc(var(--measure-active) + 180px), 94%) 92% at 50% 48%,
+      color-mix(in srgb, var(--bg-canvas) 62%, transparent) 0%,
+      color-mix(in srgb, var(--bg-canvas) 44%, transparent) 58%,
+      color-mix(in srgb, var(--bg-canvas) 14%, transparent) 100%
+    ),
+    linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg-canvas) 38%, transparent) 0%,
+      transparent 14%,
+      transparent 82%,
+      color-mix(in srgb, var(--bg-canvas) 42%, transparent) 100%
+    );
+  transition: background var(--duration-base) var(--ease-out);
+}
+.paper-bg-preview .paper-bg-reading-veil {
+  background: radial-gradient(
+    ellipse 96% 94% at 50% 50%,
+    color-mix(in srgb, var(--bg-canvas) 58%, transparent) 0%,
+    color-mix(in srgb, var(--bg-canvas) 32%, transparent) 72%,
+    color-mix(in srgb, var(--bg-canvas) 12%, transparent) 100%
+  );
+}
+
+/* Surface & Legibility Adaptations When Custom Paper Background Is Active */
+.paper-sheet.has-paper-bg > .main-column,
+.paper-sheet.has-paper-bg > .split-resizer,
+.paper-sheet.has-paper-bg > .artifact-pane {
+  z-index: 1;
+}
+.paper-sheet.has-paper-bg.has-readability-scrim,
+.preview-paper.has-paper-bg.has-readability-scrim {
+  --text-secondary: color-mix(in srgb, var(--text-primary) 76%, var(--bg-canvas));
+  --text-muted: color-mix(in srgb, var(--text-primary) 58%, var(--bg-canvas));
+}
+.paper-sheet.has-paper-bg .topbar::before {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--bg-canvas) 78%, transparent) 0%,
+    color-mix(in srgb, var(--bg-canvas) 44%, transparent) 58%,
+    transparent 100%
+  );
+}
+body.sticky-prompt-mode .paper-sheet.has-paper-bg .topbar::before {
+  background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+body.sticky-prompt-mode .paper-sheet.has-paper-bg .user-row::before {
+  background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.paper-sheet.has-paper-bg .dock-progressive-blur {
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--bg-canvas) 62%, transparent) 0%,
+    transparent 100%
+  );
+}
+.paper-sheet.has-paper-bg .glass-island {
+  background: color-mix(in srgb, var(--bg-elevated) 78%, transparent);
+}
+.paper-sheet.has-paper-bg .user-bubble {
+  background: color-mix(in srgb, var(--bg-user-bubble) 86%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.paper-sheet.has-paper-bg .code-card,
+.paper-sheet.has-paper-bg .mermaid-card,
+.paper-sheet.has-paper-bg .approval-card {
+  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.paper-sheet.has-paper-bg .trace-reasoning-card,
+.paper-sheet.has-paper-bg .trace-tool-card {
+  background: color-mix(in srgb, var(--bg-surface) 88%, var(--bg-canvas));
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.paper-sheet.has-paper-bg .mermaid-stage {
+  background: color-mix(in srgb, var(--bg-canvas) 92%, transparent);
+}
+.paper-sheet.has-paper-bg .artifact-pane {
+  background: color-mix(in srgb, var(--bg-canvas) 92%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+.paper-sheet.has-paper-bg .quick-prompt-item:hover {
+  background: color-mix(in srgb, var(--bg-surface) 80%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.paper-sheet.has-paper-bg .canvas-icon-btn:hover,
+.paper-sheet.has-paper-bg .bc-project-btn:hover,
+.paper-sheet.has-paper-bg .bc-project-btn.open,
+.paper-sheet.has-paper-bg .bc-title-field:hover {
+  background: color-mix(in srgb, var(--bg-surface) 82%, transparent);
+}
+.paper-sheet.has-paper-bg .segmented,
+.paper-sheet.has-paper-bg .mode-pills,
+.paper-sheet.has-paper-bg .quick-themes {
+  background: color-mix(in srgb, var(--bg-surface) 80%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
 .main-column {
   flex: 1;
   min-width: 0;

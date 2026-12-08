@@ -36,6 +36,7 @@ import {
   type AgentMode,
   type ApprovalDecision,
   type ApprovalResolution,
+  type CanvasBackgroundActionResult,
   type CompactContextResult,
   type Conversation,
   type ConversationItem,
@@ -57,6 +58,7 @@ import {
   type ProviderConfig,
   type ProviderId,
   type RunEvent,
+  type SaveCanvasBackgroundInput,
   type SaveMcpServerInput,
   type SaveSearchProviderInput,
   type SkillRecord,
@@ -733,6 +735,51 @@ function registerIpcHandlers(): void {
       syncNativeThemeChrome(updated.theme);
     }
     return updated;
+  });
+
+  ipcMain.handle('wallpaper:pick', async (event): Promise<CanvasBackgroundActionResult> => {
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    const openOpts: Electron.OpenDialogOptions = {
+      title: '选择主界面背景图',
+      properties: ['openFile'],
+      filters: [
+        { name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'gif'] },
+      ],
+    };
+    const res = owner
+      ? await dialog.showOpenDialog(owner, openOpts)
+      : await dialog.showOpenDialog(openOpts);
+    if (res.canceled || !res.filePaths[0]) {
+      return { ok: false, canceled: true };
+    }
+    try {
+      const saved = storage.saveCanvasBackgroundFromPath(res.filePaths[0]);
+      return { ok: true, settings: saved.settings, asset: saved.asset };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '读取背景图失败',
+      };
+    }
+  });
+  ipcMain.handle(
+    'wallpaper:save',
+    (_e, input: SaveCanvasBackgroundInput): CanvasBackgroundActionResult => {
+      try {
+        const saved = storage.saveCanvasBackgroundFromBytes(input);
+        return { ok: true, settings: saved.settings, asset: saved.asset };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '保存背景图失败',
+        };
+      }
+    }
+  );
+  ipcMain.handle('wallpaper:get', () => storage.getCanvasBackgroundAsset());
+  ipcMain.handle('wallpaper:clear', (): CanvasBackgroundActionResult => {
+    const settings = storage.clearCanvasBackground();
+    return { ok: true, settings, asset: null };
   });
 
   ipcMain.handle('providers:list', () => storage.listProviders());

@@ -1,5 +1,8 @@
 import { useEffect } from 'react';
-import type { RunEvent } from '@quiet-agent/core';
+import {
+  DEFAULT_CANVAS_BACKGROUND_SETTINGS,
+  type RunEvent,
+} from '@quiet-agent/core';
 import { useAppStore } from './store/useAppStore';
 import { SharedSvgDefs } from './components/icons/BrandAndProviderIcons';
 import { Sidebar } from './components/Sidebar';
@@ -12,6 +15,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { ExternalLinkModal } from './components/ExternalLinkModal';
 import { WindowFileDropOverlay } from './components/WindowFileDropOverlay';
 import { WindowControls } from './components/WindowControls';
+import { PaperBackgroundLayer } from './components/PaperBackgroundLayer';
 import { installMathSelectionHandlers } from './utils/mathSelection';
 
 const FONT_MAP = {
@@ -28,6 +32,7 @@ const MEASURE_MAP = {
 
 export function App() {
   const settings = useAppStore((s) => s.settings);
+  const canvasBackgroundObjectUrl = useAppStore((s) => s.canvasBackgroundObjectUrl);
   const zenMode = useAppStore((s) => s.zenMode);
   const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
   const toastMessage = useAppStore((s) => s.toastMessage);
@@ -159,6 +164,9 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [closeAllOverlays, closeSettings, dismissExternalLink, setCommandPaletteOpen, toggleZenMode]);
 
+  const canvasBg = settings.canvasBackground ?? DEFAULT_CANVAS_BACKGROUND_SETTINGS;
+  const hasPaperBg = Boolean(canvasBg.enabled && canvasBackgroundObjectUrl);
+
   return (
     <>
       <SharedSvgDefs />
@@ -169,7 +177,16 @@ export function App() {
       >
         <Sidebar />
 
-        <main className={`paper-sheet${artifactPaneOpen ? ' has-artifact-open' : ''}`}>
+        <main
+          className={`paper-sheet${artifactPaneOpen ? ' has-artifact-open' : ''}${hasPaperBg ? ' has-paper-bg' : ''}${hasPaperBg && canvasBg.readabilityScrim ? ' has-readability-scrim' : ''}`}
+        >
+          {hasPaperBg && (
+            <PaperBackgroundLayer
+              imageUrl={canvasBackgroundObjectUrl}
+              config={canvasBg}
+              variant="canvas"
+            />
+          )}
           <div className="main-column">
             <Topbar />
             <ConversationStage />

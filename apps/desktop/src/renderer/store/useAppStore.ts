@@ -3,6 +3,7 @@ import {
   buildFallbackConversationTitle,
   CURATED_PROVIDER_PRESETS,
   DEFAULT_BUILTIN_SEARCH_PROVIDERS,
+  DEFAULT_CANVAS_BACKGROUND_SETTINGS,
   DEFAULT_DECISION_MODEL_CONFIG,
   DEFAULT_MODEL_CATALOG,
   DEFAULT_SANDBOX_POLICY,
@@ -14,6 +15,7 @@ import {
   FixtureProviderAdapter,
   isSearchProviderReady,
   MVP_WORKSPACE_TOOLS,
+  normalizeCanvasBackgroundSettings,
   normalizeSystemPromptSettings,
   shouldAutoGenerateTitle,
   type AgentMode,
@@ -22,6 +24,8 @@ import {
   type ApprovalRule,
   type ArtifactDoc,
   type AttachmentItem,
+  type CanvasBackgroundAsset,
+  type CanvasBackgroundSettings,
   type ContextUsageSnapshot,
   type Conversation,
   type ConversationItem,
@@ -177,10 +181,31 @@ let activeBrowserAbort: AbortController | null = null;
 let activeStreamConvId: string | null = null;
 let activeStreamTurnId: string | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let canvasBgSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function createCanvasBackgroundBlobUrl(asset: CanvasBackgroundAsset | null | undefined): string | null {
+  if (!asset || !asset.bytes || asset.bytes.byteLength === 0) return null;
+  const raw = asset.bytes instanceof Uint8Array ? asset.bytes : new Uint8Array(asset.bytes);
+  const copy = new Uint8Array(raw.byteLength);
+  copy.set(raw);
+  const blob = new Blob([copy], { type: asset.mimeType || 'image/png' });
+  return URL.createObjectURL(blob);
+}
+
+function revokeObjectUrlSafe(url: string | null | undefined): void {
+  if (url && url.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked object URLs
+    }
+  }
+}
 
 interface AppState {
   // Preferences & visual settings
   settings: UserSettings;
+  canvasBackgroundObjectUrl: string | null;
   sidebarCollapsed: boolean;
   zenMode: boolean;
   collapsedProjects: Record<string, boolean>;
@@ -235,6 +260,10 @@ interface AppState {
   setProseFont: (font: ProseFontId) => void;
   setReadingMeasure: (measure: ReadingMeasureId) => void;
   setStickyPromptMode: (enabled: boolean) => void;
+  updateCanvasBackground: (patch: Partial<CanvasBackgroundSettings>) => void;
+  pickCanvasBackgroundImage: () => Promise<{ ok: boolean; canceled?: boolean; error?: string }>;
+  uploadCanvasBackgroundFile: (file: File) => Promise<{ ok: boolean; error?: string }>;
+  clearCanvasBackgroundImage: () => Promise<void>;
   setOutputMode: (mode: OutputMode) => void;
   setPermissionPreset: (preset: PermissionPresetId) => void;
   updateSandboxPolicy: (patch: Partial<SandboxPolicyConfig>) => void;
@@ -400,6 +429,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     activeModelId: 'gemini-4-neon',
     activeThinkingEffort: 'high',
   },
+  canvasBackgroundObjectUrl: null,
   sidebarCollapsed: false,
   zenMode: false,
   collapsedProjects: {},
@@ -516,6 +546,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 ...(settings.titleGeneration ?? {}),
               },
               systemPrompts: normalizeSystemPromptSettings(settings.systemPrompts),
+              canvasBackground: normalizeCanvasBackgroundSettings(settings.canvasBackground),
               activeModelId: validModel,
               activeThinkingEffort:
                 settings.activeThinkingEffort !== undefined
@@ -564,6 +595,18 @@ export const useAppStore = create<AppState>((set, get) => ({
           conversations: nextConvs,
         };
       });
+
+      // Load managed paper wallpaper asset asynchronously if configured
+      const bgCfg = get().settings.canvasBackground;
+      if (bgCfg?.imageFileName && bridge.getCanvasBackgroundAsset) {
+        const asset = await bridge.getCanvasBackgroundAsset();
+        if (asset) {
+          const nextUrl = createCanvasBackgroundBlobUrl(asset);
+          const prevUrl = get().canvasBackgroundObjectUrl;
+          set({ canvasBackgroundObjectUrl: nextUrl });
+          revokeObjectUrlSafe(prevUrl);
+        }
+      }
     } catch {
       // Keep seed state on any IPC error
     }
@@ -584,6 +627,127 @@ export const useAppStore = create<AppState>((set, get) => ({
   setStickyPromptMode: (stickyPromptMode) => {
     set((s) => ({ settings: { ...s.settings, stickyPromptMode } }));
     void window.quietAgent?.updateSettings?.({ stickyPromptMode });
+  },
+  updateCanvasBackground: (patch) => {
+    const cur = normalizeCanvasBackgroundSettings(get().settings.canvasBackground);
+    const next = normalizeCanvasBackgroundSettings({
+      ...DEFAULT_CANVAS_BACKGROUND_SETTINGS,
+      ...cur,
+      ...patch,
+    });
+    set((s) => ({ settings: { ...s.settings, canvasBackground: next } }));
+    if (canvasBgSaveTimer) {
+      clearTimeout(canvasBgSaveTimer);
+    }
+    canvasBgSaveTimer = setTimeout(() => {
+      canvasBgSaveTimer = null;
+      void window.quietAgent?.updateSettings?.({ canvasBackground: get().settings.canvasBackground });
+    }, 120);
+  },
+  pickCanvasBackgroundImage: async () => {
+    if (!window.quietAgent?.pickCanvasBackgroundImage) {
+      return { ok: false, error: '当前环境不支持系统文件选择器，请直接点击上传或拖入图片' };
+    }
+    const res = await window.quietAgent.pickCanvasBackgroundImage();
+    if (!res.ok) {
+      return { ok: false, canceled: res.canceled, error: res.error };
+    }
+    const nextUrl = createCanvasBackgroundBlobUrl(res.asset);
+    const prevUrl = get().canvasBackgroundObjectUrl;
+    set((s) => ({
+      settings: res.settings
+        ? {
+            ...s.settings,
+            canvasBackground: normalizeCanvasBackgroundSettings(res.settings.canvasBackground),
+          }
+        : s.settings,
+      canvasBackgroundObjectUrl: nextUrl ?? s.canvasBackgroundObjectUrl,
+    }));
+    if (nextUrl && prevUrl !== nextUrl) {
+      revokeObjectUrlSafe(prevUrl);
+    }
+    return { ok: true };
+  },
+  uploadCanvasBackgroundFile: async (file) => {
+    const allowedExt = /\.(png|jpe?g|webp|avif|gif)$/i;
+    if (!file.type.startsWith('image/') && !allowedExt.test(file.name)) {
+      return { ok: false, error: '请选择 PNG、JPG、WebP、AVIF 或 GIF 格式的图片' };
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      return { ok: false, error: '图片过大（请控制在 20 MB 以内）' };
+    }
+    if (window.quietAgent?.saveCanvasBackgroundImage) {
+      const buf = await file.arrayBuffer();
+      const res = await window.quietAgent.saveCanvasBackgroundImage({
+        fileName: file.name || 'wallpaper.png',
+        mimeType: file.type || undefined,
+        bytes: new Uint8Array(buf),
+      });
+      if (!res.ok) {
+        return { ok: false, error: res.error ?? '保存背景图失败' };
+      }
+      const nextUrl = createCanvasBackgroundBlobUrl(res.asset);
+      const prevUrl = get().canvasBackgroundObjectUrl;
+      set((s) => ({
+        settings: res.settings
+          ? {
+              ...s.settings,
+              canvasBackground: normalizeCanvasBackgroundSettings(res.settings.canvasBackground),
+            }
+          : s.settings,
+        canvasBackgroundObjectUrl: nextUrl ?? s.canvasBackgroundObjectUrl,
+      }));
+      if (nextUrl && prevUrl !== nextUrl) {
+        revokeObjectUrlSafe(prevUrl);
+      }
+      return { ok: true };
+    }
+    // Browser preview fallback
+    const nextUrl = URL.createObjectURL(file);
+    const prevUrl = get().canvasBackgroundObjectUrl;
+    const cur = normalizeCanvasBackgroundSettings(get().settings.canvasBackground);
+    set((s) => ({
+      settings: {
+        ...s.settings,
+        canvasBackground: {
+          ...cur,
+          enabled: true,
+          imageFileName: file.name || 'custom-bg.png',
+          imageLabel: file.name || 'custom-bg.png',
+        },
+      },
+      canvasBackgroundObjectUrl: nextUrl,
+    }));
+    if (prevUrl && prevUrl !== nextUrl) {
+      revokeObjectUrlSafe(prevUrl);
+    }
+    return { ok: true };
+  },
+  clearCanvasBackgroundImage: async () => {
+    if (canvasBgSaveTimer) {
+      clearTimeout(canvasBgSaveTimer);
+      canvasBgSaveTimer = null;
+    }
+    const prevUrl = get().canvasBackgroundObjectUrl;
+    const res = await window.quietAgent?.clearCanvasBackgroundImage?.();
+    set((s) => ({
+      settings: res?.settings
+        ? {
+            ...s.settings,
+            canvasBackground: normalizeCanvasBackgroundSettings(res.settings.canvasBackground),
+          }
+        : {
+            ...s.settings,
+            canvasBackground: {
+              ...normalizeCanvasBackgroundSettings(s.settings.canvasBackground),
+              enabled: false,
+              imageFileName: null,
+              imageLabel: null,
+            },
+          },
+      canvasBackgroundObjectUrl: null,
+    }));
+    revokeObjectUrlSafe(prevUrl);
   },
   setOutputMode: (outputMode) => {
     set((s) => ({ settings: { ...s.settings, outputMode } }));

@@ -136,6 +136,26 @@ export interface WindowStateSnapshot {
   isFocused: boolean;
 }
 
+export interface CanvasBackgroundAsset {
+  fileName: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}
+
+export interface SaveCanvasBackgroundInput {
+  fileName: string;
+  mimeType?: string;
+  bytes: Uint8Array;
+}
+
+export interface CanvasBackgroundActionResult {
+  ok: boolean;
+  canceled?: boolean;
+  error?: string;
+  settings?: UserSettings;
+  asset?: CanvasBackgroundAsset | null;
+}
+
 /**
  * Strongly-typed IPC contract exposed via Electron contextBridge (`window.quietAgent`).
  * Renderer NEVER accesses Node fs, secrets, or provider SDKs directly.
@@ -152,6 +172,12 @@ export interface QuietAgentBridge {
   // Settings & preferences
   getSettings(): Promise<UserSettings>;
   updateSettings(patch: Partial<UserSettings>): Promise<UserSettings>;
+
+  // Custom Paper Canvas Background Image
+  pickCanvasBackgroundImage?(): Promise<CanvasBackgroundActionResult>;
+  saveCanvasBackgroundImage?(input: SaveCanvasBackgroundInput): Promise<CanvasBackgroundActionResult>;
+  getCanvasBackgroundAsset?(): Promise<CanvasBackgroundAsset | null>;
+  clearCanvasBackgroundImage?(): Promise<CanvasBackgroundActionResult>;
 
   // Providers & BYOK credentials (encrypted via OS keychain in Electron main)
   listProviders(): Promise<ProviderConfig[]>;

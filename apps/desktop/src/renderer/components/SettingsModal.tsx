@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from 'react';
 import {
   BookOpen,
   Check,
@@ -7,11 +7,13 @@ import {
   Eye,
   EyeOff,
   Globe,
+  ImagePlus,
   KeyRound,
   Minus,
   Plug,
   Plus,
   RefreshCw,
+  RotateCcw,
   ScrollText,
   Search,
   Shield,
@@ -23,10 +25,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_CANVAS_BACKGROUND_SETTINGS,
   DEFAULT_DECISION_MODEL_CONFIG,
   DEFAULT_SANDBOX_POLICY,
   DEFAULT_TITLE_GENERATION_CONFIG,
   PERMISSION_PRESET_META,
+  type CanvasBackgroundFilterMode,
   type DecisionModelMode,
   type LinkOpenPolicy,
   type ModelsDevProviderPreset,
@@ -46,6 +50,7 @@ import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { GlisseSegmented } from './GlisseSegmented';
 import { QuietSelect, type QuietSelectOption } from './QuietSelect';
 import { ProviderBrandIcon } from './icons/BrandAndProviderIcons';
+import { PaperBackgroundLayer } from './PaperBackgroundLayer';
 import { SearchSettingsTab } from './SearchSettingsTab';
 import { PromptsSettingsTab } from './PromptsSettingsTab';
 import { SkillsSettingsTab } from './SkillsSettingsTab';
@@ -70,6 +75,12 @@ const MEASURE_LABELS: Record<ReadingMeasureId, string> = {
   narrow: '窄栏 580px',
   standard: '标准栏宽',
   wide: '宽栏 800px',
+};
+
+const BG_FILTER_LABELS: Record<CanvasBackgroundFilterMode, string> = {
+  none: '原图',
+  harmony: '主题柔调',
+  duotone: '主题单色',
 };
 
 const PROTOCOL_OPTIONS: QuietSelectOption<ProviderProtocol>[] = [
@@ -152,6 +163,8 @@ export function SettingsModal() {
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const settingsTab = useAppStore((s) => s.settingsTab);
   const settings = useAppStore((s) => s.settings);
+  const canvasBackgroundObjectUrl = useAppStore((s) => s.canvasBackgroundObjectUrl);
+  const canvasBg = settings.canvasBackground ?? DEFAULT_CANVAS_BACKGROUND_SETTINGS;
   const sandboxSettings = settings.sandbox ?? DEFAULT_SANDBOX_POLICY;
   const decisionModelSettings = settings.decisionModel ?? DEFAULT_DECISION_MODEL_CONFIG;
   const titleGenSettings = settings.titleGeneration ?? DEFAULT_TITLE_GENERATION_CONFIG;
@@ -169,6 +182,10 @@ export function SettingsModal() {
   const setProseFont = useAppStore((s) => s.setProseFont);
   const setReadingMeasure = useAppStore((s) => s.setReadingMeasure);
   const setStickyPromptMode = useAppStore((s) => s.setStickyPromptMode);
+  const updateCanvasBackground = useAppStore((s) => s.updateCanvasBackground);
+  const pickCanvasBackgroundImage = useAppStore((s) => s.pickCanvasBackgroundImage);
+  const uploadCanvasBackgroundFile = useAppStore((s) => s.uploadCanvasBackgroundFile);
+  const clearCanvasBackgroundImage = useAppStore((s) => s.clearCanvasBackgroundImage);
   const setOutputMode = useAppStore((s) => s.setOutputMode);
   const setPermissionPreset = useAppStore((s) => s.setPermissionPreset);
   const updateSandboxPolicy = useAppStore((s) => s.updateSandboxPolicy);
@@ -221,6 +238,12 @@ export function SettingsModal() {
   const [newRuleAction, setNewRuleAction] = useState<'allow' | 'deny'>('allow');
   const [newRuleTool, setNewRuleTool] = useState<string>('run_command');
   const [newRulePattern, setNewRulePattern] = useState('');
+
+  // Custom paper canvas background upload state
+  const [bgDragging, setBgDragging] = useState(false);
+  const [bgBusy, setBgBusy] = useState(false);
+  const [bgError, setBgError] = useState<string | null>(null);
+  const bgFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const pmListScrollRef = useRef<HTMLDivElement | null>(null);
@@ -420,6 +443,84 @@ export function SettingsModal() {
     setAddingManualModel(false);
   };
 
+  const hasCustomBgImage = Boolean(canvasBg.imageFileName && canvasBackgroundObjectUrl);
+  const isBgPreviewActive = Boolean(canvasBg.enabled && canvasBackgroundObjectUrl);
+  const bgOpacityPct = Math.round(canvasBg.opacity * 100);
+  const isBgParamsDefault =
+    canvasBg.filterMode === DEFAULT_CANVAS_BACKGROUND_SETTINGS.filterMode &&
+    Math.abs(canvasBg.opacity - DEFAULT_CANVAS_BACKGROUND_SETTINGS.opacity) < 0.005 &&
+    canvasBg.blurPx === DEFAULT_CANVAS_BACKGROUND_SETTINGS.blurPx &&
+    canvasBg.readabilityScrim === DEFAULT_CANVAS_BACKGROUND_SETTINGS.readabilityScrim;
+
+  const handlePickBackground = async () => {
+    if (bgBusy) return;
+    setBgError(null);
+    if (window.quietAgent?.pickCanvasBackgroundImage) {
+      setBgBusy(true);
+      try {
+        const res = await pickCanvasBackgroundImage();
+        if (!res.ok && !res.canceled && res.error) {
+          setBgError(res.error);
+        }
+      } finally {
+        setBgBusy(false);
+      }
+      return;
+    }
+    bgFileInputRef.current?.click();
+  };
+
+  const handleBackgroundFileSelected = async (file: File | undefined | null) => {
+    if (!file || bgBusy) return;
+    setBgError(null);
+    setBgBusy(true);
+    try {
+      const res = await uploadCanvasBackgroundFile(file);
+      if (!res.ok && res.error) {
+        setBgError(res.error);
+      }
+    } finally {
+      setBgBusy(false);
+    }
+  };
+
+  const handleBackgroundDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    if (!bgDragging) setBgDragging(true);
+  };
+
+  const handleBackgroundDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setBgDragging(false);
+    }
+  };
+
+  const handleBackgroundDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setBgDragging(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file) {
+      void handleBackgroundFileSelected(file);
+    }
+  };
+
+  const handleResetBackgroundTuning = () => {
+    setBgError(null);
+    updateCanvasBackground({
+      filterMode: DEFAULT_CANVAS_BACKGROUND_SETTINGS.filterMode,
+      opacity: DEFAULT_CANVAS_BACKGROUND_SETTINGS.opacity,
+      blurPx: DEFAULT_CANVAS_BACKGROUND_SETTINGS.blurPx,
+      readabilityScrim: DEFAULT_CANVAS_BACKGROUND_SETTINGS.readabilityScrim,
+    });
+  };
+
   return (
     <div
       className={`modal-backdrop${settingsOpen ? ' open' : ''}`}
@@ -539,16 +640,32 @@ export function SettingsModal() {
             {settingsTab === 'appearance' && (
               <>
                 <div className="preview-frame">
-                  <div className="preview-paper">
-                    <div className="preview-meta">
-                      <span>实时排版预览</span>
-                      <span className="mono">15.5 px · 1.75 · {MEASURE_LABELS[settings.readingMeasure]}</span>
+                  <div
+                    className={`preview-paper${isBgPreviewActive ? ' has-paper-bg' : ''}${isBgPreviewActive && canvasBg.readabilityScrim ? ' has-readability-scrim' : ''}`}
+                  >
+                    {isBgPreviewActive && (
+                      <PaperBackgroundLayer
+                        imageUrl={canvasBackgroundObjectUrl}
+                        config={canvasBg}
+                        variant="preview"
+                      />
+                    )}
+                    <div className="preview-paper-content">
+                      <div className="preview-meta">
+                        <span>实时排版预览</span>
+                        <span className="mono">
+                          15.5 px · 1.75 · {MEASURE_LABELS[settings.readingMeasure]}
+                          {isBgPreviewActive
+                            ? ` · ${BG_FILTER_LABELS[canvasBg.filterMode]} ${bgOpacityPct}%`
+                            : ''}
+                        </span>
+                      </div>
+                      <h3 className="preview-heading">留一点空白</h3>
+                      <p className="preview-body">
+                        思考可以很安静。打开一页纸，把繁琐交给 Agent，让文字和想法慢慢成为自己的形状。Quiet words,
+                        written slowly.
+                      </p>
                     </div>
-                    <h3 className="preview-heading">留一点空白</h3>
-                    <p className="preview-body">
-                      思考可以很安静。打开一页纸，把繁琐交给 Agent，让文字和想法慢慢成为自己的形状。Quiet words,
-                      written slowly.
-                    </p>
                   </div>
                 </div>
 
@@ -572,6 +689,242 @@ export function SettingsModal() {
                       <span className="paper-swatch-label">{sw.label}</span>
                     </button>
                   ))}
+                </div>
+
+                {/* Custom Paper Canvas Background Image & Theme-Matched Filters */}
+                <div className="bg-section">
+                  <div className="bg-section-head">
+                    <div>
+                      <div className="setting-row-title">主界面纸面背景图</div>
+                      <div className="setting-row-desc">
+                        自定义右侧对话纸面底图，支持主题配色滤镜与阅读区护眼衬底
+                      </div>
+                    </div>
+                    {hasCustomBgImage && !isBgParamsDefault && (
+                      <button
+                        type="button"
+                        className="btn-ghost bg-reset-btn"
+                        onClick={handleResetBackgroundTuning}
+                      >
+                        <RotateCcw size={12} strokeWidth={1.6} />
+                        恢复推荐参数
+                      </button>
+                    )}
+                  </div>
+
+                  <input
+                    ref={bgFileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/avif,image/gif"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      void handleBackgroundFileSelected(file);
+                    }}
+                  />
+
+                  <div
+                    className={`bg-config-card${bgDragging ? ' is-dragging' : ''}`}
+                    data-local-dropzone="true"
+                    onDragEnter={handleBackgroundDragOver}
+                    onDragOver={handleBackgroundDragOver}
+                    onDragLeave={handleBackgroundDragLeave}
+                    onDrop={handleBackgroundDrop}
+                  >
+                    {!hasCustomBgImage ? (
+                      <div
+                        className="bg-upload-dropzone"
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => void handlePickBackground()}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            void handlePickBackground();
+                          }
+                        }}
+                      >
+                        <div className="bg-upload-icon">
+                          <ImagePlus size={18} strokeWidth={1.5} />
+                        </div>
+                        <div className="bg-upload-text">
+                          <div className="bg-upload-title">
+                            {bgDragging ? '松开以应用为纸面背景图' : '选择或拖入自定义背景图'}
+                          </div>
+                          <div className="bg-upload-sub">
+                            支持 PNG、JPG、WebP、AVIF · 默认自动叠加主题柔调滤镜与阅读保护
+                          </div>
+                        </div>
+                        <span className="bg-upload-cta">
+                          {bgBusy ? '读取中…' : '选择图片'}
+                        </span>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="bg-card-head">
+                          <div className="bg-card-head-left">
+                            <div className="bg-thumb-box">
+                              <PaperBackgroundLayer
+                                imageUrl={canvasBackgroundObjectUrl}
+                                config={canvasBg}
+                                variant="thumb"
+                              />
+                            </div>
+                            <div className="bg-card-meta">
+                              <div className="bg-card-name truncate" title={canvasBg.imageLabel ?? ''}>
+                                {canvasBg.imageLabel || '自定义背景图'}
+                              </div>
+                              <div className="bg-card-sub">
+                                {canvasBg.enabled
+                                  ? `${BG_FILTER_LABELS[canvasBg.filterMode]} · 显现度 ${bgOpacityPct}% · 柔焦 ${canvasBg.blurPx}px`
+                                  : '已暂停显示，打开右侧开关即可恢复'}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="bg-card-actions">
+                            <button
+                              type="button"
+                              className="btn-ghost bg-replace-btn"
+                              disabled={bgBusy}
+                              onClick={() => void handlePickBackground()}
+                            >
+                              {bgBusy ? '读取中…' : '更换'}
+                            </button>
+                            <button
+                              type="button"
+                              className="canvas-icon-btn bg-remove-btn"
+                              title="移除背景图"
+                              onClick={() => {
+                                setBgError(null);
+                                void clearCanvasBackgroundImage();
+                              }}
+                            >
+                              <Trash2 size={14} strokeWidth={1.55} />
+                            </button>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={canvasBg.enabled}
+                              aria-label="启用主界面背景图"
+                              className={`quiet-switch${canvasBg.enabled ? ' on' : ''}`}
+                              onClick={() =>
+                                updateCanvasBackground({ enabled: !canvasBg.enabled })
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        <div className={`bg-controls${canvasBg.enabled ? '' : ' is-paused'}`}>
+                          <div className="bg-control-row">
+                            <div className="bg-control-copy">
+                              <div className="bg-control-title">主题配色滤镜</div>
+                              <div className="bg-control-desc">
+                                按当前主题色板自动调和背景色调，避免色彩与纸面冲突
+                              </div>
+                            </div>
+                            <GlisseSegmented<CanvasBackgroundFilterMode>
+                              value={canvasBg.filterMode}
+                              onChange={(filterMode) => updateCanvasBackground({ filterMode })}
+                              options={[
+                                { value: 'none', label: '原图' },
+                                { value: 'harmony', label: '主题柔调' },
+                                { value: 'duotone', label: '主题单色' },
+                              ]}
+                            />
+                          </div>
+
+                          <div className="bg-control-row bg-slider-row">
+                            <div className="bg-slider-top">
+                              <div>
+                                <div className="bg-control-title">背景显现度</div>
+                                <div
+                                  className={`bg-control-desc${bgOpacityPct > 42 ? ' is-warn' : ''}`}
+                                >
+                                  {bgOpacityPct > 42
+                                    ? '较高显现度可能降低弱字与思考轨迹对比度，建议保持护眼衬底开启'
+                                    : '建议 15%–30%，在保留画面氛围的同时确保长文阅读舒适'}
+                                </div>
+                              </div>
+                              <span className="bg-slider-val mono">{bgOpacityPct}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              className="quiet-range"
+                              min={5}
+                              max={60}
+                              step={1}
+                              value={bgOpacityPct}
+                              style={
+                                {
+                                  '--range-pct': `${((bgOpacityPct - 5) / 55) * 100}%`,
+                                } as CSSProperties
+                              }
+                              onChange={(e) =>
+                                updateCanvasBackground({
+                                  opacity: Number(e.target.value) / 100,
+                                })
+                              }
+                            />
+                          </div>
+
+                          <div className="bg-control-row bg-slider-row">
+                            <div className="bg-slider-top">
+                              <div>
+                                <div className="bg-control-title">背景柔焦</div>
+                                <div className="bg-control-desc">
+                                  轻微虚化高频纹理与锐利边缘，减少阅读时的视觉干扰
+                                </div>
+                              </div>
+                              <span className="bg-slider-val mono">{canvasBg.blurPx} px</span>
+                            </div>
+                            <input
+                              type="range"
+                              className="quiet-range"
+                              min={0}
+                              max={24}
+                              step={1}
+                              value={canvasBg.blurPx}
+                              style={
+                                {
+                                  '--range-pct': `${(canvasBg.blurPx / 24) * 100}%`,
+                                } as CSSProperties
+                              }
+                              onChange={(e) =>
+                                updateCanvasBackground({
+                                  blurPx: Number(e.target.value),
+                                })
+                              }
+                            />
+                          </div>
+
+                          <div className="bg-control-row">
+                            <div className="bg-control-copy">
+                              <div className="bg-control-title">阅读区护眼衬底</div>
+                              <div className="bg-control-desc">
+                                在正文阅读栏叠加柔光纸雾并强化次要文字对比度，保障长文清晰可读
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={canvasBg.readabilityScrim}
+                              aria-label="开启阅读区护眼衬底"
+                              className={`quiet-switch${canvasBg.readabilityScrim ? ' on' : ''}`}
+                              onClick={() =>
+                                updateCanvasBackground({
+                                  readabilityScrim: !canvasBg.readabilityScrim,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {bgError && <div className="bg-inline-error">{bgError}</div>}
+                  </div>
                 </div>
 
                 <div className="setting-row">

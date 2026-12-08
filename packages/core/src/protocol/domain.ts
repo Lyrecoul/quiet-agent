@@ -23,6 +23,90 @@ export type PlanReviewPolicy = 'always_ask' | 'auto_proceed';
 export type LinkOpenPolicy = 'ask' | 'direct';
 export type ConversationTitleSource = 'placeholder' | 'auto' | 'manual';
 export type TitleGenerationTiming = 'off' | 'first_turn' | 'every_turn' | 'every_n_turns';
+export type CanvasBackgroundFilterMode = 'none' | 'harmony' | 'duotone';
+
+export interface CanvasBackgroundSettings {
+  /** Whether the custom background image is currently displayed on the main paper canvas. */
+  enabled: boolean;
+  /** Managed filename stored inside `quiet-agent-data/wallpapers/`, or null when unset. */
+  imageFileName: string | null;
+  /** Original user-facing filename displayed in Settings. */
+  imageLabel?: string | null;
+  /**
+   * Optional theme-harmonizing color filter:
+   * - `none`: Original photo colors (protected by paper opacity + optional reading veil)
+   * - `harmony`: Gently desaturates & shifts color cast into the active theme's palette
+   * - `duotone`: Monochrome/duotone editorial ink-wash strictly matched to the active theme
+   */
+  filterMode: CanvasBackgroundFilterMode;
+  /** Effective wallpaper visibility over the paper canvas (0.05 to 0.60, default 0.22). */
+  opacity: number;
+  /** Gaussian soft-focus blur radius in pixels (0 to 24, default 4). */
+  blurPx: number;
+  /** Adds a feathered center reading-column mist and boosts muted/secondary text legibility. */
+  readabilityScrim: boolean;
+}
+
+export const DEFAULT_CANVAS_BACKGROUND_SETTINGS: CanvasBackgroundSettings = {
+  enabled: false,
+  imageFileName: null,
+  imageLabel: null,
+  filterMode: 'harmony',
+  opacity: 0.22,
+  blurPx: 4,
+  readabilityScrim: true,
+};
+
+const VALID_CANVAS_BG_FILTERS = new Set<CanvasBackgroundFilterMode>([
+  'none',
+  'harmony',
+  'duotone',
+]);
+
+export function normalizeCanvasBackgroundSettings(
+  raw?: Partial<CanvasBackgroundSettings> | null
+): CanvasBackgroundSettings {
+  const safeFileName =
+    typeof raw?.imageFileName === 'string' &&
+    raw.imageFileName.trim().length > 0 &&
+    !/[/\\]/.test(raw.imageFileName) &&
+    !raw.imageFileName.includes('..')
+      ? raw.imageFileName.trim()
+      : null;
+
+  const filterMode: CanvasBackgroundFilterMode =
+    raw?.filterMode && VALID_CANVAS_BG_FILTERS.has(raw.filterMode)
+      ? raw.filterMode
+      : DEFAULT_CANVAS_BACKGROUND_SETTINGS.filterMode;
+
+  const rawOpacity = Number(raw?.opacity);
+  const opacity = Number.isFinite(rawOpacity)
+    ? Math.round(Math.min(0.6, Math.max(0.05, rawOpacity)) * 100) / 100
+    : DEFAULT_CANVAS_BACKGROUND_SETTINGS.opacity;
+
+  const rawBlur = Number(raw?.blurPx);
+  const blurPx = Number.isFinite(rawBlur)
+    ? Math.round(Math.min(24, Math.max(0, rawBlur)))
+    : DEFAULT_CANVAS_BACKGROUND_SETTINGS.blurPx;
+
+  const imageLabel =
+    typeof raw?.imageLabel === 'string' && raw.imageLabel.trim().length > 0
+      ? raw.imageLabel.trim()
+      : safeFileName;
+
+  return {
+    enabled: Boolean(raw?.enabled && safeFileName),
+    imageFileName: safeFileName,
+    imageLabel: safeFileName ? imageLabel : null,
+    filterMode,
+    opacity,
+    blurPx,
+    readabilityScrim:
+      typeof raw?.readabilityScrim === 'boolean'
+        ? raw.readabilityScrim
+        : DEFAULT_CANVAS_BACKGROUND_SETTINGS.readabilityScrim,
+  };
+}
 
 export interface TitleGenerationConfig {
   /**
@@ -201,6 +285,7 @@ export interface UserSettings {
   webSearch: WebSearchSettings;
   titleGeneration: TitleGenerationConfig;
   systemPrompts: SystemPromptSettings;
+  canvasBackground: CanvasBackgroundSettings;
 }
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
@@ -225,4 +310,5 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   webSearch: DEFAULT_WEB_SEARCH_SETTINGS,
   titleGeneration: DEFAULT_TITLE_GENERATION_CONFIG,
   systemPrompts: DEFAULT_SYSTEM_PROMPT_SETTINGS,
+  canvasBackground: DEFAULT_CANVAS_BACKGROUND_SETTINGS,
 };

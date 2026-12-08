@@ -33,6 +33,16 @@ function isExplicitlyDraggableTarget(target: EventTarget | null): boolean {
   return Boolean(el?.closest('[draggable="true"]'));
 }
 
+function isLocalDropzoneTarget(target: EventTarget | null): boolean {
+  const el =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  return Boolean(el?.closest('[data-local-dropzone="true"]'));
+}
+
 export function WindowFileDropOverlay() {
   const [isDragging, setIsDragging] = useState(false);
   const [preview, setPreview] = useState<DragFilesPreview>({ fileCount: 0, allImages: false });
@@ -71,6 +81,7 @@ export function WindowFileDropOverlay() {
 
     const onDragEnter = (e: DragEvent) => {
       if (internalDragRef.current) return;
+      if (isLocalDropzoneTarget(e.target)) return;
       if (!isFileDragEvent(e.dataTransfer)) return;
       e.preventDefault();
       if (isBlockedByModal()) {
@@ -91,6 +102,7 @@ export function WindowFileDropOverlay() {
 
     const onDragOver = (e: DragEvent) => {
       if (internalDragRef.current) return;
+      if (isLocalDropzoneTarget(e.target)) return;
       if (!isFileDragEvent(e.dataTransfer)) return;
       e.preventDefault();
 
@@ -134,6 +146,7 @@ export function WindowFileDropOverlay() {
       resetDragState();
 
       if (wasInternal) return;
+      if (isLocalDropzoneTarget(e.target)) return;
       if (!isFileDragEvent(e.dataTransfer)) return;
       e.preventDefault();
 

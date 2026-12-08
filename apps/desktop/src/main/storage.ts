@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, extname, join } from 'node:path';
 import { app, safeStorage } from 'electron';
 import {
   buildPresetModelsFromModelsDev,
@@ -8,6 +8,7 @@ import {
   countCompletedConversationTurns,
   DEFAULT_BUILTIN_PROVIDERS,
   DEFAULT_BUILTIN_SEARCH_PROVIDERS,
+  DEFAULT_CANVAS_BACKGROUND_SETTINGS,
   DEFAULT_DECISION_MODEL_CONFIG,
   DEFAULT_MCP_TIMEOUT_MS,
   DEFAULT_MODEL_CATALOG,
@@ -18,10 +19,12 @@ import {
   DEFAULT_USER_SETTINGS,
   DEFAULT_WEB_SEARCH_SETTINGS,
   enrichModelWithModelsDev,
+  normalizeCanvasBackgroundSettings,
   normalizeSystemPromptSettings,
   sanitizeMcpSlug,
   type ApprovalRule,
   type ArtifactDoc,
+  type CanvasBackgroundAsset,
   type Conversation,
   type ConversationItem,
   type ConversationTitleSource,
@@ -31,6 +34,7 @@ import {
   type ModelsDevSnapshot,
   type ProviderConfig,
   type ProviderId,
+  type SaveCanvasBackgroundInput,
   type SaveMcpServerInput,
   type SaveSearchProviderInput,
   type SearchProviderConfig,
@@ -108,12 +112,49 @@ export function detectLocalGitBranch(rootPath?: string): string | undefined {
   }
 }
 
+const MAX_WALLPAPER_BYTES = 20 * 1024 * 1024; // 20 MB ceiling
+
+const WALLPAPER_EXT_TO_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.gif': 'image/gif',
+};
+
+const WALLPAPER_MIME_TO_EXT: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/avif': '.avif',
+  'image/gif': '.gif',
+};
+
+function resolveWallpaperFormat(
+  fileName: string,
+  mimeType?: string
+): { ext: string; mimeType: string } | null {
+  const cleanMime = mimeType?.trim().toLowerCase() ?? '';
+  if (cleanMime && WALLPAPER_MIME_TO_EXT[cleanMime]) {
+    const ext = WALLPAPER_MIME_TO_EXT[cleanMime]!;
+    return { ext, mimeType: WALLPAPER_EXT_TO_MIME[ext]! };
+  }
+  const ext = extname(fileName).toLowerCase();
+  if (ext && WALLPAPER_EXT_TO_MIME[ext]) {
+    return { ext: ext === '.jpeg' ? '.jpg' : ext, mimeType: WALLPAPER_EXT_TO_MIME[ext]! };
+  }
+  return null;
+}
+
 /**
  * Local-first persistence + OS Keychain encrypted secret store (Electron safeStorage).
  * Raw API keys NEVER leave the Main process or get serialized into renderer state.
  */
 export class LocalHarnessStorage {
   private readonly dir: string;
+  private readonly wallpapersDir: string;
   private readonly settingsPath: string;
   private readonly providersPath: string;
   private readonly searchProvidersPath: string;
@@ -137,7 +178,9 @@ export class LocalHarnessStorage {
 
   constructor() {
     this.dir = join(app.getPath('userData'), 'quiet-agent-data');
+    this.wallpapersDir = join(this.dir, 'wallpapers');
     mkdirSync(this.dir, { recursive: true });
+    mkdirSync(this.wallpapersDir, { recursive: true });
 
     this.settingsPath = join(this.dir, 'settings.json');
     this.providersPath = join(this.dir, 'providers.json');
@@ -180,6 +223,7 @@ export class LocalHarnessStorage {
         ...(storedSettings.titleGeneration ?? {}),
       },
       systemPrompts: normalizeSystemPromptSettings(storedSettings.systemPrompts),
+      canvasBackground: normalizeCanvasBackgroundSettings(storedSettings.canvasBackground),
     };
     this.secrets = readJsonSafe<Record<string, SecretEnvelope>>(this.secretsPath, {});
     const storedProviders = readJsonSafe<ProviderConfig[]>(this.providersPath, DEFAULT_PROVIDERS);
@@ -414,9 +458,125 @@ export class LocalHarnessStorage {
                 : this.settings.systemPrompts.presets,
           })
         : this.settings.systemPrompts,
+      canvasBackground: patch.canvasBackground
+        ? normalizeCanvasBackgroundSettings({
+            ...DEFAULT_CANVAS_BACKGROUND_SETTINGS,
+            ...this.settings.canvasBackground,
+            ...patch.canvasBackground,
+          })
+        : this.settings.canvasBackground,
     };
     atomicWriteJson(this.settingsPath, this.settings);
     return this.settings;
+  }
+
+  private cleanupWallpaperFiles(keepFileName?: string | null): void {
+    try {
+      const entries = readdirSync(this.wallpapersDir);
+      for (const entry of entries) {
+        if (keepFileName && entry === keepFileName) continue;
+        if (entry.startsWith('canvas-bg')) {
+          try {
+            unlinkSync(join(this.wallpapersDir, entry));
+          } catch {
+            // Best-effort cleanup
+          }
+        }
+      }
+    } catch {
+      // Ignore missing directory
+    }
+  }
+
+  saveCanvasBackgroundFromPath(sourcePath: string): {
+    settings: UserSettings;
+    asset: CanvasBackgroundAsset;
+  } {
+    const label = basename(sourcePath);
+    const bytes = readFileSync(sourcePath);
+    return this.saveCanvasBackgroundFromBytes({
+      fileName: label,
+      bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    });
+  }
+
+  saveCanvasBackgroundFromBytes(input: SaveCanvasBackgroundInput): {
+    settings: UserSettings;
+    asset: CanvasBackgroundAsset;
+  } {
+    const rawBytes =
+      input.bytes instanceof Uint8Array ? input.bytes : new Uint8Array(input.bytes);
+    if (rawBytes.byteLength === 0) {
+      throw new Error('图片内容为空');
+    }
+    if (rawBytes.byteLength > MAX_WALLPAPER_BYTES) {
+      throw new Error('图片过大（请控制在 20 MB 以内）');
+    }
+    const fmt = resolveWallpaperFormat(input.fileName, input.mimeType);
+    if (!fmt) {
+      throw new Error('仅支持 PNG、JPG、WebP、AVIF 或 GIF 格式图片');
+    }
+
+    mkdirSync(this.wallpapersDir, { recursive: true });
+    const managedName = `canvas-bg-${Date.now()}${fmt.ext}`;
+    const targetPath = join(this.wallpapersDir, managedName);
+    const tmpPath = `${targetPath}.tmp`;
+    writeFileSync(tmpPath, Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength));
+    renameSync(tmpPath, targetPath);
+    this.cleanupWallpaperFiles(managedName);
+
+    const displayLabel = basename(input.fileName).trim() || managedName;
+    const settings = this.updateSettings({
+      canvasBackground: {
+        ...this.settings.canvasBackground,
+        enabled: true,
+        imageFileName: managedName,
+        imageLabel: displayLabel,
+      },
+    });
+    return {
+      settings,
+      asset: {
+        fileName: managedName,
+        mimeType: fmt.mimeType,
+        bytes: rawBytes,
+      },
+    };
+  }
+
+  getCanvasBackgroundAsset(): CanvasBackgroundAsset | null {
+    const fileName = this.settings.canvasBackground.imageFileName;
+    if (!fileName || /[/\\]/.test(fileName) || fileName.includes('..')) {
+      return null;
+    }
+    const targetPath = join(this.wallpapersDir, fileName);
+    if (!existsSync(targetPath)) {
+      return null;
+    }
+    const fmt = resolveWallpaperFormat(fileName);
+    if (!fmt) return null;
+    try {
+      const buf = readFileSync(targetPath);
+      return {
+        fileName,
+        mimeType: fmt.mimeType,
+        bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  clearCanvasBackground(): UserSettings {
+    this.cleanupWallpaperFiles(null);
+    return this.updateSettings({
+      canvasBackground: {
+        ...this.settings.canvasBackground,
+        enabled: false,
+        imageFileName: null,
+        imageLabel: null,
+      },
+    });
   }
 
   addApprovalRule(rule: ApprovalRule): UserSettings {

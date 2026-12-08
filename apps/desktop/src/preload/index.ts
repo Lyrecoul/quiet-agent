@@ -16,6 +16,7 @@ import type {
   ProviderId,
   QuietAgentBridge,
   RunEvent,
+  SaveCanvasBackgroundInput,
   SaveMcpServerInput,
   SaveSearchProviderInput,
   SkillUserState,
@@ -42,6 +43,12 @@ const bridge: Partial<QuietAgentBridge> = {
 
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (patch: Partial<UserSettings>) => ipcRenderer.invoke('settings:update', patch),
+
+  pickCanvasBackgroundImage: () => ipcRenderer.invoke('wallpaper:pick'),
+  saveCanvasBackgroundImage: (input: SaveCanvasBackgroundInput) =>
+    ipcRenderer.invoke('wallpaper:save', input),
+  getCanvasBackgroundAsset: () => ipcRenderer.invoke('wallpaper:get'),
+  clearCanvasBackgroundImage: () => ipcRenderer.invoke('wallpaper:clear'),
 
   listProviders: () => ipcRenderer.invoke('providers:list'),
   saveProviderConfig: (config: Omit<ProviderConfig, 'hasStoredSecret'> & { apiKey?: string }) =>
