@@ -320,6 +320,7 @@ function runShellCommand(
     let aborted = false;
     let settled = false;
     let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+    let abortSettleTimer: ReturnType<typeof setTimeout> | null = null;
 
     const stdoutDecoder = new StringDecoder('utf-8');
     const stderrDecoder = new StringDecoder('utf-8');
@@ -341,27 +342,57 @@ function runShellCommand(
       }
     };
 
-    const scheduleForceKill = () => {
+    const scheduleForceKill = (delayMs = 2_000) => {
       if (killEscalationTimer) return;
       killEscalationTimer = setTimeout(() => {
         killEscalationTimer = null;
         if (child.exitCode === null && child.signalCode === null) {
           killTree('SIGKILL');
         }
-      }, 2_000);
+      }, delayMs);
       killEscalationTimer.unref?.();
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = null;
+      }
+      if (abortSettleTimer) {
+        clearTimeout(abortSettleTimer);
+        abortSettleTimer = null;
+      }
+      signal.removeEventListener('abort', onAbort);
     };
 
     const timer = setTimeout(() => {
       timedOut = true;
       killTree('SIGTERM');
-      scheduleForceKill();
+      scheduleForceKill(2_000);
     }, timeoutMs);
 
     const onAbort = () => {
       aborted = true;
       killTree('SIGTERM');
-      scheduleForceKill();
+      scheduleForceKill(500);
+      if (!abortSettleTimer) {
+        abortSettleTimer = setTimeout(() => {
+          abortSettleTimer = null;
+          if (settled) return;
+          settled = true;
+          killTree('SIGKILL');
+          try {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          } catch {
+            // Ignore stream destroy errors
+          }
+          cleanup();
+          rejectPromise(new DOMException('Aborted', 'AbortError'));
+        }, 1_200);
+        abortSettleTimer.unref?.();
+      }
     };
     signal.addEventListener('abort', onAbort, { once: true });
 
@@ -392,15 +423,6 @@ function runShellCommand(
       stderrTruncated = res.truncated;
     });
 
-    const cleanup = () => {
-      clearTimeout(timer);
-      if (killEscalationTimer) {
-        clearTimeout(killEscalationTimer);
-        killEscalationTimer = null;
-      }
-      signal.removeEventListener('abort', onAbort);
-    };
-
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
@@ -430,12 +452,44 @@ function runShellCommand(
   });
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Executes MVP workspace tools strictly clamped to `ctx.workspaceRoot`.
  * Pure Node.js implementation — zero Electron imports so it runs in unit tests and CLI too.
  */
 export class LocalWorkspaceToolExecutor {
   async execute(
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: ToolExecutionContext
+  ): Promise<ToolExecutionOutput> {
+    return raceWithAbort(this.executeInternal(toolName, args, ctx), ctx.signal);
+  }
+
+  private async executeInternal(
     toolName: string,
     args: Record<string, unknown>,
     ctx: ToolExecutionContext

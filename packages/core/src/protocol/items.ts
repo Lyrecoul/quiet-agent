@@ -60,6 +60,7 @@ export type ToolExecutionStatus =
   | 'running'
   | 'completed'
   | 'rejected'
+  | 'cancelled'
   | 'failed';
 
 export interface ToolApprovalAudit {

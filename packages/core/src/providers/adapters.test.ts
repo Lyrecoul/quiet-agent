@@ -7,6 +7,7 @@ import { OpenAIResponsesAdapter, type FetchLike } from './openai-responses.js';
 import { AnthropicMessagesAdapter, buildAnthropicMessages } from './anthropic-messages.js';
 import { GoogleGeminiAdapter, buildGeminiContents } from './google-gemini.js';
 import { OpenAIChatCompatAdapter, buildChatCompatMessages } from './openai-chat-compat.js';
+import { repairInterruptedHistory, sanitizeItemsForProtocol } from './adapter.js';
 import { parseSseStream } from './sse.js';
 
 function makeSseResponse(chunks: string[]): Response {
@@ -511,5 +512,128 @@ describe('Multi-Provider Protocol Adapters (Recorded SSE Fixtures)', () => {
     const usageEvents = gemEvents.filter((e) => e.type === 'usage.updated');
     expect(usageEvents).toHaveLength(1);
     expect(usageEvents[0]?.type === 'usage.updated' ? usageEvents[0].usage.historyTokens : 0).toBe(200);
+  });
+
+  it('repairs dangling interrupted tool calls across all protocol serializers so follow-up turns never HTTP 400', () => {
+    const now = new Date().toISOString();
+    const corrupted: ConversationItem[] = [
+      {
+        id: 'u1',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: now,
+        type: 'user_message',
+        text: 'check files',
+        attachmentIds: [],
+      },
+      {
+        id: 'r1',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: now,
+        type: 'reasoning',
+        text: 'thinking...',
+        status: 'streaming',
+      },
+      {
+        id: 'tc1',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: now,
+        type: 'tool_call',
+        callId: 'call_done',
+        toolName: 'list_dir',
+        argumentsJson: '{"path":"."}',
+        status: 'completed',
+      },
+      {
+        id: 'tc2',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: now,
+        type: 'tool_call',
+        callId: 'call_hung',
+        toolName: 'run_command',
+        argumentsJson: '{"command":"sleep 99', // truncated JSON!
+        status: 'running',
+        summaryLabel: '正在执行 sleep 99',
+      },
+      {
+        id: 'tr1',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: now,
+        type: 'tool_result',
+        callId: 'call_done',
+        toolName: 'list_dir',
+        outputText: 'README.md',
+        isError: false,
+      },
+      {
+        id: 'u2',
+        conversationId: 'c1',
+        turnId: 't2',
+        createdAt: now,
+        type: 'user_message',
+        text: 'continue please',
+        attachmentIds: [],
+      },
+    ];
+
+    const repaired = repairInterruptedHistory(corrupted);
+    expect(repaired.changed).toBe(true);
+    expect(repaired.repairedCallIds).toEqual(['call_hung']);
+    const repairedTc2 = repaired.items.find((i) => i.type === 'tool_call' && i.callId === 'call_hung');
+    expect(repairedTc2?.type === 'tool_call' ? repairedTc2.status : '').toBe('cancelled');
+    const repairedReasoning = repaired.items.find((i) => i.id === 'r1');
+    expect(repairedReasoning?.type === 'reasoning' ? repairedReasoning.status : '').toBe('completed');
+
+    // Verify OpenAI Chat Compat pairs both tool_calls with tool messages BEFORE u2
+    const chatMsgs = buildChatCompatMessages('sys', corrupted);
+    const roles = chatMsgs.map((m) => m.role);
+    expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'tool', 'user']);
+    const toolMsgs = chatMsgs.filter((m) => m.role === 'tool');
+    expect(toolMsgs.map((m) => m.tool_call_id)).toEqual(['call_done', 'call_hung']);
+    const assistantMsg = chatMsgs.find((m) => m.role === 'assistant') as {
+      tool_calls?: Array<{ id: string; function: { arguments: string } }>;
+    };
+    expect(assistantMsg.tool_calls?.find((c) => c.id === 'call_hung')?.function.arguments).toBe('{}');
+
+    // Verify Anthropic pairs both tool_use blocks with tool_result blocks in immediately following user message
+    const anthropicMsgs = buildAnthropicMessages(corrupted);
+    expect(anthropicMsgs.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+    const userAfterTool = anthropicMsgs[2]!.content as Array<{ type: string; tool_use_id?: string }>;
+    expect(userAfterTool[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'call_done' });
+    expect(userAfterTool[1]).toMatchObject({ type: 'tool_result', tool_use_id: 'call_hung' });
+    expect(userAfterTool[2]).toMatchObject({ type: 'text' });
+
+    // Verify Gemini pairs both functionCall parts with matching functionResponse parts
+    const geminiContents = buildGeminiContents(corrupted);
+    expect(geminiContents.map((c) => c.role)).toEqual(['user', 'model', 'user']);
+    const gemUserParts = geminiContents[2]!.parts as Array<{ functionResponse?: { id: string }; text?: string }>;
+    expect(gemUserParts[0]?.functionResponse?.id).toBe('call_done');
+    expect(gemUserParts[1]?.functionResponse?.id).toBe('call_hung');
+    expect(gemUserParts[2]?.text).toContain('continue please');
+
+    // Verify sanitizeItemsForProtocol drops orphan tool_results without a preceding tool_call
+    const withOrphan = sanitizeItemsForProtocol(
+      [
+        {
+          id: 'orphan_tr',
+          conversationId: 'c1',
+          turnId: 't0',
+          createdAt: now,
+          type: 'tool_result',
+          callId: 'missing_call',
+          toolName: 'read_file',
+          outputText: 'stale',
+          isError: false,
+        },
+        corrupted[5]!,
+      ],
+      'openai-responses'
+    );
+    expect(withOrphan.some((i) => i.type === 'tool_result')).toBe(false);
+    expect(withOrphan).toHaveLength(1);
   });
 });

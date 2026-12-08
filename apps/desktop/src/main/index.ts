@@ -1219,7 +1219,9 @@ function registerIpcHandlers(): void {
     sessionAllowedByConv.delete(conversationId);
   });
   ipcMain.handle('conversations:items', (_e, conversationId: string) =>
-    storage.getConversationItems(conversationId)
+    activeRunByConv.has(conversationId)
+      ? storage.getConversationItems(conversationId)
+      : storage.repairConversationHistory(conversationId)
   );
   ipcMain.handle(
     'conversations:truncateBeforeTurn',
@@ -1512,7 +1514,11 @@ function registerIpcHandlers(): void {
           }
 
           const adapter = registry.get(provider.protocol);
-          const initialHistory = storage.getConversationItems(input.conversationId);
+          // Self-heal any dangling tool calls left from a prior crash/abort before continuing
+          const initialHistory = storage.repairConversationHistory(
+            input.conversationId,
+            '上一轮工具调用已被中断，未完成执行。'
+          );
           const settings = storage.getSettings();
           const sandboxCaps = await detectSandboxCapabilitiesAsync();
 
@@ -1663,7 +1669,10 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('run:cancel', (_e, runId: string) => {
-    activeRuns.get(runId)?.controller.abort();
+    const entry = activeRuns.get(runId);
+    if (!entry) return false;
+    entry.controller.abort();
+    return true;
   });
 
   ipcMain.handle(
@@ -1732,11 +1741,18 @@ app.on('before-quit', (event) => {
   isQuitting = true;
   event.preventDefault();
 
+  const abortedConvIds = new Set<string>();
   for (const run of activeRuns.values()) {
+    abortedConvIds.add(run.conversationId);
     run.controller.abort();
   }
   for (const ctrl of activeTitleJobs.values()) {
     ctrl.abort();
+  }
+  if (storage) {
+    for (const convId of abortedConvIds) {
+      storage.repairConversationHistory(convId, '工具调用因应用退出而中止，未完成执行。');
+    }
   }
 
   const shutdown = async () => {

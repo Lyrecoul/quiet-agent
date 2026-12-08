@@ -32,6 +32,7 @@ import {
   enrichModelWithModelsDev,
   normalizeCanvasBackgroundSettings,
   normalizeSystemPromptSettings,
+  repairInterruptedHistory,
   sanitizeMcpSlug,
   type ApprovalRule,
   type ArtifactDoc,
@@ -404,9 +405,9 @@ export class LocalHarnessStorage {
       this.workspace = emptyWorkspace;
       this.scheduleWorkspaceSave(0);
     } else {
-      // Strip any legacy persisted base64 images inside `tool_result` items so existing
-      // bloated `workspace.json` files are automatically slimmed down on startup.
-      let strippedLegacyImages = false;
+      // Strip any legacy persisted base64 images inside `tool_result` items AND self-heal any
+      // dangling tool calls / non-terminal streaming items left behind by prior crashes or force-quits.
+      let repairedAnyConv = false;
       for (const [convId, items] of Object.entries(loadedWorkspace.itemsByConv ?? {})) {
         if (!Array.isArray(items)) continue;
         let convChanged = false;
@@ -415,13 +416,17 @@ export class LocalHarnessStorage {
           if (next !== it) convChanged = true;
           return next;
         });
-        if (convChanged) {
-          loadedWorkspace.itemsByConv[convId] = cleaned;
-          strippedLegacyImages = true;
+        const repaired = repairInterruptedHistory(cleaned, {
+          reason: '工具调用因上次会话异常中断而未完成执行。',
+          status: 'cancelled',
+        });
+        if (convChanged || repaired.changed) {
+          loadedWorkspace.itemsByConv[convId] = repaired.items;
+          repairedAnyConv = true;
         }
       }
       this.workspace = loadedWorkspace;
-      if (strippedLegacyImages) {
+      if (repairedAnyConv) {
         this.scheduleWorkspaceSave(50);
       }
     }
@@ -1301,6 +1306,23 @@ export class LocalHarnessStorage {
     this.workspace.itemsByConv[conversationId] = items.map(sanitizeItemForPersistence);
     this.bumpConversationRevision(conversationId);
     this.scheduleWorkspaceSave(100);
+  }
+
+  repairConversationHistory(
+    conversationId: string,
+    reason = '工具调用因上次会话异常中断而未完成执行。'
+  ): ConversationItem[] {
+    const current = this.workspace.itemsByConv[conversationId] ?? [];
+    if (current.length === 0) return [];
+    const repaired = repairInterruptedHistory(current, {
+      reason,
+      status: 'cancelled',
+    });
+    if (repaired.changed) {
+      this.replaceConversationItems(conversationId, repaired.items);
+      return [...repaired.items];
+    }
+    return [...current];
   }
 
   listArtifacts(conversationId: string): ArtifactDoc[] {

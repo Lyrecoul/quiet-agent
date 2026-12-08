@@ -128,6 +128,7 @@ function extractTraceExitNote(detail?: string, status?: TraceStepItem['status'])
   const text = detail ?? '';
   const codeMatch = /(?:exit(?:ed)?(?:\s+with)?\s+code|退出码)\s*[:：]?\s*(\d+)/i.exec(text);
   if (codeMatch) return `退出码 ${codeMatch[1]}`;
+  if (/已中断|已中止|已取消|手动中断|interrupted|aborted/i.test(text)) return '已中断';
   if (/用户已拒绝/.test(text)) return '已拒绝';
   if (/EACCES|permission denied/i.test(text)) return '权限拒绝';
   if (/ENOENT|no such file/i.test(text)) return '文件不存在';

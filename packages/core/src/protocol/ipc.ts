@@ -284,7 +284,7 @@ export interface QuietAgentBridge {
 
   // Agent Run Lifecycle & Streaming
   startRun(input: StartRunInput): Promise<StartRunResult>;
-  cancelRun(runId: string): Promise<void>;
+  cancelRun(runId: string): Promise<boolean | void>;
   resolveApproval(
     runId: string,
     approvalId: string,

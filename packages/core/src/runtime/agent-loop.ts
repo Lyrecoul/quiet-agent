@@ -37,7 +37,11 @@ import type {
   SandboxPolicyConfig,
   ThinkingEffort,
 } from '../protocol/models.js';
-import type { ProviderAdapter, ResolvedCredentials } from '../providers/adapter.js';
+import {
+  isNonTerminalToolStatus,
+  type ProviderAdapter,
+  type ResolvedCredentials,
+} from '../providers/adapter.js';
 import { detectSandboxCapabilities } from '../sandbox/sandbox.js';
 import {
   LocalWorkspaceToolExecutor,
@@ -307,6 +311,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   let autoCompactionsThisRun = 0;
   const precomputedSystemAndToolsTokens = estimateSystemAndToolsTokens(systemPrompt, tools);
   const dirtyItemIds = new Set<string>();
+  const startedAtByCallId = new Map<string, number>();
   let lastDeltaPersistAt = 0;
 
   const upsertHistory = (item: ConversationItem) => {
@@ -348,9 +353,92 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     }
   };
 
+  /**
+   * Transitions any unfinished `tool_call`, `reasoning`, or `assistant_message` items in `history`
+   * into terminal states and persists paired synthetic `tool_result` items for any dangling
+   * `tool_call` so subsequent turns remain 100% protocol-valid across all LLM providers.
+   */
+  const finalizeDanglingItems = (
+    reason: string,
+    terminalStatus: 'cancelled' | 'failed'
+  ): RunEvent[] => {
+    flushDirtyItems();
+    const emitted: RunEvent[] = [];
+    const resolvedCallIds = new Set<string>();
+    const resultErrorByCallId = new Map<string, boolean>();
+    for (const item of history) {
+      if (item.type === 'tool_result') {
+        resolvedCallIds.add(item.callId);
+        resultErrorByCallId.set(item.callId, item.isError);
+      }
+    }
+
+    const danglingCalls: ToolCallItem[] = [];
+    for (const item of history) {
+      if (item.type === 'reasoning' && item.status === 'streaming') {
+        persist({ ...item, status: 'completed' });
+      } else if (item.type === 'assistant_message' && item.status === 'streaming') {
+        persist({
+          ...item,
+          status: terminalStatus === 'cancelled' ? 'aborted' : 'error',
+        });
+      } else if (item.type === 'tool_call') {
+        if (!resolvedCallIds.has(item.callId)) {
+          danglingCalls.push(item);
+        } else if (isNonTerminalToolStatus(item.status)) {
+          persist({
+            ...item,
+            status: resultErrorByCallId.get(item.callId) ? 'failed' : 'completed',
+          });
+        }
+      }
+    }
+
+    const prefix = terminalStatus === 'cancelled' ? '已中断' : '执行失败';
+    for (const tc of danglingCalls) {
+      const startedAt = startedAtByCallId.get(tc.callId);
+      const durationMs = startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : tc.durationMs;
+      const summaryLabel = tc.summaryLabel
+        ? tc.summaryLabel.replace(/^正在执行\s*/, `${prefix} `)
+        : `${prefix} ${tc.toolName}`;
+      persist({
+        ...tc,
+        status: terminalStatus,
+        summaryLabel,
+        durationMs,
+      });
+      const syntheticResult: ToolResultItem = {
+        id: `${tc.turnId}_res_${tc.callId}`,
+        conversationId,
+        turnId: tc.turnId,
+        createdAt: new Date().toISOString(),
+        type: 'tool_result',
+        callId: tc.callId,
+        toolName: tc.toolName,
+        outputText: reason,
+        isError: true,
+      };
+      persist(syntheticResult);
+      emitted.push({
+        type: 'tool_call.failed',
+        runId,
+        itemId: tc.id,
+        callId: tc.callId,
+        errorMessage: reason,
+        summaryLabel,
+        durationMs,
+      });
+    }
+
+    return emitted;
+  };
+
   try {
   for (let step = 0; step < maxSteps; step++) {
     if (signal.aborted) {
+      for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+        yield fev;
+      }
       yield { type: 'run.cancelled', runId, conversationId };
       return;
     }
@@ -510,7 +598,13 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       }
 
       if (ev.type === 'run.error' || ev.type === 'run.cancelled') {
-        flushDirtyItems();
+        const isCancel = ev.type === 'run.cancelled' || signal.aborted;
+        const reason = isCancel
+          ? '工具调用已被用户手动中断，未完成执行。'
+          : `工具调用因请求失败中止：${ev.message}`;
+        for (const fev of finalizeDanglingItems(reason, isCancel ? 'cancelled' : 'failed')) {
+          yield fev;
+        }
         yield ev;
         return;
       }
@@ -522,6 +616,9 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     finalizeStepAssistantMessages();
 
     if (signal.aborted) {
+      for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+        yield fev;
+      }
       yield { type: 'run.cancelled', runId, conversationId };
       return;
     }
@@ -557,6 +654,9 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     // Execute each requested tool call with 4-tier permission, Decision Model, and Sandbox governance
     for (const tc of pendingCalls) {
       if (signal.aborted) {
+        for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+          yield fev;
+        }
         yield { type: 'run.cancelled', runId, conversationId };
         return;
       }
@@ -722,6 +822,13 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
             systemPrompt: decisionModelSystemPrompt,
             signal,
           });
+          if (signal.aborted) {
+            for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+              yield fev;
+            }
+            yield { type: 'run.cancelled', runId, conversationId };
+            return;
+          }
 
           const canAutoApprove =
             permissionPreset === 'auto' &&
@@ -855,43 +962,91 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
 
       const willRunSandboxed = Boolean(sandboxPlanned && !bypassSandbox);
       const startedAt = Date.now();
+      startedAtByCallId.set(tc.callId, startedAt);
+      const compactTarget = targetLabel.length > 56 ? `${targetLabel.slice(0, 56)}…` : targetLabel;
+      const runningSummaryLabel = `正在执行 ${compactTarget}`;
       persist({
         ...tc,
         status: 'running',
+        summaryLabel: runningSummaryLabel,
         riskLevel,
         sandboxed: isCommandTool ? willRunSandboxed : undefined,
         sandboxBackend: isCommandTool ? (willRunSandboxed ? sandboxCaps.backend : 'none') : undefined,
         approvalAudit,
       });
-      const compactTarget = targetLabel.length > 56 ? `${targetLabel.slice(0, 56)}…` : targetLabel;
       yield {
         type: 'tool_call.started',
         runId,
         itemId: tc.id,
         callId: tc.callId,
         toolName: tc.toolName,
-        summaryLabel: `正在执行 ${compactTarget}`,
+        summaryLabel: runningSummaryLabel,
         fullCommand: isCommandTool ? String(parsedArgs.command ?? '') : undefined,
         sandboxed: isCommandTool ? willRunSandboxed : undefined,
         sandboxBackend: isCommandTool ? (willRunSandboxed ? sandboxCaps.backend : 'none') : undefined,
       };
 
-      const res = await executor.execute(tc.toolName, parsedArgs, {
-        workspaceRoot,
-        conversationId,
-        signal,
-        sandboxPolicy,
-        sandboxCapabilities: sandboxCaps,
-        bypassSandbox,
-        webSearch,
-        documents,
-        skills,
-        mcp,
-      });
+      let res: Awaited<ReturnType<LocalWorkspaceToolExecutor['execute']>>;
+      try {
+        if (signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const execPromise = executor.execute(tc.toolName, parsedArgs, {
+          workspaceRoot,
+          conversationId,
+          signal,
+          sandboxPolicy,
+          sandboxCapabilities: sandboxCaps,
+          bypassSandbox,
+          webSearch,
+          documents,
+          skills,
+          mcp,
+        });
+        res = await new Promise((resolve, reject) => {
+          if (signal.aborted) {
+            execPromise.catch(() => {});
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          const onAbort = () => {
+            execPromise.catch(() => {});
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          execPromise.then(
+            (val) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(val);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            }
+          );
+        });
+      } catch (err) {
+        if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+            yield fev;
+          }
+          yield { type: 'run.cancelled', runId, conversationId };
+          return;
+        }
+        res = {
+          outputText: `工具执行异常：${err instanceof Error ? err.message : String(err)}`,
+          isError: true,
+          summaryLabel: `执行失败 ${compactTarget}`,
+        };
+      }
       if (signal.aborted) {
+        for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+          yield fev;
+        }
         yield { type: 'run.cancelled', runId, conversationId };
         return;
       }
+      startedAtByCallId.delete(tc.callId);
       const durationMs = Date.now() - startedAt;
 
       if (res.artifact) {
@@ -1134,7 +1289,30 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   }
 
   yield { type: 'run.completed', runId, conversationId, finishReason: 'tool_limit' };
+  } catch (err) {
+    if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+        yield fev;
+      }
+      yield { type: 'run.cancelled', runId, conversationId };
+      return;
+    }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    for (const fev of finalizeDanglingItems(`工具调用因执行异常中止：${errMsg}`, 'failed')) {
+      yield fev;
+    }
+    yield {
+      type: 'run.error',
+      runId,
+      conversationId,
+      code: 'network',
+      message: errMsg,
+      retryable: true,
+    };
   } finally {
+    // Safety net even if the caller terminates the async generator early (e.g. `.return()`):
+    // never leave unterminated tool calls or streaming items persisted in storage.
+    finalizeDanglingItems('工具调用已被中断，未完成执行。', 'cancelled');
     flushDirtyItems();
   }
 }

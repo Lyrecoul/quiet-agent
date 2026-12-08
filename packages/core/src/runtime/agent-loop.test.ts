@@ -7,6 +7,7 @@ import type { RunEvent } from '../protocol/events.js';
 import type { ConversationItem } from '../protocol/items.js';
 import type { ProviderAdapter, ProviderStreamRequest } from '../providers/adapter.js';
 import { PendingApprovalRegistry, pruneOldToolResultImages, runAgentLoop } from './agent-loop.js';
+import type { LocalWorkspaceToolExecutor } from '../tools/executor.js';
 import { buildWebSearchTools } from '../search/providers.js';
 import { DEFAULT_BUILTIN_SEARCH_PROVIDERS, DEFAULT_SEARCH_COMMON_OPTIONS } from '../search/types.js';
 
@@ -835,5 +836,206 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
     const wrapMsg = Array.from(wrapPersisted.values()).find((i) => i.type === 'assistant_message');
     expect(wrapMsg?.type === 'assistant_message' ? wrapMsg.text : '').toContain('已达到本轮工具调用步数上限（1 步）');
     expect(wrapMsg?.type === 'assistant_message' ? wrapMsg.text.match(/已达到本轮工具调用步数上限/g)?.length : 0).toBe(1);
+  });
+
+  it('finalizes dangling tool calls to terminal cancelled state on manual abort during approval or hung tool execution so follow-up turns succeed', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qa-abort-tool-'));
+
+    // Case A: Abort while awaiting user approval
+    const approvalAc = new AbortController();
+    const approvalGate = new PendingApprovalRegistry();
+    const persistedApproval: ConversationItem[] = [];
+    const upsertPersisted = (arr: ConversationItem[], item: ConversationItem) => {
+      const idx = arr.findIndex((x) => x.id === item.id);
+      if (idx >= 0) arr[idx] = item;
+      else arr.push(item);
+    };
+
+    const twoCallAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req): AsyncIterable<RunEvent> {
+        const now = new Date().toISOString();
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: 'tc_appr_1',
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: now,
+            type: 'tool_call',
+            callId: 'call_appr_1',
+            toolName: 'run_command',
+            argumentsJson: '{"command":"echo hello"}',
+            status: 'streaming_args',
+          },
+        };
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: 'tc_appr_2',
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: now,
+            type: 'tool_call',
+            callId: 'call_appr_2',
+            toolName: 'list_dir',
+            argumentsJson: '{"path":"."}',
+            status: 'streaming_args',
+          },
+        };
+        yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+      },
+    };
+
+    const approvalEvents: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_abort_appr',
+      conversationId: 'c_abort_appr',
+      turnId: 't_abort_appr',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: twoCallAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [
+        {
+          id: 'u_appr',
+          conversationId: 'c_abort_appr',
+          turnId: 't_abort_appr',
+          createdAt: new Date().toISOString(),
+          type: 'user_message',
+          text: 'run echo',
+          attachmentIds: [],
+        },
+      ],
+      thinkingEffort: null,
+      permissionPreset: 'review',
+      workspaceRoot: root,
+      approvalGate,
+      signal: approvalAc.signal,
+      onPersistItem: (item) => upsertPersisted(persistedApproval, item),
+    })) {
+      approvalEvents.push(ev);
+      if (ev.type === 'approval.required') {
+        approvalAc.abort();
+      }
+    }
+
+    expect(approvalEvents.some((e) => e.type === 'run.cancelled')).toBe(true);
+    const failedApprEvents = approvalEvents.filter((e) => e.type === 'tool_call.failed');
+    expect(failedApprEvents).toHaveLength(2);
+    const persistedCalls = persistedApproval.filter((i) => i.type === 'tool_call');
+    const persistedResults = persistedApproval.filter((i) => i.type === 'tool_result');
+    expect(persistedCalls).toHaveLength(2);
+    expect(persistedCalls.every((c) => c.type === 'tool_call' && c.status === 'cancelled')).toBe(true);
+    expect(persistedResults).toHaveLength(2);
+    expect(persistedResults.every((r) => r.type === 'tool_result' && r.isError)).toBe(true);
+
+    // Case B: Abort while a tool execution is actively running & completely ignores AbortSignal
+    const hungAc = new AbortController();
+    const persistedHung: ConversationItem[] = [];
+    const hungExecutor = {
+      async execute() {
+        return new Promise<never>(() => {
+          // Intentionally never settles even on abort — runAgentLoop must still abort immediately
+        });
+      },
+    } as unknown as LocalWorkspaceToolExecutor;
+
+    const hungEvents: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_abort_hung',
+      conversationId: 'c_abort_hung',
+      turnId: 't_abort_hung',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: twoCallAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'turbo',
+      workspaceRoot: root,
+      executor: hungExecutor,
+      approvalGate: new PendingApprovalRegistry(),
+      signal: hungAc.signal,
+      onPersistItem: (item) => upsertPersisted(persistedHung, item),
+    })) {
+      hungEvents.push(ev);
+      if (ev.type === 'tool_call.started') {
+        setTimeout(() => hungAc.abort(), 15);
+      }
+    }
+
+    expect(hungEvents.some((e) => e.type === 'run.cancelled')).toBe(true);
+    expect(hungEvents.filter((e) => e.type === 'tool_call.failed')).toHaveLength(2);
+    const hungCalls = persistedHung.filter((i) => i.type === 'tool_call');
+    const hungResults = persistedHung.filter((i) => i.type === 'tool_result');
+    expect(hungCalls.every((c) => c.type === 'tool_call' && c.status === 'cancelled')).toBe(true);
+    expect(hungResults).toHaveLength(2);
+
+    // Verify a follow-up turn using the persisted history receives properly paired tool_results and completes
+    let seenItemsInFollowUp: ConversationItem[] = [];
+    const followUpAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req): AsyncIterable<RunEvent> {
+        seenItemsInFollowUp = req.items;
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: 'msg_followup',
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: new Date().toISOString(),
+            type: 'assistant_message',
+            text: 'Resumed cleanly!',
+            status: 'completed',
+            modelId: req.model.id,
+          },
+        };
+        yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+      },
+    };
+    const followEvents: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_followup',
+      conversationId: 'c_abort_hung',
+      turnId: 't_followup',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: followUpAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [
+        ...persistedHung,
+        {
+          id: 'u_followup',
+          conversationId: 'c_abort_hung',
+          turnId: 't_followup',
+          createdAt: new Date().toISOString(),
+          type: 'user_message',
+          text: 'try again',
+          attachmentIds: [],
+        },
+      ],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      workspaceRoot: root,
+      approvalGate: new PendingApprovalRegistry(),
+      signal: new AbortController().signal,
+    })) {
+      followEvents.push(ev);
+    }
+    expect(followEvents.some((e) => e.type === 'run.completed')).toBe(true);
+    expect(seenItemsInFollowUp.filter((i) => i.type === 'tool_result')).toHaveLength(2);
   });
 });

@@ -242,6 +242,14 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
       ) {
         stepLabel = `${stepLabel}…`;
       }
+      const isErrorOrInterrupted = item.status !== 'completed';
+      const fallbackDetail =
+        item.status === 'cancelled' ||
+        item.status === 'running' ||
+        item.status === 'awaiting_approval' ||
+        item.status === 'streaming_args'
+          ? '工具调用已中断，未完成执行。'
+          : undefined;
       current.traceSteps = [
         ...(current.traceSteps ?? []),
         {
@@ -251,7 +259,8 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
           targetLabel,
           label: stepLabel,
           fullCommand,
-          status: item.status === 'failed' || item.status === 'rejected' ? 'error' : 'done',
+          detail: fallbackDetail,
+          status: isErrorOrInterrupted ? 'error' : 'done',
           durationMs: item.durationMs,
           durationLabel: formatCompactDuration(item.durationMs),
           sandboxed: item.sandboxed,
@@ -302,7 +311,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
       // Attach persisted tool output onto the matching trace step so historical rows are expandable
       const steps = current.traceSteps ?? [];
       const targetStep = steps.find((st) => st.id === item.callId);
-      if (targetStep && !targetStep.detail && item.outputText) {
+      if (targetStep && item.outputText) {
         const isWebTool =
           targetStep.toolName === 'search_web' || targetStep.toolName === 'scrape_web';
         const limit = isWebTool ? 32_000 : 8_000;

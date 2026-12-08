@@ -185,8 +185,75 @@ let isStartingRun = false;
 let hydrateInFlight: Promise<void> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let canvasBgSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let cancelWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearCancelWatchdog(): void {
+  if (cancelWatchdogTimer) {
+    clearTimeout(cancelWatchdogTimer);
+    cancelWatchdogTimer = null;
+  }
+}
+
+function finalizeInterruptedTurn(
+  turn: ChatTurn,
+  nextStatus: 'cancelled' | 'error',
+  errorMessage?: string
+): ChatTurn {
+  const isCancel = nextStatus === 'cancelled';
+  const fallbackDetail = isCancel
+    ? '工具调用已被手动中断，未完成执行。'
+    : (errorMessage ?? '工具调用因执行异常中止，未完成执行。');
+
+  const finalizedSteps = (turn.traceSteps ?? []).map((st) => {
+    if (st.status !== 'running') return st;
+    if (st.kind === 'reasoning') {
+      return { ...st, status: 'done' as const };
+    }
+    const nextLabel = st.label
+      .replace(/^正在执行\s*/, isCancel ? '已中断 ' : '执行失败 ')
+      .replace(/^正在/, isCancel ? '已中断' : '执行失败');
+    return {
+      ...st,
+      label: nextLabel,
+      status: 'error' as const,
+      detail: st.detail || fallbackDetail,
+    };
+  });
+
+  const finalizedApprovals = (turn.approvals ?? [])
+    .filter((a) => a.phase !== 'evaluating')
+    .map((a) =>
+      a.phase === 'pending'
+        ? {
+            ...a,
+            phase: 'resolved' as const,
+            decision: 'reject' as const,
+            resolutionSource: 'user' as const,
+            feedback: isCancel ? '已随本次会话中断取消' : '因执行异常中止',
+          }
+        : a
+    );
+
+  const nextSummary =
+    finalizedSteps.length > 0
+      ? summarizeTraceSteps(finalizedSteps)
+      : isCancel
+        ? '已中断'
+        : '执行失败';
+
+  return {
+    ...turn,
+    status: nextStatus,
+    traceRunning: false,
+    traceSummary: nextSummary,
+    traceSteps: finalizedSteps,
+    approvals: finalizedApprovals,
+    ...(nextStatus === 'error' ? { errorMessage } : {}),
+  };
+}
 
 function markRunTerminated(runId: string): void {
+  clearCancelWatchdog();
   activeRunMeta.delete(runId);
   terminatedRunIds.add(runId);
   if (terminatedRunIds.size > 64) {
@@ -2573,6 +2640,33 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeRunMeta.set(ev.runId, meta);
       }
     }
+    if (
+      !meta &&
+      (ev.type === 'run.cancelled' || ev.type === 'run.error' || ev.type === 'run.completed')
+    ) {
+      const curState = get();
+      const fallbackConvId =
+        ('conversationId' in ev && ev.conversationId) || curState.runningConvId || curState.activeConvId;
+      if (fallbackConvId) {
+        const list = curState.turnsByConv[fallbackConvId] ?? [];
+        const streamingTurn = [...list].reverse().find((t) => t.status === 'streaming');
+        if (streamingTurn) {
+          meta = { convId: fallbackConvId, turnId: streamingTurn.id };
+        }
+      }
+      if (!meta) {
+        markRunTerminated(ev.runId);
+        set((s) => ({
+          runningId: s.runningId === ev.runId ? null : s.runningId,
+          runningConvId: s.runningId === ev.runId ? null : s.runningConvId,
+          pendingApprovalConvId:
+            fallbackConvId && s.pendingApprovalConvId === fallbackConvId
+              ? null
+              : s.pendingApprovalConvId,
+        }));
+        return;
+      }
+    }
     if (!meta) return;
 
     const { convId, turnId } = meta;
@@ -2975,31 +3069,22 @@ export const useAppStore = create<AppState>((set, get) => ({
         break;
       case 'run.cancelled':
         markRunTerminated(ev.runId);
-        patchTurn((t) => ({
-          ...t,
-          status: 'cancelled',
-          traceRunning: false,
-          approvals: (t.approvals ?? []).filter((a) => a.phase !== 'evaluating'),
-        }));
+        patchTurn((t) => finalizeInterruptedTurn(t, 'cancelled'));
         set((s) => ({
-          runningId: s.runningId === ev.runId ? null : s.runningId,
-          runningConvId: s.runningId === ev.runId ? null : s.runningConvId,
+          runningId: s.runningId === ev.runId || s.runningConvId === convId ? null : s.runningId,
+          runningConvId:
+            s.runningId === ev.runId || s.runningConvId === convId ? null : s.runningConvId,
           pendingApprovalConvId:
             s.pendingApprovalConvId === convId ? null : s.pendingApprovalConvId,
         }));
         break;
       case 'run.error':
         markRunTerminated(ev.runId);
-        patchTurn((t) => ({
-          ...t,
-          status: 'error',
-          traceRunning: false,
-          errorMessage: ev.message,
-          approvals: (t.approvals ?? []).filter((a) => a.phase !== 'evaluating'),
-        }));
+        patchTurn((t) => finalizeInterruptedTurn(t, 'error', ev.message));
         set((s) => ({
-          runningId: s.runningId === ev.runId ? null : s.runningId,
-          runningConvId: s.runningId === ev.runId ? null : s.runningConvId,
+          runningId: s.runningId === ev.runId || s.runningConvId === convId ? null : s.runningId,
+          runningConvId:
+            s.runningId === ev.runId || s.runningConvId === convId ? null : s.runningConvId,
           pendingApprovalConvId:
             s.pendingApprovalConvId === convId ? null : s.pendingApprovalConvId,
         }));
@@ -3156,10 +3241,32 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   stopGeneration: async () => {
-    const { runningId } = get();
+    const { runningId, runningConvId } = get();
     if (!runningId) return;
+
+    const forceFinalizeLocally = () => {
+      if (get().runningId !== runningId) return;
+      get().handleRunEvent({
+        type: 'run.cancelled',
+        runId: runningId,
+        conversationId: runningConvId ?? '',
+      });
+    };
+
     if (window.quietAgent?.cancelRun) {
-      await window.quietAgent.cancelRun(runningId);
+      clearCancelWatchdog();
+      cancelWatchdogTimer = setTimeout(() => {
+        cancelWatchdogTimer = null;
+        forceFinalizeLocally();
+      }, 1_600);
+      try {
+        const found = await window.quietAgent.cancelRun(runningId);
+        if (found === false) {
+          forceFinalizeLocally();
+        }
+      } catch {
+        forceFinalizeLocally();
+      }
     } else {
       activeBrowserAbort?.abort();
     }
