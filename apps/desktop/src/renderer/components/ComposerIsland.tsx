@@ -21,6 +21,7 @@ import { DEFAULT_SANDBOX_POLICY, formatComplexityReasons } from '@quiet-agent/co
 import { useAppStore } from '../store/useAppStore';
 import { useOfficeCaret } from '../hooks/useOfficeCaret';
 import { formatAttachmentSize } from '../utils/attachments';
+import { formatModShortcut } from '../utils/platform';
 import { ModelSelector } from './ModelSelector';
 import { PermissionSelector } from './PermissionSelector';
 import { WebSearchSelector } from './WebSearchSelector';
@@ -602,7 +603,7 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
             <button
               type="button"
               className="canvas-icon-btn"
-              title="添加本地文件或图片（支持拖入窗口与 Ctrl+V 粘贴截图）"
+              title={`添加本地文件或图片（支持拖入窗口与 ${formatModShortcut('V')} 粘贴截图）`}
               onClick={() => fileInputRef.current?.click()}
             >
               <Plus size={16} strokeWidth={1.6} />

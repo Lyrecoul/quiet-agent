@@ -28,6 +28,7 @@ import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
 import { ApprovalCard } from './ApprovalCard';
 import { HighlightedCode } from './HighlightedCode';
+import { formatModShortcut } from '../utils/platform';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import { ErrorBoundary } from './ErrorBoundary';
 import type { ChatTurn, CompactionBannerState, TraceStepItem } from '../data/seedData';
@@ -946,7 +947,7 @@ export function ConversationStage() {
             <div className="empty-hero stage-slide-in">
               <h1 className="empty-greeting">留一点空白，慢慢开始。</h1>
               <p className="empty-sub">
-                静谧纸感 Agent 工作台 · 按 <span className="mono">⌘K</span> 检索项目或直接输入想法
+                静谧纸感 Agent 工作台 · 按 <span className="mono">{formatModShortcut('K')}</span> 检索项目或直接输入想法
               </p>
               <GlisseSegmented<AgentMode>
                 variant="mode-pills"

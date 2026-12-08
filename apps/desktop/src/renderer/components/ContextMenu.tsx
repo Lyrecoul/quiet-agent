@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import { TRASH_NOUN } from '../utils/platform';
 
 export function ContextMenu() {
   const ctx = useAppStore((s) => s.contextMenu);
@@ -236,12 +237,12 @@ export function ContextMenu() {
             onClick={() => {
               deleteConversation(targetConv.id);
               closeContextMenu();
-              showToast(`已移至废纸篓：${targetConv.title}`);
+              showToast(`已移至${TRASH_NOUN}：${targetConv.title}`);
             }}
           >
             <span className="ctx-item-left">
               <Trash2 size={14} strokeWidth={1.5} />
-              移到废纸篓
+              移到{TRASH_NOUN}
             </span>
           </button>
         </>

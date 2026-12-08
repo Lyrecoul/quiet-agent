@@ -32,6 +32,7 @@ import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { QuietSelect, type QuietSelectOption } from './QuietSelect';
+import { formatModShortcut } from '../utils/platform';
 
 type PromptSelection =
   | { kind: 'slot'; slotId: SystemPromptSlotId }
@@ -433,7 +434,7 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
 
               <div className="ext-editor-actions">
                 <span className="ext-editor-hint">
-                  留空保存会自动恢复内置默认；快捷键 <code className="mono">⌘/Ctrl + S</code> 保存
+                  留空保存会自动恢复内置默认；快捷键 <code className="mono">{formatModShortcut('S')}</code> 保存
                 </span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <button

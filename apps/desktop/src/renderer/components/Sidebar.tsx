@@ -26,6 +26,7 @@ import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { AnimatedFolderIcon, BrandStarIcon } from './icons/BrandAndProviderIcons';
 import { formatConvTimeZh } from '../utils/time';
+import { formatModShortcut } from '../utils/platform';
 
 type WorkspaceFilter = 'all' | 'pinned' | 'working';
 
@@ -360,7 +361,7 @@ export function Sidebar() {
           <button
             type="button"
             className="icon-btn"
-            title="全局搜索 (⌘K)"
+            title={`全局搜索 (${formatModShortcut('K')})`}
             onClick={() => setCommandPaletteOpen(true)}
           >
             <Search size={15} strokeWidth={1.5} />
@@ -391,7 +392,7 @@ export function Sidebar() {
           type="button"
           className="nav-item rail-only-item"
           onClick={() => setCommandPaletteOpen(true)}
-          title="全局搜索 (⌘K)"
+          title={`全局搜索 (${formatModShortcut('K')})`}
         >
           <Search size={16} strokeWidth={1.5} />
         </button>
@@ -417,7 +418,11 @@ export function Sidebar() {
             type="button"
             className={`icon-btn${selectMode ? ' active-tint' : ''}`}
             style={{ width: 22, height: 22 }}
-            title={selectMode ? '退出多选模式 (Esc)' : '多选会话（支持批量删除 · 也可用 Ctrl+点击）'}
+            title={
+              selectMode
+                ? '退出多选模式 (Esc)'
+                : `多选会话（支持批量删除 · 也可用 ${formatModShortcut('点击')}）`
+            }
             onClick={toggleSelectMode}
           >
             <ListChecks size={13.5} strokeWidth={1.6} />
