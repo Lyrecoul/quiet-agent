@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 
 function hasScrollableDescendantForDelta(
   target: EventTarget | null,
@@ -37,11 +37,18 @@ export function useSmoothWheelScroll(
   elRef: RefObject<HTMLElement | null>,
   options?: { isSidebarFade?: boolean; rebindKey?: unknown }
 ) {
-  // Synchronously compute initial edge-fade classes BEFORE first paint so fades never
-  // start hidden and pop/flash in on mount, modal open, or tab switch.
+  const cancelAnimationRef = useRef<(() => void) | null>(null);
+
+  // Synchronously cancel any in-flight inertial scroll on rebind (e.g. session switch)
+  // and compute initial edge-fade classes BEFORE first paint so fades never pop/flash in.
   useLayoutEffect(() => {
+    cancelAnimationRef.current?.();
     const el = elRef.current;
-    if (!el || !options?.isSidebarFade) return;
+    if (!el || !options?.isSidebarFade) {
+      return () => {
+        cancelAnimationRef.current?.();
+      };
+    }
 
     const top = el.scrollTop > 2;
     const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 2;
@@ -55,6 +62,7 @@ export function useSmoothWheelScroll(
       el.classList.remove('fade-no-anim');
     });
     return () => {
+      cancelAnimationRef.current?.();
       cancelAnimationFrame(rafId);
       el.classList.remove('fade-no-anim');
     };
@@ -116,6 +124,7 @@ export function useSmoothWheelScroll(
 
     let target = el.scrollTop;
     let current = el.scrollTop;
+    let lastApplied = el.scrollTop;
     let rafId = 0;
     let lastTime = 0;
 
@@ -126,17 +135,26 @@ export function useSmoothWheelScroll(
       }
       target = el.scrollTop;
       current = el.scrollTop;
+      lastApplied = el.scrollTop;
     };
+    cancelAnimationRef.current = cancel;
 
     const step = (now: number) => {
+      // Yield immediately if programmatic scroll restoration or native scrolling moved scrollTop
+      if (Math.abs(el.scrollTop - lastApplied) > 2) {
+        cancel();
+        return;
+      }
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
       const alpha = 1 - Math.exp(-13 * dt);
       current += (target - current) * alpha;
       el.scrollTop = current;
+      lastApplied = el.scrollTop;
 
       if (Math.abs(target - current) < 0.45) {
         el.scrollTop = target;
+        lastApplied = el.scrollTop;
         rafId = 0;
         return;
       }
@@ -168,6 +186,7 @@ export function useSmoothWheelScroll(
       if (!rafId) {
         current = el.scrollTop;
         target = el.scrollTop;
+        lastApplied = el.scrollTop;
       }
       target = Math.max(0, Math.min(maxScroll, target + delta * 0.92));
 
@@ -182,6 +201,9 @@ export function useSmoothWheelScroll(
 
     return () => {
       cancel();
+      if (cancelAnimationRef.current === cancel) {
+        cancelAnimationRef.current = null;
+      }
       if (hideTimer) clearTimeout(hideTimer);
       if (fadeRafId) cancelAnimationFrame(fadeRafId);
       el.removeEventListener('scroll', onScrollClass);

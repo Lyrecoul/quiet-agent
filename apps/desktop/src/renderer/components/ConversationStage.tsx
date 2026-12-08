@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MutableRefObject,
+  type RefObject,
+} from 'react';
 import {
   BookOpen,
   ChevronDown,
@@ -511,6 +520,10 @@ export function ConversationStage() {
   const showToast = useAppStore((s) => s.showToast);
 
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollPositionsRef = useRef<Map<string, number>>(new Map());
+  const activeConvIdRef = useRef<string | null>(activeConvId);
+  const restoredConvIdRef = useRef<string | null>(null);
+  const isRestoringScrollRef = useRef(false);
   const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const editComposingRef = useRef(false);
   const prevTurnStateRef = useRef<{
@@ -543,8 +556,6 @@ export function ConversationStage() {
   const [editingInitialText, setEditingInitialText] = useState('');
   const [editingHasText, setEditingHasText] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentItem | null>(null);
-
-  useSmoothWheelScroll(stageScrollRef);
 
   const turns: ChatTurn[] = loadedTurns ?? [];
   const isLoadingConv = Boolean(
@@ -612,11 +623,63 @@ export function ConversationStage() {
     setShowScrollDown(!isEmpty && distanceFromBottom > 120);
   }, [isEmpty]);
 
+  // Synchronously restore per-conversation scroll position before paint whenever
+  // switching conversations or finishing an async conversation load, while gating
+  // scroll recording so browser clamping during DOM swaps never pollutes saved positions.
+  useLayoutEffect(() => {
+    const prevConvId = activeConvIdRef.current;
+    activeConvIdRef.current = activeConvId;
+
+    if (prevConvId !== activeConvId) {
+      if (proseAnchorTimerRef.current) {
+        clearTimeout(proseAnchorTimerRef.current);
+        proseAnchorTimerRef.current = null;
+      }
+      userPausedTraceFollowRef.current = false;
+    }
+
+    const el = stageScrollRef.current;
+    if (!el) return;
+
+    isRestoringScrollRef.current = true;
+    if (!activeConvId || isLoadingConv || isEmpty) {
+      restoredConvIdRef.current = null;
+      el.scrollTop = 0;
+    } else {
+      const savedTop = scrollPositionsRef.current.get(activeConvId);
+      el.scrollTop = savedTop ?? 0;
+      restoredConvIdRef.current = activeConvId;
+    }
+
+    const restoreRafId = requestAnimationFrame(() => {
+      isRestoringScrollRef.current = false;
+      updateScrollDownCue();
+    });
+
+    return () => {
+      cancelAnimationFrame(restoreRafId);
+    };
+  }, [activeConvId, isLoadingConv, isEmpty, updateScrollDownCue]);
+
+  // Placed after scroll restoration so its layout cleanup cancels any in-flight inertial
+  // animation from the previous session before the new session's scrollTop is applied.
+  useSmoothWheelScroll(stageScrollRef, { rebindKey: activeConvId });
+
   useEffect(() => {
     const el = stageScrollRef.current;
     if (!el) return;
-    const onScroll = () => updateScrollDownCue();
+    const onScroll = () => {
+      const convId = activeConvIdRef.current;
+      if (convId && restoredConvIdRef.current === convId && !isRestoringScrollRef.current) {
+        scrollPositionsRef.current.set(convId, el.scrollTop);
+      }
+      updateScrollDownCue();
+    };
+    const onPointerDown = () => {
+      isRestoringScrollRef.current = false;
+    };
     const onWheel = (e: WheelEvent) => {
+      isRestoringScrollRef.current = false;
       if (e.deltaY < -2) {
         userPausedTraceFollowRef.current = true;
       } else if (e.deltaY > 4 && userPausedTraceFollowRef.current) {
@@ -629,10 +692,12 @@ export function ConversationStage() {
     };
     el.addEventListener('scroll', onScroll, { passive: true });
     el.addEventListener('wheel', onWheel, { passive: true });
+    el.addEventListener('pointerdown', onPointerDown, { passive: true });
     updateScrollDownCue();
     return () => {
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('pointerdown', onPointerDown);
     };
   }, [updateScrollDownCue, getWorkingTailBottom, turns.length, activeConvId]);
 
@@ -699,9 +764,10 @@ export function ConversationStage() {
     if (!el || !lastTurn) return;
 
     const sameConv = prev.convId === activeConvId;
+    const hasSavedScroll = Boolean(activeConvId && scrollPositionsRef.current.has(activeConvId));
     const startedNewOrRegeneratedTurn =
       lastTurn.status === 'streaming' &&
-      (!sameConv || prev.lastStatus !== 'streaming' || turns.length !== prev.count);
+      ((!sameConv && !hasSavedScroll) || prev.lastStatus !== 'streaming' || turns.length !== prev.count);
 
     const transitionedToFinalProse =
       sameConv &&
