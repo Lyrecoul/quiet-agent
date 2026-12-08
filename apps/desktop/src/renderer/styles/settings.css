@@ -528,6 +528,14 @@
 .app-shell.zen-mode .topbar:hover {
   opacity: 1;
 }
+.app-shell.zen-mode .window-controls {
+  opacity: 0.25;
+}
+.app-shell.zen-mode .window-controls:hover,
+.app-shell.zen-mode .paper-sheet:has(.topbar:hover) .window-controls,
+.app-shell.zen-mode .paper-sheet:has(.artifact-header:hover) .window-controls {
+  opacity: 1;
+}
 
 .provider-card-list {
   display: flex;

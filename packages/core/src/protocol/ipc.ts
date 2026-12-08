@@ -129,11 +129,26 @@ export interface ModelsDevRefreshResult {
   presets: ModelsDevProviderPreset[];
 }
 
+export interface WindowStateSnapshot {
+  platform: string;
+  isMaximized: boolean;
+  isFullScreen: boolean;
+  isFocused: boolean;
+}
+
 /**
  * Strongly-typed IPC contract exposed via Electron contextBridge (`window.quietAgent`).
  * Renderer NEVER accesses Node fs, secrets, or provider SDKs directly.
  */
 export interface QuietAgentBridge {
+  // Window chrome & native desktop integration
+  platform?: string;
+  getWindowState?(): Promise<WindowStateSnapshot>;
+  minimizeWindow?(): Promise<void>;
+  toggleMaximizeWindow?(): Promise<boolean>;
+  closeWindow?(): Promise<void>;
+  onWindowStateChange?(listener: (state: WindowStateSnapshot) => void): () => void;
+
   // Settings & preferences
   getSettings(): Promise<UserSettings>;
   updateSettings(patch: Partial<UserSettings>): Promise<UserSettings>;

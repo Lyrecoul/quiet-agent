@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } from 'electron';
 import {
   buildContextUsageSnapshot,
   buildMcpPromptSection,
@@ -64,6 +64,7 @@ import {
   type StartRunInput,
   type UserSettings,
   type WebSearchExecutionContext,
+  type WindowStateSnapshot,
   type WorkspaceProject,
 } from '@quiet-agent/core/node';
 import { LocalHarnessStorage } from './storage';
@@ -312,14 +313,61 @@ function configureLinuxWaylandIme(): void {
 
 configureLinuxWaylandIme();
 
+const THEME_SHELL_BG: Record<string, string> = {
+  default: '#dce7ed',
+  warm: '#ebe6dc',
+  xuan: '#e6dcc7',
+  bamboo: '#dbe6df',
+  mist: '#eceef1',
+  ink: '#131312',
+};
+
+function resolveThemeShellBg(theme?: string): string {
+  return THEME_SHELL_BG[theme ?? 'default'] ?? THEME_SHELL_BG.default!;
+}
+
+function syncNativeThemeChrome(theme?: string): void {
+  const targetSource = theme === 'ink' ? 'dark' : 'light';
+  if (nativeTheme.themeSource !== targetSource) {
+    nativeTheme.themeSource = targetSource;
+  }
+  // On Linux CSD windows we use `transparent: true` for rounded corners; setting an opaque
+  // window background would paint square corners outside the CSS rounded clip.
+  if (process.platform === 'linux') return;
+  const bg = resolveThemeShellBg(theme);
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.setBackgroundColor(bg);
+    }
+  }
+}
+
+function getWindowStateSnapshot(win: BrowserWindow): WindowStateSnapshot {
+  return {
+    platform: process.platform,
+    isMaximized: win.isMaximized(),
+    isFullScreen: win.isFullScreen(),
+    isFocused: win.isFocused(),
+  };
+}
+
 function createWindow(): BrowserWindow {
+  const initialTheme = storage.getSettings().theme;
+  syncNativeThemeChrome(initialTheme);
+
+  const isMac = process.platform === 'darwin';
+  const isLinux = process.platform === 'linux';
   const win = new BrowserWindow({
     width: 1360,
     height: 880,
     minWidth: 920,
     minHeight: 620,
-    backgroundColor: '#dce7ed',
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    backgroundColor: isLinux ? '#00000000' : resolveThemeShellBg(initialTheme),
+    titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
+    ...(isMac
+      ? { trafficLightPosition: { x: 16, y: 16 } }
+      : { autoHideMenuBar: true }),
+    ...(isLinux ? { transparent: true, hasShadow: true } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.cjs'),
       contextIsolation: true,
@@ -327,6 +375,41 @@ function createWindow(): BrowserWindow {
       sandbox: true,
     },
   });
+
+  if (!isMac) {
+    win.setMenuBarVisibility(false);
+    win.removeMenu();
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return;
+      const key = input.key.toLowerCase();
+      if (input.key === 'F12' || (input.control && input.shift && key === 'i')) {
+        event.preventDefault();
+        win.webContents.toggleDevTools();
+      } else if (input.key === 'F11') {
+        event.preventDefault();
+        win.setFullScreen(!win.isFullScreen());
+      } else if (process.env.ELECTRON_RENDERER_URL && input.control && key === 'r') {
+        event.preventDefault();
+        if (input.shift) {
+          win.webContents.reloadIgnoringCache();
+        } else {
+          win.webContents.reload();
+        }
+      }
+    });
+  }
+
+  const pushWindowState = () => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('window:stateChanged', getWindowStateSnapshot(win));
+    }
+  };
+  win.on('maximize', pushWindowState);
+  win.on('unmaximize', pushWindowState);
+  win.on('enter-full-screen', pushWindowState);
+  win.on('leave-full-screen', pushWindowState);
+  win.on('focus', pushWindowState);
+  win.on('blur', pushWindowState);
 
   const rendererIndexPath = join(__dirname, '../renderer/index.html');
   const rendererIndexUrl = pathToFileURL(rendererIndexPath).href;
@@ -608,8 +691,49 @@ async function refreshModelsDevInMain(): Promise<ModelsDevRefreshResult> {
 }
 
 function registerIpcHandlers(): void {
+  ipcMain.handle('window:getState', (event): WindowStateSnapshot => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) {
+      return {
+        platform: process.platform,
+        isMaximized: false,
+        isFullScreen: false,
+        isFocused: true,
+      };
+    }
+    return getWindowStateSnapshot(win);
+  });
+  ipcMain.handle('window:minimize', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) win.minimize();
+  });
+  ipcMain.handle('window:toggleMaximize', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return false;
+    if (win.isFullScreen()) {
+      win.setFullScreen(false);
+      return false;
+    }
+    if (win.isMaximized()) {
+      win.unmaximize();
+    } else {
+      win.maximize();
+    }
+    return win.isMaximized();
+  });
+  ipcMain.handle('window:close', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) win.close();
+  });
+
   ipcMain.handle('settings:get', () => storage.getSettings());
-  ipcMain.handle('settings:update', (_e, patch: Partial<UserSettings>) => storage.updateSettings(patch));
+  ipcMain.handle('settings:update', (_e, patch: Partial<UserSettings>) => {
+    const updated = storage.updateSettings(patch);
+    if (patch.theme !== undefined) {
+      syncNativeThemeChrome(updated.theme);
+    }
+    return updated;
+  });
 
   ipcMain.handle('providers:list', () => storage.listProviders());
   ipcMain.handle(
@@ -1328,6 +1452,9 @@ function registerIpcHandlers(): void {
 }
 
 app.whenReady().then(() => {
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+  }
   storage = new LocalHarnessStorage();
   documentStore = new LocalDocumentStore(
     join(app.getPath('userData'), 'quiet-agent-data', 'documents'),

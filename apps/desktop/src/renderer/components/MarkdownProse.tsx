@@ -367,6 +367,7 @@ function MathInline({ tex }: { tex: string }) {
       data-math-tex={tex}
       data-math-display="inline"
       aria-label={tex}
+      draggable={false}
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );
@@ -435,6 +436,7 @@ function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
           data-math-tex={tex.trim()}
           data-math-display="block"
           aria-label={tex.trim()}
+          draggable={false}
           dangerouslySetInnerHTML={{ __html: rendered.html }}
         />
       </div>

@@ -103,6 +103,25 @@ function serializeFragmentToMarkdownText(root: Node): string {
     .trim();
 }
 
+function selectionIntersectsMath(sel: Selection): boolean {
+  if (sel.isCollapsed || sel.rangeCount === 0) return false;
+  const range = sel.getRangeAt(0);
+  if (closestMathEl(range.startContainer) || closestMathEl(range.endContainer)) {
+    return true;
+  }
+  const common = range.commonAncestorContainer;
+  const scopeEl =
+    common.nodeType === Node.ELEMENT_NODE ? (common as Element) : common.parentElement;
+  if (!scopeEl) return false;
+  return Array.from(scopeEl.querySelectorAll('[data-math-tex]')).some((el) => {
+    try {
+      return sel.containsNode(el, true);
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function installMathSelectionHandlers(): () => void {
   let highlightedEls: HTMLElement[] = [];
 
@@ -174,23 +193,7 @@ export function installMathSelectionHandlers(): () => void {
     }
 
     // Check if the selection contains any math formula at all
-    const common = range.commonAncestorContainer;
-    const scopeEl =
-      common.nodeType === Node.ELEMENT_NODE ? (common as Element) : common.parentElement;
-    const hasMath =
-      Boolean(startMath || endMath) ||
-      Boolean(
-        scopeEl &&
-          Array.from(scopeEl.querySelectorAll('[data-math-tex]')).some((el) => {
-            try {
-              return sel.containsNode(el, true);
-            } catch {
-              return false;
-            }
-          })
-      );
-
-    if (!hasMath) return;
+    if (!selectionIntersectsMath(sel)) return;
 
     // Expand range boundaries to whole math elements so partial formulas are never broken
     const expanded = range.cloneRange();
@@ -207,12 +210,29 @@ export function installMathSelectionHandlers(): () => void {
     }
   };
 
+  const onDragStart = (e: DragEvent) => {
+    // Formulas use `user-select: all`, so dragging after clicking a formula would otherwise
+    // start a native Chromium selection drag (`WaylandDataDragController::StartSession`),
+    // which can freeze window input under Linux Ozone Wayland (e.g. Electron 36 + KWin).
+    const targetNode = e.target instanceof Node ? e.target : null;
+    if (closestMathEl(targetNode)) {
+      e.preventDefault();
+      return;
+    }
+    const sel = window.getSelection();
+    if (sel && selectionIntersectsMath(sel)) {
+      e.preventDefault();
+    }
+  };
+
   document.addEventListener('selectionchange', onSelectionChange);
   document.addEventListener('copy', onCopy);
+  document.addEventListener('dragstart', onDragStart, true);
 
   return () => {
     clearHighlights();
     document.removeEventListener('selectionchange', onSelectionChange);
     document.removeEventListener('copy', onCopy);
+    document.removeEventListener('dragstart', onDragStart, true);
   };
 }

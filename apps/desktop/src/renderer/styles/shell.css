@@ -891,12 +891,17 @@
   inset: 0 0 -26px 0;
   z-index: -1;
   pointer-events: none;
+  border-top-left-radius: calc(var(--radius-lg) - 1px);
+  border-top-right-radius: calc(var(--radius-lg) - 1px);
   background: linear-gradient(to bottom, var(--bg-canvas) 0%, var(--glass-dock-tint) 58%, transparent 100%);
   backdrop-filter: var(--glass-dock-blur);
   -webkit-backdrop-filter: var(--glass-dock-blur);
   mask-image: linear-gradient(to bottom, black 0%, black 56%, transparent 100%);
   -webkit-mask-image: linear-gradient(to bottom, black 0%, black 56%, transparent 100%);
   transition: background var(--duration-base) var(--ease-out);
+}
+.paper-sheet.has-artifact-open .topbar::before {
+  border-top-right-radius: 0;
 }
 /* When sticky prompt header is enabled, retract topbar feather skirt to avoid visual clash */
 body.sticky-prompt-mode .topbar::before {
@@ -1214,6 +1219,131 @@ body.sticky-prompt-mode .topbar::before {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+/* =========================================================================
+   Immersive Desktop Window Chrome (CSD Drag Regions + Paper Window Controls)
+   ========================================================================= */
+/* Linux transparent CSD window rounded corners + crisp 1px outer hairline */
+html[data-platform="linux"],
+html[data-platform="linux"] body,
+html[data-platform="linux"] #root {
+  background: transparent;
+}
+html[data-platform="linux"]:not(.window-maximized):not(.window-fullscreen) .app-shell,
+html[data-platform="linux"]:not(.window-maximized):not(.window-fullscreen) .modal-backdrop,
+html[data-platform="linux"]:not(.window-maximized):not(.window-fullscreen) .file-drop-overlay {
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+html[data-platform="linux"]:not(.window-maximized):not(.window-fullscreen) .app-shell::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  border-radius: var(--radius-lg);
+  box-shadow: inset 0 0 0 1px var(--border-default);
+  pointer-events: none;
+  z-index: 9999;
+}
+
+html[data-platform] .sidebar-header,
+html[data-platform] .topbar,
+html[data-platform] .artifact-header {
+  -webkit-app-region: drag;
+}
+
+html[data-platform] .sidebar-header button,
+html[data-platform] .sidebar-header input,
+html[data-platform] .sidebar-header-actions,
+html[data-platform] .sidebar.collapsed .brand-logo,
+html[data-platform] .topbar .breadcrumb,
+html[data-platform] .topbar .topbar-right,
+html[data-platform] .topbar .popover,
+html[data-platform] .topbar button,
+html[data-platform] .topbar input,
+html[data-platform] .artifact-header .artifact-tab,
+html[data-platform] .artifact-header .artifact-header-actions,
+html[data-platform] .artifact-header button,
+html[data-platform] .window-controls {
+  -webkit-app-region: no-drag;
+}
+
+/* macOS native traffic light clearance (`titleBarStyle: 'hiddenInset'`) */
+html[data-platform="darwin"] .sidebar {
+  padding-top: 34px;
+}
+html[data-platform="darwin"] .sidebar.collapsed {
+  padding-top: 38px;
+}
+html[data-platform="darwin"] .app-shell.zen-mode .topbar {
+  padding-left: 84px;
+}
+
+/* Reserve top-right inset for window controls on the active right-most header */
+html.has-window-controls {
+  --window-controls-inset: 112px;
+}
+html.has-window-controls .paper-sheet .topbar {
+  transition: padding-right 220ms var(--ease-decel);
+}
+html.has-window-controls .paper-sheet:not(.has-artifact-open) .topbar {
+  padding-right: var(--window-controls-inset);
+}
+html.has-window-controls .paper-sheet.has-artifact-open .artifact-header {
+  padding-right: var(--window-controls-inset);
+}
+
+.window-controls {
+  position: absolute;
+  top: 0;
+  right: 10px;
+  height: var(--topbar-height);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  z-index: calc(var(--z-sticky) + 2);
+  user-select: none;
+  -webkit-user-select: none;
+  transition: opacity var(--duration-base) var(--ease-out);
+}
+.window-controls-sep {
+  width: 1px;
+  height: 14px;
+  margin-right: 4px;
+  background: var(--border-subtle);
+  flex-shrink: 0;
+}
+.win-ctrl-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  background: transparent;
+  transition: background var(--duration-fast), color var(--duration-fast), opacity var(--duration-fast);
+}
+.win-ctrl-btn:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+.win-ctrl-btn:active {
+  background: var(--bg-surface-hover);
+}
+.win-ctrl-btn.close:hover {
+  background: color-mix(in srgb, var(--status-danger) 14%, transparent);
+  color: var(--status-danger);
+}
+.win-ctrl-btn.close:active {
+  background: color-mix(in srgb, var(--status-danger) 22%, transparent);
+  color: var(--status-danger);
+}
+html.window-blurred .window-controls {
+  opacity: 0.52;
+}
+html.window-blurred .window-controls:hover {
+  opacity: 1;
 }
 
 /* Glisse Liquid Glass Segmented Control (Lifting Optical Lens over Labels) */

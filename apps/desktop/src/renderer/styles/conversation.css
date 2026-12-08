@@ -1792,6 +1792,7 @@ button.trace-web-item-title:hover {
   border-radius: 4px;
   user-select: all;
   -webkit-user-select: all;
+  -webkit-user-drag: none;
   transition: background 90ms var(--ease-out);
 }
 .math-inline .katex {
@@ -1822,6 +1823,7 @@ button.trace-web-item-title:hover {
   border-radius: var(--radius-xs);
   user-select: all;
   -webkit-user-select: all;
+  -webkit-user-drag: none;
   transition: background 90ms var(--ease-out);
 }
 .math-block-scroll .katex-display {

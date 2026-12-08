@@ -23,6 +23,16 @@ function focusComposerAfterDrop(): void {
   });
 }
 
+function isExplicitlyDraggableTarget(target: EventTarget | null): boolean {
+  const el =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  return Boolean(el?.closest('[draggable="true"]'));
+}
+
 export function WindowFileDropOverlay() {
   const [isDragging, setIsDragging] = useState(false);
   const [preview, setPreview] = useState<DragFilesPreview>({ fileCount: 0, allImages: false });
@@ -36,7 +46,21 @@ export function WindowFileDropOverlay() {
   }, []);
 
   useEffect(() => {
-    const onDragStart = () => {
+    const onDragStartCapture = (e: DragEvent) => {
+      // Prevent Chromium's native HTML5 drag-and-drop for selected text/math, links, and
+      // images unless an element explicitly opts in via `draggable="true"`.
+      // On Linux Ozone Wayland (Electron 36 / Chromium 136 + KWin), starting an internal OS
+      // drag session via `WaylandDataDragController` can freeze the window's input loop.
+      // External OS file drops into the window never dispatch `dragstart` in the renderer.
+      if (!isExplicitlyDraggableTarget(e.target)) {
+        e.preventDefault();
+      }
+    };
+
+    const onDragStartBubble = (e: DragEvent) => {
+      // Cancelled `dragstart` events never fire `dragend`, so only mark an active internal
+      // drag when the drag actually starts — otherwise external file drops would be ignored.
+      if (e.defaultPrevented) return;
       internalDragRef.current = true;
     };
 
@@ -159,7 +183,8 @@ export function WindowFileDropOverlay() {
       }
     };
 
-    window.addEventListener('dragstart', onDragStart, true);
+    window.addEventListener('dragstart', onDragStartCapture, true);
+    window.addEventListener('dragstart', onDragStartBubble, false);
     window.addEventListener('dragend', onDragEnd, true);
     window.addEventListener('dragenter', onDragEnter, true);
     window.addEventListener('dragover', onDragOver, true);
@@ -170,7 +195,8 @@ export function WindowFileDropOverlay() {
     window.addEventListener('keydown', onKeyDown, true);
 
     return () => {
-      window.removeEventListener('dragstart', onDragStart, true);
+      window.removeEventListener('dragstart', onDragStartCapture, true);
+      window.removeEventListener('dragstart', onDragStartBubble, false);
       window.removeEventListener('dragend', onDragEnd, true);
       window.removeEventListener('dragenter', onDragEnter, true);
       window.removeEventListener('dragover', onDragOver, true);

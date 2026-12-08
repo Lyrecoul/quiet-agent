@@ -11,6 +11,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { CommandPalette } from './components/CommandPalette';
 import { ExternalLinkModal } from './components/ExternalLinkModal';
 import { WindowFileDropOverlay } from './components/WindowFileDropOverlay';
+import { WindowControls } from './components/WindowControls';
 import { installMathSelectionHandlers } from './utils/mathSelection';
 
 const FONT_MAP = {
@@ -28,6 +29,7 @@ const MEASURE_MAP = {
 export function App() {
   const settings = useAppStore((s) => s.settings);
   const zenMode = useAppStore((s) => s.zenMode);
+  const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
   const toastMessage = useAppStore((s) => s.toastMessage);
   const closeAllOverlays = useAppStore((s) => s.closeAllOverlays);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
@@ -167,12 +169,13 @@ export function App() {
       >
         <Sidebar />
 
-        <main className="paper-sheet">
+        <main className={`paper-sheet${artifactPaneOpen ? ' has-artifact-open' : ''}`}>
           <div className="main-column">
             <Topbar />
             <ConversationStage />
           </div>
           <ArtifactPane />
+          <WindowControls />
         </main>
       </div>
 

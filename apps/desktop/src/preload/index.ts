@@ -21,10 +21,25 @@ import type {
   SkillUserState,
   StartRunInput,
   UserSettings,
+  WindowStateSnapshot,
   WorkspaceProject,
 } from '@quiet-agent/core';
 
 const bridge: Partial<QuietAgentBridge> = {
+  platform: process.platform,
+  getWindowState: () => ipcRenderer.invoke('window:getState'),
+  minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
+  toggleMaximizeWindow: () => ipcRenderer.invoke('window:toggleMaximize'),
+  closeWindow: () => ipcRenderer.invoke('window:close'),
+  onWindowStateChange: (listener: (state: WindowStateSnapshot) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: WindowStateSnapshot) =>
+      listener(payload);
+    ipcRenderer.on('window:stateChanged', handler);
+    return () => {
+      ipcRenderer.off('window:stateChanged', handler);
+    };
+  },
+
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (patch: Partial<UserSettings>) => ipcRenderer.invoke('settings:update', patch),
 
