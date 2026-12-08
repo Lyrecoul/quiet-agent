@@ -1817,6 +1817,12 @@ button.trace-web-item-title:hover {
   padding: 2px 24px 2px 4px;
   text-align: center;
 }
+.math-block:hover .math-block-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--border-default);
+}
+.math-block:hover .math-block-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--border-strong);
+}
 .math-block-inner {
   display: inline-block;
   padding: 4px 12px;
