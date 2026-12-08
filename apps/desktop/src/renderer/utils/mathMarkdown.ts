@@ -69,6 +69,35 @@ function findInlineDollarClose(src: string, openIdx: number): number {
   return -1;
 }
 
+const FENCE_OPEN_RE = /([ \t]{0,3})(`{3,}|~{3,})([^\n]*)/y;
+
+function isClosingFenceLine(
+  src: string,
+  lineStart: number,
+  lineEnd: number,
+  fenceChar: string,
+  fenceLen: number
+): boolean {
+  let idx = lineStart;
+  let indent = 0;
+  while (idx < lineEnd && (src[idx] === ' ' || src[idx] === '\t')) {
+    indent++;
+    if (indent > 3) return false;
+    idx++;
+  }
+  let count = 0;
+  while (idx < lineEnd && src[idx] === fenceChar) {
+    count++;
+    idx++;
+  }
+  if (count < fenceLen) return false;
+  while (idx < lineEnd) {
+    if (src[idx] !== ' ' && src[idx] !== '\t') return false;
+    idx++;
+  }
+  return true;
+}
+
 /**
  * Transforms LaTeX math delimiters (`$$...$$`, `\[...\]`, `$...$`, `\(...\)`) into
  * ReactMarkdown-safe sentinels while leaving fenced code blocks and inline code spans
@@ -87,7 +116,8 @@ export function preprocessMathMarkdown(markdown: string): string {
     // 1. Preserve fenced code blocks (` ``` ` or `~~~`) at line start verbatim
     const atLineStart = i === 0 || markdown[i - 1] === '\n';
     if (atLineStart) {
-      const fenceMatch = /^([ \t]{0,3})(`{3,}|~{3,})([^\n]*)/.exec(markdown.slice(i));
+      FENCE_OPEN_RE.lastIndex = i;
+      const fenceMatch = FENCE_OPEN_RE.exec(markdown);
       if (fenceMatch) {
         const fenceChars = fenceMatch[2]!;
         const fenceChar = fenceChars[0]!;
@@ -102,9 +132,7 @@ export function preprocessMathMarkdown(markdown: string): string {
           if (lineStart >= len) break;
           const nextNl = markdown.indexOf('\n', lineStart);
           const lineEnd = nextNl === -1 ? len : nextNl;
-          const lineText = markdown.slice(lineStart, lineEnd);
-          const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*$`);
-          if (closeRe.test(lineText)) {
+          if (isClosingFenceLine(markdown, lineStart, lineEnd, fenceChar, fenceLen)) {
             closeEnd = lineEnd;
             break;
           }

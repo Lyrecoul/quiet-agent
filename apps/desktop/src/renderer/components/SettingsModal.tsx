@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from 'react';
 import {
   BookOpen,
   Check,
@@ -161,6 +161,31 @@ type ModelFilter = 'all' | 'enabled' | 'vision' | 'reasoning' | 'tools';
 
 export function SettingsModal() {
   const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const closeSettings = useAppStore((s) => s.closeSettings);
+  const [mounted, setMounted] = useState(settingsOpen);
+
+  useEffect(() => {
+    if (settingsOpen) {
+      setMounted(true);
+      return;
+    }
+    const timer = setTimeout(() => setMounted(false), 260);
+    return () => clearTimeout(timer);
+  }, [settingsOpen]);
+
+  return (
+    <div
+      className={`modal-backdrop${settingsOpen ? ' open' : ''}`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) closeSettings();
+      }}
+    >
+      {mounted ? <SettingsModalContent settingsOpen={settingsOpen} /> : null}
+    </div>
+  );
+}
+
+function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
   const settingsTab = useAppStore((s) => s.settingsTab);
   const settings = useAppStore((s) => s.settings);
   const canvasBackgroundObjectUrl = useAppStore((s) => s.canvasBackgroundObjectUrl);
@@ -281,6 +306,16 @@ export function SettingsModal() {
     [providerModels]
   );
 
+  const enabledCountByProvider = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const m of models) {
+      if (m.enabled !== false) {
+        map.set(m.providerId, (map.get(m.providerId) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [models]);
+
   const filteredProviderModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
     return providerModels.filter((m) => {
@@ -344,34 +379,57 @@ export function SettingsModal() {
                 ? 'MCP 服务器'
                 : '模型提供方';
 
+  const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const catalogNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (savedNoticeTimerRef.current !== null) clearTimeout(savedNoticeTimerRef.current);
+      if (catalogNoticeTimerRef.current !== null) clearTimeout(catalogNoticeTimerRef.current);
+    };
+  }, []);
+
   const handleSaveProvider = async () => {
     if (!activeProvider) return;
-    const entered = keyDrafts[activeProvider.id]?.trim();
-    await saveProviderToDesktop(activeProvider.id, entered);
+    const targetId = activeProvider.id;
+    const entered = keyDrafts[targetId]?.trim();
+    await saveProviderToDesktop(targetId, entered);
     if (entered) {
-      setKeyDrafts((prev) => ({ ...prev, [activeProvider.id]: '' }));
+      setKeyDrafts((prev) => ({ ...prev, [targetId]: '' }));
     }
-    setSavedNoticeId(activeProvider.id);
-    setTimeout(() => setSavedNoticeId((cur) => (cur === activeProvider.id ? null : cur)), 1600);
+    if (savedNoticeTimerRef.current !== null) clearTimeout(savedNoticeTimerRef.current);
+    setSavedNoticeId(targetId);
+    savedNoticeTimerRef.current = setTimeout(() => {
+      savedNoticeTimerRef.current = null;
+      setSavedNoticeId((cur) => (cur === targetId ? null : cur));
+    }, 1600);
   };
 
   const handleSyncModels = async () => {
     if (!activeProvider || syncingId) return;
-    setSyncingId(activeProvider.id);
-    const entered = keyDrafts[activeProvider.id]?.trim();
-    await saveProviderToDesktop(activeProvider.id, entered);
-    if (entered) {
-      setKeyDrafts((prev) => ({ ...prev, [activeProvider.id]: '' }));
+    const targetId = activeProvider.id;
+    setSyncingId(targetId);
+    try {
+      const entered = keyDrafts[targetId]?.trim();
+      await saveProviderToDesktop(targetId, entered);
+      if (entered) {
+        setKeyDrafts((prev) => ({ ...prev, [targetId]: '' }));
+      }
+      const res = await syncProviderModels(targetId);
+      setSyncStatus((prev) => ({ ...prev, [targetId]: res }));
+    } finally {
+      setSyncingId(null);
     }
-    const res = await syncProviderModels(activeProvider.id);
-    setSyncStatus((prev) => ({ ...prev, [activeProvider.id]: res }));
-    setSyncingId(null);
   };
 
   const handleRefreshModelsDev = async () => {
     if (refreshingCatalog) return;
     setRefreshingCatalog(true);
     setCatalogNotice(null);
+    if (catalogNoticeTimerRef.current !== null) {
+      clearTimeout(catalogNoticeTimerRef.current);
+      catalogNoticeTimerRef.current = null;
+    }
     try {
       const res = await refreshModelsDevCatalog();
       setCatalogNotice({
@@ -379,7 +437,10 @@ export function SettingsModal() {
         text: res.ok ? `已更新 ${res.providerCount} 个供应商预设` : res.message,
       });
       if (res.ok) {
-        setTimeout(() => setCatalogNotice((cur) => (cur?.ok ? null : cur)), 2800);
+        catalogNoticeTimerRef.current = setTimeout(() => {
+          catalogNoticeTimerRef.current = null;
+          setCatalogNotice((cur) => (cur?.ok ? null : cur));
+        }, 2800);
       }
     } finally {
       setRefreshingCatalog(false);
@@ -387,11 +448,18 @@ export function SettingsModal() {
   };
 
   const openAddProviderView = () => {
-    const preset = modelsDevPresets[0]!;
-    setSelectedPresetId(preset.id);
-    setNewProvName(preset.name);
-    setNewProvUrl(preset.baseUrl);
-    setNewProvProtocol(preset.protocol);
+    const preset = modelsDevPresets[0];
+    if (preset) {
+      setSelectedPresetId(preset.id);
+      setNewProvName(preset.name);
+      setNewProvUrl(preset.baseUrl);
+      setNewProvProtocol(preset.protocol);
+    } else {
+      setSelectedPresetId('custom');
+      setNewProvName('');
+      setNewProvUrl('');
+      setNewProvProtocol('openai-chat-compat');
+    }
     setNewProvKey('');
     setShowNewProvKey(false);
     setAddingProvider(true);
@@ -522,12 +590,6 @@ export function SettingsModal() {
   };
 
   return (
-    <div
-      className={`modal-backdrop${settingsOpen ? ' open' : ''}`}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) closeSettings();
-      }}
-    >
       <div
         className="settings-modal"
         onClick={(e) => e.stopPropagation()}
@@ -1474,7 +1536,7 @@ export function SettingsModal() {
                     <div className="pm-list-scroll" ref={pmListScrollRef}>
                       {providers.map((p) => {
                         const active = !addingProvider && activeProvider?.id === p.id;
-                        const count = models.filter((m) => m.providerId === p.id && m.enabled !== false).length;
+                        const count = enabledCountByProvider.get(p.id) ?? 0;
                         return (
                           <button
                             key={p.id}
@@ -2040,6 +2102,5 @@ export function SettingsModal() {
           </div>
         </div>
       </div>
-    </div>
   );
 }

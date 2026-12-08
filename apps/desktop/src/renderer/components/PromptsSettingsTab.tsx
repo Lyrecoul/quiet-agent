@@ -30,6 +30,7 @@ import {
 } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
+import { useTransientFlag } from '../hooks/useTransientFlag';
 import { QuietSelect, type QuietSelectOption } from './QuietSelect';
 
 type PromptSelection =
@@ -74,11 +75,20 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
   const [presetContentDraft, setPresetContentDraft] = useState<string>('');
   const [showDefaultRef, setShowDefaultRef] = useState<boolean>(false);
   const [savedTag, setSavedTag] = useState<string | null>(null);
-  const [copiedDefault, setCopiedDefault] = useState<boolean>(false);
+  const [copiedDefault, triggerCopiedDefault] = useTransientFlag(1500);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const detailScrollRef = useRef<HTMLDivElement | null>(null);
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
 
   useSmoothWheelScroll(listScrollRef, {
     isSidebarFade: true,
@@ -99,20 +109,23 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
     return promptSettings.presets.find((p) => p.id === selection.presetId) ?? null;
   }, [selection, promptSettings.presets]);
 
-  // Keep draft synced when selection or external persisted settings change
+  const selectedPersistedSlotValue =
+    selection.kind === 'slot' ? resolveSystemPrompt(promptSettings, selection.slotId) : null;
+
+  // Keep draft synced only when selection or the specific selected persisted field changes
+  // (so saving a new preset never wipes unsaved slot/global edits).
   useEffect(() => {
     setShowDefaultRef(false);
     setConfirmDeleteId(null);
-    if (selection.kind === 'slot') {
-      setSlotDraft(resolveSystemPrompt(promptSettings, selection.slotId));
+    if (selection.kind === 'slot' && selectedPersistedSlotValue !== null) {
+      setSlotDraft(selectedPersistedSlotValue);
     } else if (selection.kind === 'global') {
       setGlobalDraft(promptSettings.globalAppend);
     } else if (selection.kind === 'preset') {
-      const found = promptSettings.presets.find((p) => p.id === selection.presetId);
-      if (found) {
-        setPresetNameDraft(found.name);
-        setPresetDescDraft(found.description ?? '');
-        setPresetContentDraft(found.content);
+      if (activePreset) {
+        setPresetNameDraft(activePreset.name);
+        setPresetDescDraft(activePreset.description ?? '');
+        setPresetContentDraft(activePreset.content);
       } else {
         setSelection({ kind: 'slot', slotId: 'agentTask' });
       }
@@ -121,11 +134,25 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
       setPresetDescDraft('');
       setPresetContentDraft('');
     }
-  }, [selection, promptSettings]);
+  }, [
+    selection,
+    selectedPersistedSlotValue,
+    promptSettings.globalAppend,
+    activePreset?.id,
+    activePreset?.name,
+    activePreset?.description,
+    activePreset?.content,
+  ]);
 
   const flashSaved = (label = '已保存') => {
+    if (savedTimerRef.current !== null) {
+      clearTimeout(savedTimerRef.current);
+    }
     setSavedTag(label);
-    setTimeout(() => setSavedTag((cur) => (cur === label ? null : cur)), 1800);
+    savedTimerRef.current = setTimeout(() => {
+      savedTimerRef.current = null;
+      setSavedTag((cur) => (cur === label ? null : cur));
+    }, 1800);
   };
 
   const handleSaveSlot = () => {
@@ -461,8 +488,7 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
                       style={{ fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 4 }}
                       onClick={() => {
                         void navigator.clipboard?.writeText(activeSlotMeta.defaultPrompt);
-                        setCopiedDefault(true);
-                        setTimeout(() => setCopiedDefault(false), 1500);
+                        triggerCopiedDefault();
                       }}
                     >
                       {copiedDefault ? <Check size={12} strokeWidth={2} /> : <Copy size={12} strokeWidth={1.5} />}

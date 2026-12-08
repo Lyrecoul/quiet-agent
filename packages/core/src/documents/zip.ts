@@ -19,6 +19,7 @@ export interface ZipEntryMeta {
 export interface ZipArchive {
   buffer: Buffer;
   entries: Map<string, ZipEntryMeta>;
+  actualTotalInflatedBytes: number;
 }
 
 const SIG_LOCAL_FILE_HEADER = 0x04034b50;
@@ -150,7 +151,7 @@ export function parseZipArchive(input: Buffer | Uint8Array): ZipArchive {
     });
   }
 
-  return { buffer: buf, entries };
+  return { buffer: buf, entries, actualTotalInflatedBytes: 0 };
 }
 
 export function listZipEntries(archive: ZipArchive): string[] {
@@ -182,6 +183,10 @@ export function readZipEntryBuffer(archive: ZipArchive, rawName: string): Buffer
 
   const slice = buffer.subarray(dataStart, dataEnd);
   if (meta.compressionMethod === 0) {
+    archive.actualTotalInflatedBytes += slice.length;
+    if (archive.actualTotalInflatedBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+      throw new ZipValidationError('文档累计解压体积超过安全上限（80 MB），已拦截解析');
+    }
     return Buffer.from(slice);
   }
   if (meta.compressionMethod === 8) {
@@ -192,6 +197,10 @@ export function readZipEntryBuffer(archive: ZipArchive, rawName: string): Buffer
       out.length / meta.compressedSize > MAX_COMPRESSION_RATIO
     ) {
       throw new ZipValidationError(`ZIP 条目「${name}」解压体积异常，已中止`);
+    }
+    archive.actualTotalInflatedBytes += out.length;
+    if (archive.actualTotalInflatedBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+      throw new ZipValidationError('文档累计解压体积超过安全上限（80 MB），已拦截解析');
     }
     return out;
   }

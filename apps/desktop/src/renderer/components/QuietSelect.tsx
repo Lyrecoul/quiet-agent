@@ -36,7 +36,7 @@ export function QuietSelect<T extends string>({
   const [coords, setCoords] = useState<MenuCoords | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const selected = options.find((o) => o.value === value) ?? options[0]!;
+  const selected = options.find((o) => o.value === value) ?? options[0] ?? null;
 
   useLayoutEffect(() => {
     if (!open || !triggerRef.current) return;
@@ -109,7 +109,7 @@ export function QuietSelect<T extends string>({
           setOpen((v) => !v);
         }}
       >
-        <span className="truncate">{selected.label}</span>
+        <span className="truncate">{selected?.label ?? ''}</span>
         <ChevronDown className="qselect-chevron" size={13.5} strokeWidth={1.7} />
       </button>
 

@@ -124,6 +124,7 @@ function selectionIntersectsMath(sel: Selection): boolean {
 
 export function installMathSelectionHandlers(): () => void {
   let highlightedEls: HTMLElement[] = [];
+  let selectionRafId = 0;
 
   const clearHighlights = () => {
     for (const el of highlightedEls) {
@@ -132,7 +133,7 @@ export function installMathSelectionHandlers(): () => void {
     highlightedEls = [];
   };
 
-  const onSelectionChange = () => {
+  const runSelectionScan = () => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
       if (highlightedEls.length > 0) clearHighlights();
@@ -171,6 +172,14 @@ export function installMathSelectionHandlers(): () => void {
       el.classList.add('math-selected');
     }
     highlightedEls = nextHighlighted;
+  };
+
+  const onSelectionChange = () => {
+    if (selectionRafId) return;
+    selectionRafId = requestAnimationFrame(() => {
+      selectionRafId = 0;
+      runSelectionScan();
+    });
   };
 
   const onCopy = (e: ClipboardEvent) => {
@@ -230,6 +239,10 @@ export function installMathSelectionHandlers(): () => void {
   document.addEventListener('dragstart', onDragStart, true);
 
   return () => {
+    if (selectionRafId) {
+      cancelAnimationFrame(selectionRafId);
+      selectionRafId = 0;
+    }
     clearHighlights();
     document.removeEventListener('selectionchange', onSelectionChange);
     document.removeEventListener('copy', onCopy);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowDown,
@@ -59,7 +59,7 @@ function getExtBadgeClass(ext: string): string {
   return 'attach-badge md';
 }
 
-export function ComposerIsland({ centered = false, showScrollDown, onScrollToLatest }: ComposerIslandProps) {
+export const ComposerIsland = memo(function ComposerIsland({ centered = false, showScrollDown, onScrollToLatest }: ComposerIslandProps) {
   const draft = useAppStore((s) => s.draft);
   const setDraft = useAppStore((s) => s.setDraft);
   const attachments = useAppStore((s) => s.attachments);
@@ -128,8 +128,20 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   const scheduleCloseCtxCard = () => {
     if (ctxLoadingRef.current) return;
     if (ctxCloseTimerRef.current) clearTimeout(ctxCloseTimerRef.current);
-    ctxCloseTimerRef.current = setTimeout(() => setCtxCardOpen(false), 180);
+    ctxCloseTimerRef.current = setTimeout(() => {
+      ctxCloseTimerRef.current = null;
+      setCtxCardOpen(false);
+    }, 180);
   };
+
+  useEffect(() => {
+    return () => {
+      if (ctxCloseTimerRef.current) {
+        clearTimeout(ctxCloseTimerRef.current);
+        ctxCloseTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Detect active `/` slash command or `@` file mention trigger
   const suggestTrigger = useMemo(() => {
@@ -148,19 +160,25 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
   useEffect(() => {
     if (suggestTrigger?.kind !== 'mention') return;
     let cancelled = false;
-    if (window.quietAgent?.listWorkspaceFiles) {
-      void window.quietAgent
-        .listWorkspaceFiles(activeProjectId, suggestTrigger.query)
-        .then((files) => {
-          if (!cancelled) {
-            setWorkspaceFiles(files);
-          }
-        });
-    } else {
-      setWorkspaceFiles([]);
-    }
+    const timer = setTimeout(() => {
+      if (window.quietAgent?.listWorkspaceFiles) {
+        void window.quietAgent
+          .listWorkspaceFiles(activeProjectId, suggestTrigger.query)
+          .then((files) => {
+            if (!cancelled) {
+              setWorkspaceFiles(files);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) setWorkspaceFiles([]);
+          });
+      } else {
+        setWorkspaceFiles([]);
+      }
+    }, 120);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [suggestTrigger?.kind, suggestTrigger?.query, activeProjectId]);
 
@@ -325,7 +343,7 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
     return () => window.removeEventListener('keydown', onWindowKeyDown, true);
   }, [canAutoFocusComposer]);
 
-  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0]!;
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
 
   const applySuggestion = async (item: { key: string; kind: 'slash' | 'mention' }) => {
     if (item.kind === 'slash') {
@@ -661,11 +679,16 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
           <div className="composer-env-inner">
             <div className="composer-env-bar">
               <div className="env-items">
-                <span className="env-item env-item-project" title={`本地 · ${activeProject.shortName}`}>
+                <span
+                  className="env-item env-item-project"
+                  title={activeProject ? `本地 · ${activeProject.shortName}` : '未选择项目'}
+                >
                   <Monitor size={13} strokeWidth={1.5} style={{ flexShrink: 0 }} />
-                  <span className="truncate">本地 · {activeProject.shortName}</span>
+                  <span className="truncate">
+                    {activeProject ? `本地 · ${activeProject.shortName}` : '未选择项目'}
+                  </span>
                 </span>
-                {activeProject.gitBranch && (
+                {activeProject?.gitBranch && (
                   <span className="env-item env-item-branch" title={activeProject.gitBranch}>
                     <GitBranch size={13} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                     <span className="truncate">{activeProject.gitBranch}</span>
@@ -741,4 +764,4 @@ export function ComposerIsland({ centered = false, showScrollDown, onScrollToLat
       </div>
     </div>
   );
-}
+});

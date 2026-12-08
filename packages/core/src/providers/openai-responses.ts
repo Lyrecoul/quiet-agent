@@ -13,6 +13,7 @@ import {
 } from './adapter.js';
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
 import { buildUserMessageTextWithAttachments, getAttachmentImages } from './attachments.js';
+import { fetchWithConnectTimeout, fetchWithTimeout } from '../shared/http.js';
 
 const DEFAULT_OPENAI_BASE = 'https://api.openai.com/v1';
 
@@ -144,13 +145,22 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_OPENAI_BASE);
     const start = Date.now();
     try {
-      const res = await this.fetchImpl(`${base}/models`, {
-        method: 'GET',
-        headers: this.buildHeaders(provider, credentials),
-      });
+      const res = await fetchWithTimeout(
+        this.fetchImpl,
+        `${base}/models`,
+        {
+          method: 'GET',
+          headers: this.buildHeaders(provider, credentials),
+        },
+        15_000
+      );
       const latencyMs = Date.now() - start;
       if (!res.ok) {
-        return { ok: false, latencyMs, message: `HTTP ${res.status}: ${await res.text()}` };
+        return {
+          ok: false,
+          latencyMs,
+          message: formatProviderHttpError('连接测试失败', res.status, await res.text()),
+        };
       }
       const json = (await res.json()) as { data?: unknown[] };
       return {
@@ -173,10 +183,15 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     credentials: ResolvedCredentials
   ): Promise<ModelDefinition[]> {
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_OPENAI_BASE);
-    const res = await this.fetchImpl(`${base}/models`, {
-      method: 'GET',
-      headers: this.buildHeaders(provider, credentials),
-    });
+    const res = await fetchWithTimeout(
+      this.fetchImpl,
+      `${base}/models`,
+      {
+        method: 'GET',
+        headers: this.buildHeaders(provider, credentials),
+      },
+      15_000
+    );
     if (!res.ok) {
       throw new Error(formatProviderHttpError('拉取模型失败', res.status, await res.text()));
     }
@@ -217,15 +232,20 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
 
   async compact(request: ProviderCompactionRequest): Promise<ProviderCompactionResult> {
     const base = normalizeBaseUrl(request.provider.baseUrl, DEFAULT_OPENAI_BASE);
-    const res = await this.fetchImpl(`${base}/responses/compact`, {
-      method: 'POST',
-      headers: this.buildHeaders(request.provider, request.credentials),
-      signal: request.signal,
-      body: JSON.stringify({
-        model: request.model.id,
-        input: buildResponsesInput(request.items),
-      }),
-    });
+    const res = await fetchWithTimeout(
+      this.fetchImpl,
+      `${base}/responses/compact`,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(request.provider, request.credentials),
+        signal: request.signal,
+        body: JSON.stringify({
+          model: request.model.id,
+          input: buildResponsesInput(request.items),
+        }),
+      },
+      60_000
+    );
 
     if (!res.ok) {
       throw new Error(`Compaction failed (HTTP ${res.status}): ${await res.text()}`);
@@ -236,9 +256,13 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
       usage?: { input_tokens?: number; output_tokens?: number };
     };
     const compactionItem = data.output?.find((o) => o.type === 'compaction');
+    const compactionText = typeof compactionItem?.text === 'string' ? compactionItem.text.trim() : '';
+    if (!compactionItem || (!compactionItem.encrypted_content && !compactionText)) {
+      throw new Error('OpenAI Responses compact endpoint did not return a valid compaction item');
+    }
     return {
-      summaryText: compactionItem?.text ?? '已通过 OpenAI Responses 原生压缩接口精简上下文。',
-      encryptedContent: compactionItem?.encrypted_content,
+      summaryText: compactionText || '已通过 OpenAI Responses 原生压缩接口精简上下文。',
+      encryptedContent: compactionItem.encrypted_content,
       tokensBefore: data.usage?.input_tokens ?? 0,
       tokensAfter: data.usage?.output_tokens ?? 0,
     };
@@ -278,12 +302,17 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
       }
     }
 
-    const res = await this.fetchImpl(`${base}/responses`, {
-      method: 'POST',
-      headers: this.buildHeaders(provider, credentials),
-      signal,
-      body: JSON.stringify(payload),
-    });
+    const res = await fetchWithConnectTimeout(
+      this.fetchImpl,
+      `${base}/responses`,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(provider, credentials),
+        signal,
+        body: JSON.stringify(payload),
+      },
+      30_000
+    );
 
     if (!res.ok) {
       const errText = await res.text();
@@ -307,9 +336,13 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
       timestamp: new Date().toISOString(),
     };
 
-    const itemMap = new Map<string, { localId: string; startedAt: number; callId?: string }>();
+    const itemMap = new Map<
+      string,
+      { localId: string; startedAt: number; callId?: string; reasoningText?: string }
+    >();
     let activeMessageId: string | null = null;
     let activeReasoningId: string | null = null;
+    let activeReasoningRemoteId: string | null = null;
 
     for await (const frame of parseSseStream(res.body, signal)) {
       if (frame.data === '[DONE]') break;
@@ -331,7 +364,8 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         if (itemType === 'reasoning') {
           const localId = `${turnId}_reasoning_${remoteId}`;
           activeReasoningId = localId;
-          itemMap.set(remoteId, { localId, startedAt: Date.now() });
+          activeReasoningRemoteId = remoteId;
+          itemMap.set(remoteId, { localId, startedAt: Date.now(), reasoningText: '' });
           yield {
             type: 'item.added',
             runId,
@@ -388,18 +422,61 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         evType === 'response.reasoning.delta'
       ) {
         const remoteId = String(ev.item_id ?? '');
-        const itemId = itemMap.get(remoteId)?.localId ?? activeReasoningId ?? `${turnId}_reasoning_default`;
-        const delta = String(ev.delta ?? '');
-        if (delta) {
-          yield { type: 'reasoning.delta', runId, itemId, delta };
+        let mapped = remoteId ? itemMap.get(remoteId) : undefined;
+        if (!mapped && activeReasoningRemoteId) {
+          mapped = itemMap.get(activeReasoningRemoteId);
         }
+        const delta = String(ev.delta ?? '');
+        if (!delta) continue;
+        if (!mapped) {
+          const fallbackRemote = remoteId || 'default_reasoning';
+          const localId = `${turnId}_reasoning_${fallbackRemote}`;
+          mapped = { localId, startedAt: Date.now(), reasoningText: '' };
+          itemMap.set(fallbackRemote, mapped);
+          activeReasoningId = localId;
+          activeReasoningRemoteId = fallbackRemote;
+          yield {
+            type: 'item.added',
+            runId,
+            item: {
+              id: localId,
+              conversationId,
+              turnId,
+              createdAt: new Date().toISOString(),
+              type: 'reasoning',
+              text: '',
+              status: 'streaming',
+            },
+          };
+        }
+        mapped.reasoningText = (mapped.reasoningText ?? '') + delta;
+        yield { type: 'reasoning.delta', runId, itemId: mapped.localId, delta };
       } else if (evType === 'response.output_text.delta' || evType === 'response.text.delta') {
         const remoteId = String(ev.item_id ?? '');
-        const itemId = itemMap.get(remoteId)?.localId ?? activeMessageId ?? `${turnId}_msg_default`;
         const delta = String(ev.delta ?? '');
-        if (delta) {
-          yield { type: 'text.delta', runId, itemId, delta };
+        if (!delta) continue;
+        let itemId: string | null = itemMap.get(remoteId)?.localId ?? activeMessageId;
+        if (!itemId) {
+          const fallbackRemote = remoteId || 'default_msg';
+          itemId = `${turnId}_msg_${fallbackRemote}`;
+          activeMessageId = itemId;
+          itemMap.set(fallbackRemote, { localId: itemId, startedAt: Date.now() });
+          yield {
+            type: 'item.added',
+            runId,
+            item: {
+              id: itemId,
+              conversationId,
+              turnId,
+              createdAt: new Date().toISOString(),
+              type: 'assistant_message',
+              text: '',
+              status: 'streaming',
+              modelId: model.id,
+            },
+          };
         }
+        yield { type: 'text.delta', runId, itemId, delta };
       } else if (evType === 'response.function_call_arguments.delta') {
         const remoteId = String(ev.item_id ?? '');
         const mapped = itemMap.get(remoteId);
@@ -419,8 +496,15 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         const mapped = itemMap.get(remoteId);
         if (item.type === 'reasoning' && mapped) {
           const encrypted = typeof item.encrypted_content === 'string' ? item.encrypted_content : undefined;
+          const summaryFromDone = Array.isArray(item.summary)
+            ? (item.summary as Array<{ text?: string } | string>)
+                .map((s) => (typeof s === 'string' ? s : String(s?.text ?? '')))
+                .filter(Boolean)
+                .join('\n')
+            : '';
+          const preservedText = mapped.reasoningText || summaryFromDone;
           if (encrypted) {
-            // Re-emit completed item metadata with opaque encrypted_content for ZDR multi-turn persistence
+            // Re-emit completed item metadata with opaque encrypted_content AND preserved summary text
             yield {
               type: 'item.added',
               runId,
@@ -430,7 +514,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
                 turnId,
                 createdAt: new Date().toISOString(),
                 type: 'reasoning',
-                text: '',
+                text: preservedText,
                 status: 'completed',
                 durationMs: Date.now() - mapped.startedAt,
                 providerOpaque: {

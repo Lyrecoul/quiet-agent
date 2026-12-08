@@ -1,5 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import type { ToolResultImage } from '../protocol/items.js';
+import { parseSseStream } from '../providers/sse.js';
+import { createLinkedAbortController, fetchWithTimeout } from '../shared/http.js';
 import {
   buildMcpNamespacedToolName,
   DEFAULT_MCP_TIMEOUT_MS,
@@ -64,28 +67,7 @@ export interface McpClientOptions {
 
 const MAX_TOOL_OUTPUT_CHARS = 32_000;
 const MAX_PAGINATION_PAGES = 20;
-
-function extractSsePayloads(rawText: string): Array<{ event: string; data: string }> {
-  const blocks = rawText.replace(/\r\n/g, '\n').split(/\n\n+/);
-  const events: Array<{ event: string; data: string }> = [];
-  for (const block of blocks) {
-    if (!block.trim()) continue;
-    let eventName = 'message';
-    const dataLines: string[] = [];
-    for (const line of block.split('\n')) {
-      if (line.startsWith(':')) continue;
-      if (line.startsWith('event:')) {
-        eventName = line.slice(6).trim() || 'message';
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-    if (dataLines.length > 0) {
-      events.push({ event: eventName, data: dataLines.join('\n') });
-    }
-  }
-  return events;
-}
+const MAX_STDIO_BUFFER_CHARS = 8 * 1024 * 1024;
 
 function formatMcpContentResult(rawResult: unknown): McpToolCallOutput {
   if (!rawResult || typeof rawResult !== 'object') {
@@ -167,6 +149,8 @@ export class McpClientSession {
   // stdio state
   private child: ChildProcess | null = null;
   private stdoutBuf = '';
+  private stdoutDecoder = new StringDecoder('utf-8');
+  private stderrDecoder = new StringDecoder('utf-8');
 
   // HTTP / SSE state
   private sessionId: string | null = null;
@@ -250,27 +234,49 @@ export class McpClientSession {
       ...this.resolvedSecretEnv,
     };
 
+    const isPosix = process.platform !== 'win32';
     const child = spawn(command, args, {
       cwd: this.config.cwd?.trim() || undefined,
       env: mergedEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
+      detached: isPosix,
     });
     this.child = child;
+    this.stdoutBuf = '';
+    this.stdoutDecoder = new StringDecoder('utf-8');
+    this.stderrDecoder = new StringDecoder('utf-8');
+
+    // Prevent uncaught EPIPE crashes when child exits before stdin write finishes
+    child.stdin?.on('error', () => {
+      // Handled via write callback / child close
+    });
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      this.stdoutBuf += chunk.toString('utf-8');
-      let nlIdx = this.stdoutBuf.indexOf('\n');
-      while (nlIdx !== -1) {
-        const line = this.stdoutBuf.slice(0, nlIdx);
-        this.stdoutBuf = this.stdoutBuf.slice(nlIdx + 1);
+      this.stdoutBuf += this.stdoutDecoder.write(chunk);
+      if (this.stdoutBuf.length > MAX_STDIO_BUFFER_CHARS) {
+        const msg = `MCP stdio stdout 缓冲区超过上限 (${MAX_STDIO_BUFFER_CHARS} chars)`;
+        this.stdoutBuf = '';
+        this.log(msg);
+        this.rejectAllPending(msg);
+        void this.close();
+        return;
+      }
+      let offset = 0;
+      while (offset < this.stdoutBuf.length) {
+        const nlIdx = this.stdoutBuf.indexOf('\n', offset);
+        if (nlIdx === -1) break;
+        const line = this.stdoutBuf.slice(offset, nlIdx);
+        offset = nlIdx + 1;
         this.handleIncomingJsonRpc(line);
-        nlIdx = this.stdoutBuf.indexOf('\n');
+      }
+      if (offset > 0) {
+        this.stdoutBuf = this.stdoutBuf.slice(offset);
       }
     });
 
     child.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf-8');
+      const text = this.stderrDecoder.write(chunk);
       for (const line of text.split(/\r?\n/)) {
         if (line.trim()) this.log(`[stderr] ${line}`);
       }
@@ -306,60 +312,46 @@ export class McpClientSession {
     const controller = new AbortController();
     this.sseAbort = controller;
 
-    const connectTimer = setTimeout(() => controller.abort(), this.getTimeoutMs());
-    let res: Response;
-    try {
-      res = await this.fetchImpl(baseUrl.toString(), {
+    const res = await fetchWithTimeout(
+      this.fetchImpl,
+      baseUrl.toString(),
+      {
         method: 'GET',
         headers: this.buildHttpHeaders({ Accept: 'text/event-stream' }),
         signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(connectTimer);
-    }
+      },
+      this.getTimeoutMs()
+    );
 
     if (!res.ok || !res.body) {
       throw new Error(`SSE 连接失败（HTTP ${res.status}）`);
     }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
 
     await new Promise<void>((resolveEndpoint, rejectEndpoint) => {
       let endpointResolved = false;
       const endpointTimer = setTimeout(() => {
         if (!endpointResolved) {
           endpointResolved = true;
+          controller.abort();
           rejectEndpoint(new Error('等待 SSE endpoint 事件超时'));
         }
       }, this.getTimeoutMs());
 
       const pump = async () => {
         try {
-          while (!this.closed) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const normalized = buffer.replace(/\r\n/g, '\n');
-            const sepIdx = normalized.lastIndexOf('\n\n');
-            if (sepIdx === -1) continue;
-
-            const ready = normalized.slice(0, sepIdx);
-            buffer = normalized.slice(sepIdx + 2);
-
-            for (const ev of extractSsePayloads(ready)) {
-              if (ev.event === 'endpoint') {
-                const resolved = new URL(ev.data.trim(), baseUrl).toString();
-                this.ssePostUrl = resolved;
-                if (!endpointResolved) {
-                  endpointResolved = true;
-                  clearTimeout(endpointTimer);
-                  resolveEndpoint();
-                }
-              } else if (ev.event === 'message') {
-                this.handleIncomingJsonRpc(ev.data);
+          for await (const ev of parseSseStream(res.body, controller.signal)) {
+            if (this.closed) break;
+            const eventName = ev.event || 'message';
+            if (eventName === 'endpoint') {
+              const resolved = new URL(ev.data.trim(), baseUrl).toString();
+              this.ssePostUrl = resolved;
+              if (!endpointResolved) {
+                endpointResolved = true;
+                clearTimeout(endpointTimer);
+                resolveEndpoint();
               }
+            } else if (eventName === 'message') {
+              this.handleIncomingJsonRpc(ev.data);
             }
           }
           if (!endpointResolved) {
@@ -410,10 +402,15 @@ export class McpClientSession {
       if (!this.child?.stdin || this.child.stdin.destroyed) {
         throw new Error('MCP stdio 进程管道不可用');
       }
+      if (signal?.aborted) {
+        throw new Error(`MCP 请求 ${method} 已取消`);
+      }
       return new Promise<unknown>((resolvePromise, rejectPromise) => {
         const timer = setTimeout(() => {
-          this.pending.delete(id);
-          rejectPromise(new Error(`MCP 请求 ${method} 超时`));
+          if (this.pending.delete(id)) {
+            signal?.removeEventListener('abort', onAbort);
+            rejectPromise(new Error(`MCP 请求 ${method} 超时`));
+          }
         }, this.getTimeoutMs());
 
         const onAbort = () => {
@@ -450,16 +447,30 @@ export class McpClientSession {
       if (!this.ssePostUrl) {
         throw new Error('SSE endpoint 尚未就绪');
       }
+      if (signal?.aborted) {
+        throw new Error(`MCP SSE 请求 ${method} 已取消`);
+      }
       const postUrl = this.ssePostUrl;
       return new Promise<unknown>((resolvePromise, rejectPromise) => {
+        const linked = createLinkedAbortController(signal, this.getTimeoutMs());
+
+        const cleanupEntry = () => {
+          linked.cleanup();
+          signal?.removeEventListener('abort', onAbort);
+        };
+
         const timer = setTimeout(() => {
-          this.pending.delete(id);
-          rejectPromise(new Error(`MCP SSE 请求 ${method} 超时`));
+          if (this.pending.delete(id)) {
+            cleanupEntry();
+            linked.controller.abort();
+            rejectPromise(new Error(`MCP SSE 请求 ${method} 超时`));
+          }
         }, this.getTimeoutMs());
 
         const onAbort = () => {
           if (this.pending.delete(id)) {
             clearTimeout(timer);
+            cleanupEntry();
             rejectPromise(new Error(`MCP SSE 请求 ${method} 已取消`));
           }
         };
@@ -467,11 +478,11 @@ export class McpClientSession {
 
         this.pending.set(id, {
           resolve: (val) => {
-            signal?.removeEventListener('abort', onAbort);
+            cleanupEntry();
             resolvePromise(val);
           },
           reject: (err) => {
-            signal?.removeEventListener('abort', onAbort);
+            cleanupEntry();
             rejectPromise(err);
           },
           timer,
@@ -481,14 +492,14 @@ export class McpClientSession {
           method: 'POST',
           headers: this.buildHttpHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(payload),
-          signal,
+          signal: linked.signal,
         })
           .then(async (res) => {
             if (!res.ok) {
               const errText = await res.text().catch(() => '');
               if (this.pending.delete(id)) {
                 clearTimeout(timer);
-                signal?.removeEventListener('abort', onAbort);
+                cleanupEntry();
                 rejectPromise(
                   new Error(`MCP SSE POST 失败（HTTP ${res.status}）${errText ? `: ${errText.slice(0, 160)}` : ''}`)
                 );
@@ -506,7 +517,7 @@ export class McpClientSession {
           .catch((err) => {
             if (this.pending.delete(id)) {
               clearTimeout(timer);
-              signal?.removeEventListener('abort', onAbort);
+              cleanupEntry();
               rejectPromise(err instanceof Error ? err : new Error(String(err)));
             }
           });
@@ -519,10 +530,7 @@ export class McpClientSession {
       throw new Error('Streamable HTTP 传输缺少服务器地址（url）');
     }
 
-    const reqAbort = new AbortController();
-    const timer = setTimeout(() => reqAbort.abort(), this.getTimeoutMs());
-    const onParentAbort = () => reqAbort.abort();
-    signal?.addEventListener('abort', onParentAbort, { once: true });
+    const linked = createLinkedAbortController(signal, this.getTimeoutMs());
 
     try {
       const res = await this.fetchImpl(rawUrl, {
@@ -532,7 +540,7 @@ export class McpClientSession {
           Accept: 'application/json, text/event-stream',
         }),
         body: JSON.stringify(payload),
-        signal: reqAbort.signal,
+        signal: linked.signal,
       });
 
       const sid = res.headers.get('mcp-session-id') ?? res.headers.get('Mcp-Session-Id');
@@ -548,36 +556,37 @@ export class McpClientSession {
       }
 
       const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-      const rawText = await res.text();
-
       if (contentType.includes('text/event-stream')) {
-        const events = extractSsePayloads(rawText);
-        for (const ev of events) {
+        for await (const frame of parseSseStream(res.body, linked.signal)) {
+          let msg: JsonRpcResponse;
           try {
-            const msg = JSON.parse(ev.data) as JsonRpcResponse;
-            if (msg.id === id) {
-              if (msg.error) {
-                throw new Error(`MCP 错误 (${msg.error.code}): ${msg.error.message}`);
-              }
-              return msg.result;
+            msg = JSON.parse(frame.data) as JsonRpcResponse;
+          } catch {
+            continue;
+          }
+          if (msg.id === id) {
+            if (msg.error) {
+              throw new Error(`MCP 错误 (${msg.error.code}): ${msg.error.message}`);
             }
-          } catch (innerErr) {
-            if (innerErr instanceof Error && innerErr.message.startsWith('MCP 错误')) {
-              throw innerErr;
-            }
+            return msg.result;
           }
         }
         throw new Error(`MCP Streamable HTTP 响应中未找到请求 #${id} 的结果`);
       }
 
-      const parsed = JSON.parse(rawText) as JsonRpcResponse;
+      const rawText = await res.text();
+      let parsed: JsonRpcResponse;
+      try {
+        parsed = JSON.parse(rawText) as JsonRpcResponse;
+      } catch {
+        throw new Error(`MCP HTTP 返回非 JSON 响应：${rawText.slice(0, 160)}`);
+      }
       if (parsed.error) {
         throw new Error(`MCP 错误 (${parsed.error.code}): ${parsed.error.message}`);
       }
       return parsed.result;
     } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onParentAbort);
+      linked.cleanup();
     }
   }
 
@@ -601,14 +610,19 @@ export class McpClientSession {
     if (!targetUrl) return;
 
     try {
-      await this.fetchImpl(targetUrl, {
-        method: 'POST',
-        headers: this.buildHttpHeaders({
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-        }),
-        body: JSON.stringify(payload),
-      });
+      await fetchWithTimeout(
+        this.fetchImpl,
+        targetUrl,
+        {
+          method: 'POST',
+          headers: this.buildHttpHeaders({
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+          }),
+          body: JSON.stringify(payload),
+        },
+        5_000
+      );
     } catch {
       // Notifications are best-effort
     }
@@ -717,10 +731,15 @@ export class McpClientSession {
 
     if (this.config.transport === 'streamable-http' && this.sessionId && this.config.url) {
       try {
-        await this.fetchImpl(this.config.url, {
-          method: 'DELETE',
-          headers: this.buildHttpHeaders(),
-        });
+        await fetchWithTimeout(
+          this.fetchImpl,
+          this.config.url,
+          {
+            method: 'DELETE',
+            headers: this.buildHttpHeaders(),
+          },
+          3_000
+        );
       } catch {
         // Ignore session cleanup errors
       }
@@ -730,20 +749,30 @@ export class McpClientSession {
     if (this.child) {
       const proc = this.child;
       this.child = null;
-      try {
-        proc.kill('SIGTERM');
-        setTimeout(() => {
-          if (!proc.killed) {
-            try {
-              proc.kill('SIGKILL');
-            } catch {
-              // already exited
-            }
+      const isPosix = process.platform !== 'win32';
+      const sendSignal = (sig: NodeJS.Signals) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) return;
+        try {
+          if (isPosix && proc.pid) {
+            process.kill(-proc.pid, sig);
+            return;
           }
-        }, 1_500).unref?.();
-      } catch {
-        // already exited
-      }
+        } catch {
+          // fallback to direct kill
+        }
+        try {
+          proc.kill(sig);
+        } catch {
+          // already exited
+        }
+      };
+
+      sendSignal('SIGTERM');
+      setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          sendSignal('SIGKILL');
+        }
+      }, 1_500).unref?.();
     }
   }
 }

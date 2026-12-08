@@ -98,19 +98,19 @@ export function Sidebar() {
   });
 
   useEffect(() => {
-    if (creatingFolder) {
-      requestAnimationFrame(() => newFolderInputRef.current?.focus());
-    }
+    if (!creatingFolder) return;
+    const raf = requestAnimationFrame(() => newFolderInputRef.current?.focus());
+    return () => cancelAnimationFrame(raf);
   }, [creatingFolder]);
 
   useEffect(() => {
-    if (sidebarRenameTarget) {
-      setRenameDraft(sidebarRenameTarget.initialValue);
-      requestAnimationFrame(() => {
-        renameInputRef.current?.focus();
-        renameInputRef.current?.select();
-      });
-    }
+    if (!sidebarRenameTarget) return;
+    setRenameDraft(sidebarRenameTarget.initialValue);
+    const raf = requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(raf);
   }, [sidebarRenameTarget]);
 
   useEffect(() => {
@@ -153,6 +153,8 @@ export function Sidebar() {
   ) => {
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
     hoverTimerRef.current = setTimeout(() => {
+      hoverTimerRef.current = null;
+      if (!el.isConnected) return;
       const rect = el.getBoundingClientRect();
       const top = Math.min(Math.max(12, rect.top - 10), window.innerHeight - 132);
       setHoverCard({
@@ -201,10 +203,8 @@ export function Sidebar() {
     setFilterMode((cur) => (cur === 'all' ? 'pinned' : cur === 'pinned' ? 'working' : 'all'));
   };
 
-  // Ordered visible conversation IDs across expanded folders (for Shift+Click range selection & Select All)
-  const visibleOrderedConvIds = useMemo(() => {
-    const ids: string[] = [];
-    for (const proj of projects) {
+  const groupedVisibleConversations = useMemo(() => {
+    return projects.map((proj) => {
       const projConvs = conversations
         .filter((c) => c.projectId === proj.id && !c.archived)
         .filter((c) => {
@@ -217,10 +217,18 @@ export function Sidebar() {
           if (pinDiff !== 0) return pinDiff;
           return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
         });
+      return { proj, projConvs };
+    });
+  }, [projects, conversations, filterMode, runningConvId]);
+
+  // Ordered visible conversation IDs across expanded folders (for Shift+Click range selection & Select All)
+  const visibleOrderedConvIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const { projConvs } of groupedVisibleConversations) {
       for (const c of projConvs) ids.push(c.id);
     }
     return ids;
-  }, [projects, conversations, filterMode, runningConvId]);
+  }, [groupedVisibleConversations]);
 
   const selectedSet = useMemo(() => new Set(selectedConvIds), [selectedConvIds]);
 
@@ -493,21 +501,7 @@ export function Sidebar() {
         ref={projectListRef}
         onScroll={clearHoverCard}
       >
-        {projects.map((proj) => {
-          const allProjConvs = conversations
-            .filter((c) => c.projectId === proj.id && !c.archived)
-            .sort((a, b) => {
-              const pinDiff = Number(b.pinned) - Number(a.pinned);
-              if (pinDiff !== 0) return pinDiff;
-              return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-            });
-
-          const projConvs = allProjConvs.filter((c) => {
-            if (filterMode === 'pinned') return c.pinned;
-            if (filterMode === 'working') return c.id === runningConvId;
-            return true;
-          });
-
+        {groupedVisibleConversations.map(({ proj, projConvs }) => {
           if (filterMode !== 'all' && projConvs.length === 0) return null;
 
           const isCollapsed = Boolean(collapsedProjects[proj.id]);

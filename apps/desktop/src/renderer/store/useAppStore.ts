@@ -178,10 +178,22 @@ function reconcileModelSelection(
 
 const browserFixture = new FixtureProviderAdapter();
 let activeBrowserAbort: AbortController | null = null;
-let activeStreamConvId: string | null = null;
-let activeStreamTurnId: string | null = null;
+const activeRunMeta = new Map<string, { convId: string; turnId: string }>();
+const terminatedRunIds = new Set<string>();
+let pendingStartRun: { convId: string; tempTurnId: string } | null = null;
+let isStartingRun = false;
+let hydrateInFlight: Promise<void> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let canvasBgSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function markRunTerminated(runId: string): void {
+  activeRunMeta.delete(runId);
+  terminatedRunIds.add(runId);
+  if (terminatedRunIds.size > 64) {
+    const oldest = terminatedRunIds.values().next().value;
+    if (oldest !== undefined) terminatedRunIds.delete(oldest);
+  }
+}
 
 function createCanvasBackgroundBlobUrl(asset: CanvasBackgroundAsset | null | undefined): string | null {
   if (!asset || !asset.bytes || asset.bytes.byteLength === 0) return null;
@@ -483,133 +495,146 @@ export const useAppStore = create<AppState>((set, get) => ({
   hydrateFromDesktop: async () => {
     const bridge = window.quietAgent;
     if (!bridge) return;
-    try {
-      const [
-        settings,
-        providers,
-        searchProviders,
-        remoteModels,
-        presetsPayload,
-        projects,
-        conversations,
-        sandboxCaps,
-        skills,
-        mcpServers,
-      ] = await Promise.all([
-        bridge.getSettings?.(),
-        bridge.listProviders?.(),
-        bridge.listSearchProviders?.(),
-        bridge.listModels?.(),
-        bridge.listModelsDevPresets?.(),
-        bridge.listProjects?.(),
-        bridge.listConversations?.(),
-        bridge.getSandboxCapabilities?.(),
-        bridge.listSkills?.(get().activeProjectId),
-        bridge.listMcpServers?.(),
-      ]);
-      set((s) => {
-        const baseModels = remoteModels && remoteModels.length > 0 ? remoteModels : s.models;
-        const validModel =
-          settings?.activeModelId && baseModels.some((m) => m.id === settings.activeModelId)
-            ? settings.activeModelId
-            : (baseModels.find((m) => m.enabled !== false)?.id ?? s.settings.activeModelId);
-        const resolvedModel = baseModels.find((m) => m.id === validModel) ?? baseModels[0]!;
-        const mergedSettings: UserSettings = settings
-          ? {
-              ...s.settings,
-              ...settings,
-              sandbox: {
-                ...DEFAULT_SANDBOX_POLICY,
-                ...(settings.sandbox ?? {}),
-              },
-              decisionModel: {
-                ...DEFAULT_DECISION_MODEL_CONFIG,
-                ...(settings.decisionModel ?? {}),
-              },
-              approvalRules: Array.isArray(settings.approvalRules)
-                ? settings.approvalRules
-                : s.settings.approvalRules,
-              linkOpenPolicy: settings.linkOpenPolicy ?? s.settings.linkOpenPolicy,
-              trustedLinkDomains: Array.isArray(settings.trustedLinkDomains)
-                ? settings.trustedLinkDomains
-                : s.settings.trustedLinkDomains,
-              webSearch: {
-                ...DEFAULT_WEB_SEARCH_SETTINGS,
-                ...(settings.webSearch ?? {}),
-                commonOptions: {
-                  ...DEFAULT_SEARCH_COMMON_OPTIONS,
-                  ...(settings.webSearch?.commonOptions ?? {}),
-                },
-              },
-              titleGeneration: {
-                ...DEFAULT_TITLE_GENERATION_CONFIG,
-                ...(settings.titleGeneration ?? {}),
-              },
-              systemPrompts: normalizeSystemPromptSettings(settings.systemPrompts),
-              canvasBackground: normalizeCanvasBackgroundSettings(settings.canvasBackground),
-              activeModelId: validModel,
-              activeThinkingEffort:
-                settings.activeThinkingEffort !== undefined
-                  ? settings.activeThinkingEffort
-                  : resolvedModel.defaultEffort,
-            }
-          : s.settings;
-        const pinnedIds = mergedSettings.pinnedModelIds;
-        const effortMap = mergedSettings.modelEfforts ?? {};
-
-        const nextProjects = projects && projects.length > 0 ? projects : s.projects;
-        const nextConvs = conversations ?? s.conversations;
-        const nextActiveProjectId = nextProjects.some((p) => p.id === s.activeProjectId)
-          ? s.activeProjectId
-          : nextProjects[0]!.id;
-        return {
-          settings: mergedSettings,
-          sandboxCapabilities: sandboxCaps ?? s.sandboxCapabilities,
-          models: baseModels.map((m) => ({
-            ...m,
-            supportedEfforts:
-              m.supportedEfforts.length > 0 && !m.supportedEfforts.includes('auto')
-                ? (['auto', ...m.supportedEfforts] as ThinkingEffort[])
-                : m.supportedEfforts,
-            enabled: m.enabled !== false,
-            pinned: pinnedIds.includes(m.id),
-            defaultEffort: effortMap[m.id] !== undefined ? effortMap[m.id]! : m.defaultEffort,
-          })),
-          contextUsage: {
-            ...s.contextUsage,
-            modelContextWindow: resolvedModel.contextWindowTokens,
-          },
-          providers:
-            providers && providers.length > 0 ? providers.filter((p) => p.protocol !== 'fixture') : s.providers,
-          searchProviders:
-            searchProviders && searchProviders.length > 0 ? searchProviders : s.searchProviders,
-          skills: Array.isArray(skills) ? skills : s.skills,
-          mcpServers: Array.isArray(mcpServers) ? mcpServers : s.mcpServers,
-          modelsDevPresets:
-            presetsPayload?.presets && presetsPayload.presets.length > 0
-              ? presetsPayload.presets
-              : s.modelsDevPresets,
-          modelsDevFetchedAt: presetsPayload?.fetchedAt ?? s.modelsDevFetchedAt,
-          projects: nextProjects,
-          activeProjectId: nextActiveProjectId,
-          conversations: nextConvs,
-        };
-      });
-
-      // Load managed paper wallpaper asset asynchronously if configured
-      const bgCfg = get().settings.canvasBackground;
-      if (bgCfg?.imageFileName && bridge.getCanvasBackgroundAsset) {
-        const asset = await bridge.getCanvasBackgroundAsset();
-        if (asset) {
-          const nextUrl = createCanvasBackgroundBlobUrl(asset);
-          const prevUrl = get().canvasBackgroundObjectUrl;
-          set({ canvasBackgroundObjectUrl: nextUrl });
-          revokeObjectUrlSafe(prevUrl);
-        }
-      }
-    } catch {
-      // Keep seed state on any IPC error
+    if (hydrateInFlight) {
+      return hydrateInFlight;
     }
+    hydrateInFlight = (async () => {
+      try {
+        const [
+          settings,
+          providers,
+          searchProviders,
+          remoteModels,
+          presetsPayload,
+          projects,
+          conversations,
+          sandboxCaps,
+          skills,
+          mcpServers,
+        ] = await Promise.all([
+          bridge.getSettings?.(),
+          bridge.listProviders?.(),
+          bridge.listSearchProviders?.(),
+          bridge.listModels?.(),
+          bridge.listModelsDevPresets?.(),
+          bridge.listProjects?.(),
+          bridge.listConversations?.(),
+          bridge.getSandboxCapabilities?.(),
+          bridge.listSkills?.(get().activeProjectId),
+          bridge.listMcpServers?.(),
+        ]);
+        set((s) => {
+          const baseModels = remoteModels && remoteModels.length > 0 ? remoteModels : s.models;
+          const validModel =
+            settings?.activeModelId && baseModels.some((m) => m.id === settings.activeModelId)
+              ? settings.activeModelId
+              : (baseModels.find((m) => m.enabled !== false)?.id ?? s.settings.activeModelId);
+          const resolvedModel = baseModels.find((m) => m.id === validModel) ?? baseModels[0]!;
+          const mergedSettings: UserSettings = settings
+            ? {
+                ...s.settings,
+                ...settings,
+                sandbox: {
+                  ...DEFAULT_SANDBOX_POLICY,
+                  ...(settings.sandbox ?? {}),
+                },
+                decisionModel: {
+                  ...DEFAULT_DECISION_MODEL_CONFIG,
+                  ...(settings.decisionModel ?? {}),
+                },
+                approvalRules: Array.isArray(settings.approvalRules)
+                  ? settings.approvalRules
+                  : s.settings.approvalRules,
+                linkOpenPolicy: settings.linkOpenPolicy ?? s.settings.linkOpenPolicy,
+                trustedLinkDomains: Array.isArray(settings.trustedLinkDomains)
+                  ? settings.trustedLinkDomains
+                  : s.settings.trustedLinkDomains,
+                webSearch: {
+                  ...DEFAULT_WEB_SEARCH_SETTINGS,
+                  ...(settings.webSearch ?? {}),
+                  commonOptions: {
+                    ...DEFAULT_SEARCH_COMMON_OPTIONS,
+                    ...(settings.webSearch?.commonOptions ?? {}),
+                  },
+                },
+                titleGeneration: {
+                  ...DEFAULT_TITLE_GENERATION_CONFIG,
+                  ...(settings.titleGeneration ?? {}),
+                },
+                systemPrompts: normalizeSystemPromptSettings(settings.systemPrompts),
+                canvasBackground: normalizeCanvasBackgroundSettings(settings.canvasBackground),
+                activeModelId: validModel,
+                activeThinkingEffort:
+                  settings.activeThinkingEffort !== undefined
+                    ? settings.activeThinkingEffort
+                    : resolvedModel.defaultEffort,
+              }
+            : s.settings;
+          const pinnedIds = mergedSettings.pinnedModelIds;
+          const effortMap = mergedSettings.modelEfforts ?? {};
+
+          const nextProjects = projects && projects.length > 0 ? projects : s.projects;
+          const nextConvs = conversations ?? s.conversations;
+          const nextActiveProjectId = nextProjects.some((p) => p.id === s.activeProjectId)
+            ? s.activeProjectId
+            : nextProjects[0]!.id;
+          return {
+            settings: mergedSettings,
+            sandboxCapabilities: sandboxCaps ?? s.sandboxCapabilities,
+            models: baseModels.map((m) => ({
+              ...m,
+              supportedEfforts:
+                m.supportedEfforts.length > 0 && !m.supportedEfforts.includes('auto')
+                  ? (['auto', ...m.supportedEfforts] as ThinkingEffort[])
+                  : m.supportedEfforts,
+              enabled: m.enabled !== false,
+              pinned: pinnedIds.includes(m.id),
+              defaultEffort: effortMap[m.id] !== undefined ? effortMap[m.id]! : m.defaultEffort,
+            })),
+            contextUsage: {
+              ...s.contextUsage,
+              modelContextWindow: resolvedModel.contextWindowTokens,
+            },
+            providers:
+              providers && providers.length > 0 ? providers.filter((p) => p.protocol !== 'fixture') : s.providers,
+            searchProviders:
+              searchProviders && searchProviders.length > 0 ? searchProviders : s.searchProviders,
+            skills: Array.isArray(skills) ? skills : s.skills,
+            mcpServers: Array.isArray(mcpServers) ? mcpServers : s.mcpServers,
+            modelsDevPresets:
+              presetsPayload?.presets && presetsPayload.presets.length > 0
+                ? presetsPayload.presets
+                : s.modelsDevPresets,
+            modelsDevFetchedAt: presetsPayload?.fetchedAt ?? s.modelsDevFetchedAt,
+            projects: nextProjects,
+            activeProjectId: nextActiveProjectId,
+            conversations: nextConvs,
+          };
+        });
+
+        // Load managed paper wallpaper asset asynchronously if configured
+        const bgCfg = get().settings.canvasBackground;
+        if (bgCfg?.imageFileName && bridge.getCanvasBackgroundAsset) {
+          const asset = await bridge.getCanvasBackgroundAsset();
+          if (asset) {
+            const nextUrl = createCanvasBackgroundBlobUrl(asset);
+            let oldUrlToRevoke: string | null = null;
+            set((prev) => {
+              if (prev.canvasBackgroundObjectUrl && prev.canvasBackgroundObjectUrl !== nextUrl) {
+                oldUrlToRevoke = prev.canvasBackgroundObjectUrl;
+              }
+              return { canvasBackgroundObjectUrl: nextUrl };
+            });
+            revokeObjectUrlSafe(oldUrlToRevoke);
+          }
+        }
+      } catch {
+        // Keep seed state on any IPC error
+      } finally {
+        hydrateInFlight = null;
+      }
+    })();
+    return hydrateInFlight;
   },
 
   setTheme: (theme) => {
@@ -1102,13 +1127,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       void window.quietAgent
         .getConversationItems(convId)
         .then((items) => {
-          set((s) => ({
-            turnsByConv: {
-              ...s.turnsByConv,
-              [convId]: conversationItemsToTurns(items),
-            },
-            loadingConvId: s.loadingConvId === convId ? null : s.loadingConvId,
-          }));
+          set((s) => {
+            const existingTurns = s.turnsByConv[convId];
+            if (
+              (s.runningConvId === convId || pendingStartRun?.convId === convId) &&
+              existingTurns &&
+              existingTurns.some((t) => t.status === 'streaming')
+            ) {
+              return {
+                loadingConvId: s.loadingConvId === convId ? null : s.loadingConvId,
+              };
+            }
+            return {
+              turnsByConv: {
+                ...s.turnsByConv,
+                [convId]: conversationItemsToTurns(items),
+              },
+              loadingConvId: s.loadingConvId === convId ? null : s.loadingConvId,
+            };
+          });
         })
         .catch(() => {
           set((s) => ({
@@ -1341,15 +1378,26 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   archiveConversation: (convId) => {
+    const curState = get();
+    if (curState.runningConvId === convId) {
+      void get().stopGeneration();
+    }
     void window.quietAgent?.updateConversation?.(convId, { archived: true });
+    let nextActiveToLoad: string | null = null;
     set((s) => {
       const next = s.conversations.map((c) => (c.id === convId ? { ...c, archived: true } : c));
       const nextActive =
         s.activeConvId === convId
           ? (next.find((c) => c.projectId === s.activeProjectId && !c.archived)?.id ?? null)
           : s.activeConvId;
+      if (s.activeConvId === convId) {
+        nextActiveToLoad = nextActive;
+      }
       return { conversations: next, activeConvId: nextActive };
     });
+    if (nextActiveToLoad) {
+      get().selectConversation(nextActiveToLoad);
+    }
   },
 
   deleteConversation: (convId) => {
@@ -1364,6 +1412,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     if (curState.runningConvId && idSet.has(curState.runningConvId)) {
       void get().stopGeneration();
+    }
+    for (const [rId, meta] of activeRunMeta.entries()) {
+      if (idSet.has(meta.convId)) {
+        markRunTerminated(rId);
+      }
+    }
+    if (pendingStartRun && idSet.has(pendingStartRun.convId)) {
+      pendingStartRun = null;
     }
 
     for (const id of uniqueIds) {
@@ -1384,16 +1440,38 @@ export const useAppStore = create<AppState>((set, get) => ({
         delete nextGeneratingTitles[id];
       }
 
+      const nextArtifacts: Record<string, ArtifactDoc> = {};
+      const removedArtifactIds = new Set<string>();
+      for (const [artId, art] of Object.entries(s.artifacts)) {
+        if (art.conversationId && idSet.has(art.conversationId)) {
+          removedArtifactIds.add(artId);
+        } else {
+          nextArtifacts[artId] = art;
+        }
+      }
+      const nextOpenArtifacts = s.openArtifactIds.filter((id) => !removedArtifactIds.has(id));
+      const nextActiveArtifactId =
+        s.activeArtifactId && removedArtifactIds.has(s.activeArtifactId)
+          ? (nextOpenArtifacts[0] ?? null)
+          : s.activeArtifactId;
+
       nextActiveId = activeDeleted
         ? (nextConvs.find((c) => c.projectId === s.activeProjectId && !c.archived)?.id ?? null)
         : s.activeConvId;
 
+      const clearedRunning = Boolean(s.runningConvId && idSet.has(s.runningConvId));
       return {
         conversations: nextConvs,
         turnsByConv: nextTurnsByConv,
         sessionAllowRulesByConv: nextSessionRules,
         generatingTitleConvIds: nextGeneratingTitles,
+        artifacts: nextArtifacts,
+        openArtifactIds: nextOpenArtifacts,
+        activeArtifactId: nextActiveArtifactId,
+        artifactPaneOpen: nextOpenArtifacts.length > 0 ? s.artifactPaneOpen : false,
         activeConvId: nextActiveId,
+        runningId: clearedRunning ? null : s.runningId,
+        runningConvId: clearedRunning ? null : s.runningConvId,
         loadingConvId: s.loadingConvId && idSet.has(s.loadingConvId) ? null : s.loadingConvId,
         pendingApprovalConvId:
           s.pendingApprovalConvId && idSet.has(s.pendingApprovalConvId)
@@ -1712,52 +1790,119 @@ export const useAppStore = create<AppState>((set, get) => ({
       source: 'manual',
     };
 
+    let changedPatch: Partial<UserSettings> | null = null;
     if (window.quietAgent?.addManualModel) {
       const updated = await window.quietAgent.addManualModel(entry);
-      const pinnedIds = get().settings.pinnedModelIds;
-      set({ models: updated.map((m) => ({ ...m, pinned: pinnedIds.includes(m.id) })) });
+      set((s) => {
+        const { nextModels, nextSettings, activeContextWindow, changedActiveModel } =
+          reconcileModelSelection(updated, s.providers, s.settings, providerId);
+        if (changedActiveModel) {
+          changedPatch = {
+            activeModelId: nextSettings.activeModelId,
+            activeThinkingEffort: nextSettings.activeThinkingEffort,
+          };
+        }
+        return {
+          models: nextModels,
+          settings: nextSettings,
+          ...(activeContextWindow
+            ? { contextUsage: { ...s.contextUsage, modelContextWindow: activeContextWindow } }
+            : {}),
+        };
+      });
     } else {
-      set((s) => ({ models: [entry, ...s.models.filter((m) => !(m.providerId === providerId && m.id === cleanId))] }));
+      set((s) => {
+        const raw = [entry, ...s.models.filter((m) => !(m.providerId === providerId && m.id === cleanId))];
+        const { nextModels, nextSettings, activeContextWindow } = reconcileModelSelection(
+          raw,
+          s.providers,
+          s.settings,
+          providerId
+        );
+        return {
+          models: nextModels,
+          settings: nextSettings,
+          ...(activeContextWindow
+            ? { contextUsage: { ...s.contextUsage, modelContextWindow: activeContextWindow } }
+            : {}),
+        };
+      });
+    }
+    if (changedPatch) {
+      void window.quietAgent?.updateSettings?.(changedPatch);
     }
   },
 
   removeModel: async (providerId, modelId) => {
-    set((s) => ({
-      models: s.models.filter((m) => !(m.providerId === providerId && m.id === modelId)),
-    }));
+    let changedPatch: Partial<UserSettings> | null = null;
+    set((s) => {
+      const raw = s.models.filter((m) => !(m.providerId === providerId && m.id === modelId));
+      const { nextModels, nextSettings, activeContextWindow, changedActiveModel } =
+        reconcileModelSelection(raw, s.providers, s.settings);
+      if (changedActiveModel) {
+        changedPatch = {
+          activeModelId: nextSettings.activeModelId,
+          activeThinkingEffort: nextSettings.activeThinkingEffort,
+        };
+      }
+      return {
+        models: nextModels,
+        settings: nextSettings,
+        ...(activeContextWindow
+          ? { contextUsage: { ...s.contextUsage, modelContextWindow: activeContextWindow } }
+          : {}),
+      };
+    });
     if (window.quietAgent?.removeModel) {
       const updated = await window.quietAgent.removeModel(providerId, modelId);
-      const pinnedIds = get().settings.pinnedModelIds;
-      set({ models: updated.map((m) => ({ ...m, pinned: pinnedIds.includes(m.id) })) });
+      set((s) => {
+        const { nextModels, nextSettings, activeContextWindow, changedActiveModel } =
+          reconcileModelSelection(updated, s.providers, s.settings);
+        if (changedActiveModel) {
+          changedPatch = {
+            activeModelId: nextSettings.activeModelId,
+            activeThinkingEffort: nextSettings.activeThinkingEffort,
+          };
+        }
+        return {
+          models: nextModels,
+          settings: nextSettings,
+          ...(activeContextWindow
+            ? { contextUsage: { ...s.contextUsage, modelContextWindow: activeContextWindow } }
+            : {}),
+        };
+      });
+    }
+    if (changedPatch) {
+      void window.quietAgent?.updateSettings?.(changedPatch);
     }
   },
 
   applyModelsCatalogPayload: (payload) => {
+    let changedPatch: Partial<UserSettings> | null = null;
     set((s) => {
-      const pinnedIds = s.settings.pinnedModelIds;
-      const effortMap = s.settings.modelEfforts ?? {};
-      const nextModels = payload.models.map((m) => ({
-        ...m,
-        enabled: m.enabled !== false,
-        pinned: pinnedIds.includes(m.id),
-        defaultEffort: effortMap[m.id] !== undefined ? effortMap[m.id]! : m.defaultEffort,
-      }));
-      const hasCurrent = nextModels.some((m) => m.id === s.settings.activeModelId);
-      const fallback = nextModels.find((m) => m.enabled !== false) ?? nextModels[0];
+      const rawModels = payload.models.length > 0 ? payload.models : s.models;
+      const { nextModels, nextSettings, activeContextWindow, changedActiveModel } =
+        reconcileModelSelection(rawModels, s.providers, s.settings);
+      if (changedActiveModel) {
+        changedPatch = {
+          activeModelId: nextSettings.activeModelId,
+          activeThinkingEffort: nextSettings.activeThinkingEffort,
+        };
+      }
       return {
-        models: nextModels.length > 0 ? nextModels : s.models,
+        models: nextModels,
         modelsDevPresets: payload.presets.length > 0 ? payload.presets : s.modelsDevPresets,
         modelsDevFetchedAt: payload.fetchedAt ?? s.modelsDevFetchedAt,
-        settings:
-          !hasCurrent && fallback
-            ? {
-                ...s.settings,
-                activeModelId: fallback.id,
-                activeThinkingEffort: fallback.defaultEffort,
-              }
-            : s.settings,
+        settings: nextSettings,
+        ...(activeContextWindow
+          ? { contextUsage: { ...s.contextUsage, modelContextWindow: activeContextWindow } }
+          : {}),
       };
     });
+    if (changedPatch) {
+      void window.quietAgent?.updateSettings?.(changedPatch);
+    }
   },
 
   refreshModelsDevCatalog: async () => {
@@ -2208,6 +2353,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!window.quietAgent?.getContextUsage) return;
     try {
       const usage = await window.quietAgent.getContextUsage(targetConvId, targetModelId);
+      if (get().activeConvId !== targetConvId) return;
       set((prev) => ({
         contextUsage: {
           ...usage,
@@ -2412,17 +2558,31 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   handleRunEvent: (ev) => {
-    const convId = activeStreamConvId;
-    const turnId = activeStreamTurnId;
-    if (!convId || !turnId) return;
+    if (terminatedRunIds.has(ev.runId)) return;
+
+    let meta = activeRunMeta.get(ev.runId);
+    if (!meta && pendingStartRun) {
+      const evConvId = 'conversationId' in ev ? ev.conversationId : undefined;
+      if (!evConvId || evConvId === pendingStartRun.convId) {
+        meta = { convId: pendingStartRun.convId, turnId: pendingStartRun.tempTurnId };
+        activeRunMeta.set(ev.runId, meta);
+      }
+    }
+    if (!meta) return;
+
+    const { convId, turnId } = meta;
 
     const patchTurn = (updater: (t: ChatTurn) => ChatTurn) => {
-      set((s) => ({
-        turnsByConv: {
-          ...s.turnsByConv,
-          [convId]: (s.turnsByConv[convId] ?? []).map((t) => (t.id === turnId ? updater(t) : t)),
-        },
-      }));
+      set((s) => {
+        const list = s.turnsByConv[convId];
+        if (!list) return s;
+        return {
+          turnsByConv: {
+            ...s.turnsByConv,
+            [convId]: list.map((t) => (t.id === turnId ? updater(t) : t)),
+          },
+        };
+      });
     };
 
     switch (ev.type) {
@@ -2715,15 +2875,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         break;
       case 'text.delta':
         patchTurn((t) => {
-          const prevChunks = t.streamChunks ?? [];
-          let nextChunks: string[];
-          if (t.lastTextItemId && t.lastTextItemId !== ev.itemId && prevChunks.length > 0) {
-            const tail = prevChunks.slice(-2).join('');
-            const endsTwo = tail.endsWith('\n\n');
-            const endsOne = !endsTwo && tail.endsWith('\n');
+          const prevText = t.streamChunks && t.streamChunks.length > 0 ? t.streamChunks.join('') : '';
+          let sep = '';
+          if (t.lastTextItemId && t.lastTextItemId !== ev.itemId && prevText.length > 0) {
+            const endsTwo = prevText.endsWith('\n\n');
+            const endsOne = !endsTwo && prevText.endsWith('\n');
             const startsTwo = ev.delta.startsWith('\n\n');
             const startsOne = !startsTwo && ev.delta.startsWith('\n');
-            const sep =
+            sep =
               endsTwo || startsTwo
                 ? ''
                 : endsOne && startsOne
@@ -2731,36 +2890,39 @@ export const useAppStore = create<AppState>((set, get) => ({
                   : endsOne || startsOne
                     ? '\n'
                     : '\n\n';
-            nextChunks = sep ? [...prevChunks, sep, ev.delta] : [...prevChunks, ev.delta];
-          } else {
-            nextChunks = [...prevChunks, ev.delta];
           }
+          const nextText = prevText + sep + ev.delta;
           const steps = t.traceSteps ?? [];
           return {
             ...t,
             // Auto-collapse thinking timeline once prose starts appearing (DESIGN_SPEC Module 5)
             traceRunning: false,
             traceOpen: false,
-            traceSummary: summarizeTraceSteps(steps),
-            streamChunks: nextChunks,
+            traceSummary: t.traceRunning ? summarizeTraceSteps(steps) : t.traceSummary,
+            streamChunks: [nextText],
             lastTextItemId: ev.itemId,
           };
         });
         break;
       case 'usage.updated':
-        set((s) => ({
-          contextUsage: {
-            ...ev.usage,
-            attachmentsTokens: s.contextUsage.attachmentsTokens,
-          },
-        }));
+        if (get().activeConvId === convId) {
+          set((s) => ({
+            contextUsage: {
+              ...ev.usage,
+              attachmentsTokens: s.contextUsage.attachmentsTokens,
+            },
+          }));
+        }
         break;
       case 'context.compacted':
         set((s) => {
-          const nextUsage = {
-            ...ev.usage,
-            attachmentsTokens: s.contextUsage.attachmentsTokens,
-          };
+          const nextUsage =
+            s.activeConvId === convId
+              ? {
+                  ...ev.usage,
+                  attachmentsTokens: s.contextUsage.attachmentsTokens,
+                }
+              : s.contextUsage;
           if (!ev.items || ev.items.length === 0) {
             return { contextUsage: nextUsage };
           }
@@ -2788,6 +2950,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
         break;
       case 'run.completed':
+        markRunTerminated(ev.runId);
         patchTurn((t) => ({
           ...t,
           status: 'completed',
@@ -2798,22 +2961,30 @@ export const useAppStore = create<AppState>((set, get) => ({
               ? `${t.traceSummary ?? '已完成思考'} · 已达单轮工具上限`
               : t.traceSummary,
         }));
-        set({ runningId: null, runningConvId: null, pendingApprovalConvId: null });
-        activeStreamConvId = null;
-        activeStreamTurnId = null;
+        set((s) => ({
+          runningId: s.runningId === ev.runId ? null : s.runningId,
+          runningConvId: s.runningId === ev.runId ? null : s.runningConvId,
+          pendingApprovalConvId:
+            s.pendingApprovalConvId === convId ? null : s.pendingApprovalConvId,
+        }));
         break;
       case 'run.cancelled':
+        markRunTerminated(ev.runId);
         patchTurn((t) => ({
           ...t,
           status: 'cancelled',
           traceRunning: false,
           approvals: (t.approvals ?? []).filter((a) => a.phase !== 'evaluating'),
         }));
-        set({ runningId: null, runningConvId: null, pendingApprovalConvId: null });
-        activeStreamConvId = null;
-        activeStreamTurnId = null;
+        set((s) => ({
+          runningId: s.runningId === ev.runId ? null : s.runningId,
+          runningConvId: s.runningId === ev.runId ? null : s.runningConvId,
+          pendingApprovalConvId:
+            s.pendingApprovalConvId === convId ? null : s.pendingApprovalConvId,
+        }));
         break;
       case 'run.error':
+        markRunTerminated(ev.runId);
         patchTurn((t) => ({
           ...t,
           status: 'error',
@@ -2821,9 +2992,12 @@ export const useAppStore = create<AppState>((set, get) => ({
           errorMessage: ev.message,
           approvals: (t.approvals ?? []).filter((a) => a.phase !== 'evaluating'),
         }));
-        set({ runningId: null, runningConvId: null, pendingApprovalConvId: null });
-        activeStreamConvId = null;
-        activeStreamTurnId = null;
+        set((s) => ({
+          runningId: s.runningId === ev.runId ? null : s.runningId,
+          runningConvId: s.runningId === ev.runId ? null : s.runningConvId,
+          pendingApprovalConvId:
+            s.pendingApprovalConvId === convId ? null : s.pendingApprovalConvId,
+        }));
         break;
       default:
         break;
@@ -2834,7 +3008,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const s = get();
     const pendingAttachments = [...s.attachments];
     const rawPrompt = (overridePrompt ?? s.draft).trim();
-    if ((!rawPrompt && pendingAttachments.length === 0) || s.runningId) return;
+    if ((!rawPrompt && pendingAttachments.length === 0) || s.runningId || isStartingRun) return;
+    isStartingRun = true;
+
     const prompt = rawPrompt;
     const effectiveTitleSeed =
       prompt ||
@@ -2844,142 +3020,82 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     let convId = s.activeConvId;
     let newlyCreatedConv: Conversation | null = null;
-    if (!convId) {
-      const title = effectiveTitleSeed.slice(0, 18) + (effectiveTitleSeed.length > 18 ? '…' : '');
-      if (window.quietAgent?.createConversation) {
-        const created = await window.quietAgent.createConversation({
-          projectId: s.activeProjectId,
-          title,
-          titleSource: 'placeholder',
-        });
-        convId = created.id;
-        newlyCreatedConv = created;
-      } else {
-        convId = `conv_${Date.now()}`;
-        const now = new Date().toISOString();
-        newlyCreatedConv = {
-          id: convId,
-          projectId: s.activeProjectId,
-          title,
-          titleSource: 'placeholder',
-          pinned: false,
-          archived: false,
-          modelId: s.settings.activeModelId,
-          thinkingEffort: s.settings.activeThinkingEffort,
-          createdAt: now,
-          updatedAt: now,
-        };
+    try {
+      if (!convId) {
+        const title = effectiveTitleSeed.slice(0, 18) + (effectiveTitleSeed.length > 18 ? '…' : '');
+        if (window.quietAgent?.createConversation) {
+          const created = await window.quietAgent.createConversation({
+            projectId: s.activeProjectId,
+            title,
+            titleSource: 'placeholder',
+          });
+          convId = created.id;
+          newlyCreatedConv = created;
+        } else {
+          convId = `conv_${Date.now()}`;
+          const now = new Date().toISOString();
+          newlyCreatedConv = {
+            id: convId,
+            projectId: s.activeProjectId,
+            title,
+            titleSource: 'placeholder',
+            pinned: false,
+            archived: false,
+            modelId: s.settings.activeModelId,
+            thinkingEffort: s.settings.activeThinkingEffort,
+            createdAt: now,
+            updatedAt: now,
+          };
+        }
       }
-    }
 
-    const turnId = `turn_${Date.now()}`;
-    const newTurn: ChatTurn = {
-      id: turnId,
-      userText: prompt,
-      attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
-      timestamp: '刚刚',
-      traceRunning: true,
-      traceOpen: true,
-      traceSummary: '正在分析请求…',
-      traceSteps: [],
-      streamChunks: [],
-      waterfall: s.settings.outputMode === 'waterfall',
-      status: 'streaming',
-    };
-
-    activeStreamConvId = convId;
-    activeStreamTurnId = turnId;
-
-    set((prev) => ({
-      draft: '',
-      attachments: [],
-      contextUsage: {
-        ...prev.contextUsage,
-        attachmentsTokens: 0,
-      },
-      activeConvId: convId,
-      loadingConvId: null,
-      turnsByConv: {
-        ...prev.turnsByConv,
-        [convId]: [...(prev.turnsByConv[convId] ?? []), newTurn],
-      },
-      conversations: newlyCreatedConv
-        ? [newlyCreatedConv, ...prev.conversations]
-        : prev.conversations.map((c) =>
-            c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
-          ),
-    }));
-
-    if (window.quietAgent?.startRun) {
-      const res = await window.quietAgent.startRun({
-        conversationId: convId,
-        prompt,
-        attachmentIds: pendingAttachments.map((a) => a.id),
+      const tempTurnId = `turn_${Date.now()}`;
+      const newTurn: ChatTurn = {
+        id: tempTurnId,
+        userText: prompt,
         attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
-        modelId: s.settings.activeModelId,
-        thinkingEffort: s.settings.activeThinkingEffort,
-        permissionPreset: s.settings.permissionPreset,
-        agentMode: s.settings.activeAgentMode,
-        webSearchEnabled: s.settings.webSearch?.enabled ?? false,
-      });
-      // Align renderer turn ID with persisted backend turnId so rollback/regenerate matches accurately
-      activeStreamTurnId = res.turnId;
+        timestamp: '刚刚',
+        traceRunning: true,
+        traceOpen: true,
+        traceSummary: '正在分析请求…',
+        traceSteps: [],
+        streamChunks: [],
+        waterfall: s.settings.outputMode === 'waterfall',
+        status: 'streaming',
+      };
+
       set((prev) => ({
-        runningId: res.runId,
-        runningConvId: convId,
+        draft: '',
+        attachments: [],
+        contextUsage: {
+          ...prev.contextUsage,
+          attachmentsTokens: 0,
+        },
+        activeConvId: convId,
+        loadingConvId: null,
         turnsByConv: {
           ...prev.turnsByConv,
-          [convId]: (prev.turnsByConv[convId] ?? []).map((t) =>
-            t.id === turnId ? { ...t, id: res.turnId } : t
-          ),
+          [convId!]: [...(prev.turnsByConv[convId!] ?? []), newTurn],
         },
+        conversations: newlyCreatedConv
+          ? [newlyCreatedConv, ...prev.conversations]
+          : prev.conversations.map((c) =>
+              c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
+            ),
       }));
-      return;
-    }
 
-    // Browser preview fallback using @quiet-agent/core FixtureProviderAdapter
-    const controller = new AbortController();
-    activeBrowserAbort = controller;
-    set({ runningId: turnId, runningConvId: convId });
-    const model = s.models.find((m) => m.id === s.settings.activeModelId) ?? s.models[0]!;
-    try {
-      let browserCompleted = false;
-      for await (const ev of browserFixture.stream({
-        runId: turnId,
-        conversationId: convId,
-        turnId,
-        provider: {
-          id: 'fixture',
-          name: '本地回放夹具',
-          protocol: 'fixture',
-          authMode: 'none',
-          enabled: true,
-          hasStoredSecret: true,
-        },
-        model,
-        credentials: { mode: 'none' },
-        systemPrompt: 'You are Quiet Agent.',
-        items: [],
-        tools: MVP_WORKSPACE_TOOLS,
-        thinkingEffort: s.settings.activeThinkingEffort,
-        signal: controller.signal,
-      })) {
-        if (ev.type === 'run.completed') browserCompleted = true;
-        get().handleRunEvent(ev);
-      }
-      if (browserCompleted && !controller.signal.aborted) {
-        void get().generateConversationTitle(convId, { force: false, silent: true });
-      }
-    } catch {
-      get().handleRunEvent({ type: 'run.cancelled', runId: turnId, conversationId: convId });
+      await launchTurnRun(convId, tempTurnId, prompt, pendingAttachments, true);
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : '发送消息失败');
     } finally {
-      activeBrowserAbort = null;
+      isStartingRun = false;
+      if (pendingStartRun) pendingStartRun = null;
     }
   },
 
   regenerateTurn: async (convId, targetTurnId, overridePrompt) => {
     const s = get();
-    if (s.runningId) return;
+    if (s.runningId || isStartingRun) return;
     const convTurns = s.turnsByConv[convId] ?? [];
     const targetIdx = convTurns.findIndex((t) => t.id === targetTurnId);
     if (targetIdx === -1) return;
@@ -2988,98 +3104,45 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextPrompt = (overridePrompt ?? targetTurn.userText).trim();
     if (!nextPrompt && preservedAttachments.length === 0) return;
 
-    // Roll back persisted backend history before this turn (removing its old reply & any later turns)
-    if (window.quietAgent?.truncateConversationBeforeTurn) {
-      await window.quietAgent.truncateConversationBeforeTurn(convId, targetTurnId);
-    }
+    isStartingRun = true;
+    try {
+      // Roll back persisted backend history before this turn (removing its old reply & any later turns)
+      if (window.quietAgent?.truncateConversationBeforeTurn) {
+        await window.quietAgent.truncateConversationBeforeTurn(convId, targetTurnId);
+      }
 
-    const freshLocalId = `turn_${Date.now()}`;
-    const resetTurn: ChatTurn = {
-      id: freshLocalId,
-      userText: nextPrompt,
-      attachments: preservedAttachments.length > 0 ? preservedAttachments : undefined,
-      timestamp: '刚刚',
-      traceRunning: true,
-      traceOpen: true,
-      traceSummary: overridePrompt !== undefined ? '正在分析修改后的请求…' : '正在重新生成…',
-      traceSteps: [],
-      streamChunks: [],
-      waterfall: s.settings.outputMode === 'waterfall',
-      status: 'streaming',
-    };
-
-    activeStreamConvId = convId;
-    activeStreamTurnId = freshLocalId;
-
-    // Keep turns before targetIdx, replace targetIdx in-place, drop turns after targetIdx
-    set((prev) => ({
-      turnsByConv: {
-        ...prev.turnsByConv,
-        [convId]: [...convTurns.slice(0, targetIdx), resetTurn],
-      },
-      conversations: prev.conversations.map((c) =>
-        c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
-      ),
-    }));
-
-    if (window.quietAgent?.startRun) {
-      const res = await window.quietAgent.startRun({
-        conversationId: convId,
-        prompt: nextPrompt,
-        attachmentIds: preservedAttachments.map((a) => a.id),
+      const freshLocalId = `turn_${Date.now()}`;
+      const resetTurn: ChatTurn = {
+        id: freshLocalId,
+        userText: nextPrompt,
         attachments: preservedAttachments.length > 0 ? preservedAttachments : undefined,
-        modelId: s.settings.activeModelId,
-        thinkingEffort: s.settings.activeThinkingEffort,
-        permissionPreset: s.settings.permissionPreset,
-        agentMode: s.settings.activeAgentMode,
-        webSearchEnabled: s.settings.webSearch?.enabled ?? false,
-      });
-      activeStreamTurnId = res.turnId;
+        timestamp: '刚刚',
+        traceRunning: true,
+        traceOpen: true,
+        traceSummary: overridePrompt !== undefined ? '正在分析修改后的请求…' : '正在重新生成…',
+        traceSteps: [],
+        streamChunks: [],
+        waterfall: s.settings.outputMode === 'waterfall',
+        status: 'streaming',
+      };
+
+      // Keep turns before targetIdx, replace targetIdx in-place, drop turns after targetIdx
       set((prev) => ({
-        runningId: res.runId,
-        runningConvId: convId,
         turnsByConv: {
           ...prev.turnsByConv,
-          [convId]: (prev.turnsByConv[convId] ?? []).map((t) =>
-            t.id === freshLocalId ? { ...t, id: res.turnId } : t
-          ),
+          [convId]: [...convTurns.slice(0, targetIdx), resetTurn],
         },
+        conversations: prev.conversations.map((c) =>
+          c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
+        ),
       }));
-      return;
-    }
 
-    // Browser preview fallback
-    const controller = new AbortController();
-    activeBrowserAbort = controller;
-    set({ runningId: freshLocalId, runningConvId: convId });
-    const model = s.models.find((m) => m.id === s.settings.activeModelId) ?? s.models[0]!;
-    try {
-      for await (const ev of browserFixture.stream({
-        runId: freshLocalId,
-        conversationId: convId,
-        turnId: freshLocalId,
-        provider: {
-          id: 'fixture',
-          name: '本地回放夹具',
-          protocol: 'fixture',
-          authMode: 'none',
-          enabled: true,
-          hasStoredSecret: true,
-        },
-        model,
-        credentials: { mode: 'none' },
-        systemPrompt: 'You are Quiet Agent.',
-        items: [],
-        tools: MVP_WORKSPACE_TOOLS,
-        thinkingEffort: s.settings.activeThinkingEffort,
-        signal: controller.signal,
-      })) {
-        get().handleRunEvent(ev);
-      }
-    } catch {
-      get().handleRunEvent({ type: 'run.cancelled', runId: freshLocalId, conversationId: convId });
+      await launchTurnRun(convId, freshLocalId, nextPrompt, preservedAttachments, false);
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : '重新生成失败');
     } finally {
-      activeBrowserAbort = null;
+      isStartingRun = false;
+      if (pendingStartRun) pendingStartRun = null;
     }
   },
 
@@ -3097,3 +3160,123 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 }));
+
+async function launchTurnRun(
+  convId: string,
+  tempTurnId: string,
+  prompt: string,
+  attachments: AttachmentItem[],
+  allowAutoTitle: boolean
+): Promise<void> {
+  const s = useAppStore.getState();
+  pendingStartRun = { convId, tempTurnId };
+
+  if (window.quietAgent?.startRun) {
+    try {
+      const res = await window.quietAgent.startRun({
+        conversationId: convId,
+        prompt,
+        attachmentIds: attachments.map((a) => a.id),
+        attachments: attachments.length > 0 ? attachments : undefined,
+        modelId: s.settings.activeModelId,
+        thinkingEffort: s.settings.activeThinkingEffort,
+        permissionPreset: s.settings.permissionPreset,
+        agentMode: s.settings.activeAgentMode,
+        webSearchEnabled: s.settings.webSearch?.enabled ?? false,
+      });
+      pendingStartRun = null;
+
+      if (terminatedRunIds.has(res.runId)) {
+        // Fast `run.error` / `run.completed` / `run.cancelled` already arrived before IPC returned
+        useAppStore.setState((prev) => ({
+          turnsByConv: {
+            ...prev.turnsByConv,
+            [convId]: (prev.turnsByConv[convId] ?? []).map((t) =>
+              t.id === tempTurnId ? { ...t, id: res.turnId } : t
+            ),
+          },
+          ...(prev.runningId === res.runId ? { runningId: null, runningConvId: null } : {}),
+        }));
+        return;
+      }
+
+      activeRunMeta.set(res.runId, { convId, turnId: res.turnId });
+      useAppStore.setState((prev) => ({
+        runningId: res.runId,
+        runningConvId: convId,
+        turnsByConv: {
+          ...prev.turnsByConv,
+          [convId]: (prev.turnsByConv[convId] ?? []).map((t) =>
+            t.id === tempTurnId ? { ...t, id: res.turnId } : t
+          ),
+        },
+      }));
+      return;
+    } catch (err) {
+      pendingStartRun = null;
+      const msg = err instanceof Error ? err.message : '启动对话运行失败';
+      useAppStore.setState((prev) => ({
+        runningId: null,
+        runningConvId: null,
+        turnsByConv: {
+          ...prev.turnsByConv,
+          [convId]: (prev.turnsByConv[convId] ?? []).map((t) =>
+            t.id === tempTurnId
+              ? { ...t, status: 'error', traceRunning: false, errorMessage: msg }
+              : t
+          ),
+        },
+      }));
+      return;
+    }
+  }
+
+  // Browser preview fallback using @quiet-agent/core FixtureProviderAdapter
+  pendingStartRun = null;
+  const controller = new AbortController();
+  activeBrowserAbort = controller;
+  activeRunMeta.set(tempTurnId, { convId, turnId: tempTurnId });
+  useAppStore.setState({ runningId: tempTurnId, runningConvId: convId });
+  const model = s.models.find((m) => m.id === s.settings.activeModelId) ?? s.models[0]!;
+  try {
+    let browserCompleted = false;
+    for await (const ev of browserFixture.stream({
+      runId: tempTurnId,
+      conversationId: convId,
+      turnId: tempTurnId,
+      provider: {
+        id: 'fixture',
+        name: '本地回放夹具',
+        protocol: 'fixture',
+        authMode: 'none',
+        enabled: true,
+        hasStoredSecret: true,
+      },
+      model,
+      credentials: { mode: 'none' },
+      systemPrompt: 'You are Quiet Agent.',
+      items: [],
+      tools: MVP_WORKSPACE_TOOLS,
+      thinkingEffort: s.settings.activeThinkingEffort,
+      signal: controller.signal,
+    })) {
+      if (ev.type === 'run.completed') browserCompleted = true;
+      useAppStore.getState().handleRunEvent(ev);
+    }
+    if (allowAutoTitle && browserCompleted && !controller.signal.aborted) {
+      void useAppStore.getState().generateConversationTitle(convId, { force: false, silent: true });
+    }
+  } catch {
+    useAppStore.getState().handleRunEvent({
+      type: 'run.cancelled',
+      runId: tempTurnId,
+      conversationId: convId,
+    });
+  } finally {
+    activeBrowserAbort = null;
+    markRunTerminated(tempTurnId);
+    useAppStore.setState((prev) =>
+      prev.runningId === tempTurnId ? { runningId: null, runningConvId: null } : prev
+    );
+  }
+}

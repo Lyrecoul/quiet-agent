@@ -127,10 +127,28 @@ export function ModelSelector() {
     return () => clearTimeout(timer);
   }, [sidePhase]);
 
+  const confirmRafRef = useRef<number>(0);
+  const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (confirmRafRef.current) cancelAnimationFrame(confirmRafRef.current);
+      if (confirmTimerRef.current !== null) clearTimeout(confirmTimerRef.current);
+    };
+  }, []);
+
   const triggerQuietConfirm = () => {
+    if (confirmRafRef.current) cancelAnimationFrame(confirmRafRef.current);
+    if (confirmTimerRef.current !== null) clearTimeout(confirmTimerRef.current);
     setConfirmFlash(false);
-    requestAnimationFrame(() => setConfirmFlash(true));
-    setTimeout(() => setConfirmFlash(false), 430);
+    confirmRafRef.current = requestAnimationFrame(() => {
+      confirmRafRef.current = 0;
+      setConfirmFlash(true);
+    });
+    confirmTimerRef.current = setTimeout(() => {
+      confirmTimerRef.current = null;
+      setConfirmFlash(false);
+    }, 430);
   };
 
   const formatParam = (m: ModelDefinition, effort = m.id === activeModelId ? activeEffort : m.defaultEffort) => {
@@ -158,9 +176,9 @@ export function ModelSelector() {
   }, [models, providerTab, searchOpen, searchQuery, pinnedModelIds]);
 
   useEffect(() => {
-    if (searchOpen) {
-      requestAnimationFrame(() => searchInputRef.current?.focus());
-    }
+    if (!searchOpen) return;
+    const raf = requestAnimationFrame(() => searchInputRef.current?.focus());
+    return () => cancelAnimationFrame(raf);
   }, [searchOpen]);
 
   // Smooth horizontal wheel scrolling + dynamic left/right feather fade on bottom provider tab bar
@@ -233,9 +251,10 @@ export function ModelSelector() {
     el.addEventListener('pointerdown', cancel, { passive: true });
     const ro = new ResizeObserver(updateEdges);
     ro.observe(el);
-    requestAnimationFrame(updateEdges);
+    const edgeRaf = requestAnimationFrame(updateEdges);
 
     return () => {
+      cancelAnimationFrame(edgeRaf);
       cancel();
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('scroll', updateEdges);

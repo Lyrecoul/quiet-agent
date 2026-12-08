@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAppStore } from '../store/useAppStore';
 import { formatTokensCompact } from '../utils/time';
 
@@ -88,29 +88,51 @@ export function ContextHoverCard({
   const histW = usage.historyTokens > 0 ? Math.max(2, (usage.historyTokens / usage.modelContextWindow) * 100) : 0;
   const attW = usage.attachmentsTokens > 0 ? Math.max(1.5, (usage.attachmentsTokens / usage.modelContextWindow) * 100) : 0;
 
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        clearTimeout(resetTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleCompact = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (btnState === 'loading' || runningId) return;
+    if (resetTimerRef.current !== null) {
+      clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
     setBtnState('loading');
     setBtnLabel('正在压缩…');
     onLoadingChange(true);
-    const result = await compactContext();
-    onLoadingChange(false);
-    if (result.status === 'ok') {
-      setBtnState('success');
-      setBtnLabel('已压缩');
-    } else if (result.status === 'limit') {
-      setBtnState('error');
-      setBtnLabel('已达精简上限');
-    } else {
+    try {
+      const result = await compactContext();
+      if (result.status === 'ok') {
+        setBtnState('success');
+        setBtnLabel('已压缩');
+      } else if (result.status === 'limit') {
+        setBtnState('error');
+        setBtnLabel('已达精简上限');
+      } else {
+        setBtnState('error');
+        setBtnLabel('压缩失败');
+        if (result.message) showToast(result.message);
+      }
+    } catch (err) {
       setBtnState('error');
       setBtnLabel('压缩失败');
-      if (result.message) showToast(result.message);
+      showToast(err instanceof Error ? err.message : '上下文压缩失败');
+    } finally {
+      onLoadingChange(false);
+      resetTimerRef.current = setTimeout(() => {
+        resetTimerRef.current = null;
+        setBtnState('idle');
+        setBtnLabel('压缩上下文');
+      }, 1800);
     }
-    setTimeout(() => {
-      setBtnState('idle');
-      setBtnLabel('压缩上下文');
-    }, 1800);
   };
 
   return (

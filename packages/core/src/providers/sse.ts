@@ -3,25 +3,55 @@ export interface SseEventFrame {
   data: string;
 }
 
+export interface ParseSseOptions {
+  maxBufferBytes?: number;
+  idleTimeoutMs?: number;
+}
+
+const DEFAULT_MAX_SSE_BUFFER_BYTES = 8 * 1024 * 1024;
+
 /**
  * Spec-compliant incremental Server-Sent Events (SSE) parser over Fetch ReadableStream.
- * Handles arbitrary chunk splits, CRLF/LF newlines, multi-line `data:` fields, and AbortSignal.
+ * Handles arbitrary chunk splits, CRLF/LF/CR newlines, multi-line `data:` fields,
+ * buffer caps, idle timeouts, and AbortSignal cancellation.
  */
 export async function* parseSseStream(
   body: ReadableStream<Uint8Array> | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: ParseSseOptions
 ): AsyncIterable<SseEventFrame> {
   if (!body) return;
 
+  const maxBufferBytes = options?.maxBufferBytes ?? DEFAULT_MAX_SSE_BUFFER_BYTES;
+  const idleTimeoutMs = options?.idleTimeoutMs;
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let currentEvent: string | undefined;
   let dataLines: string[] = [];
+  let dataBytes = 0;
+  let reachedDone = false;
+
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      void reader.cancel().catch(() => {});
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
 
   const flush = (): SseEventFrame | null => {
     if (dataLines.length === 0) {
       currentEvent = undefined;
+      dataBytes = 0;
       return null;
     }
     const frame: SseEventFrame = {
@@ -30,7 +60,51 @@ export async function* parseSseStream(
     };
     currentEvent = undefined;
     dataLines = [];
+    dataBytes = 0;
     return frame;
+  };
+
+  const processLine = (line: string): SseEventFrame | null => {
+    if (line === '') {
+      return flush();
+    }
+    if (line.startsWith(':')) {
+      return null;
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim();
+      return null;
+    }
+    if (line.startsWith('data:')) {
+      const raw = line.slice(5);
+      const val = raw.startsWith(' ') ? raw.slice(1) : raw;
+      dataBytes += val.length;
+      if (dataBytes > maxBufferBytes) {
+        throw new Error(`SSE frame exceeded maximum buffer size (${maxBufferBytes} bytes)`);
+      }
+      dataLines.push(val);
+    }
+    return null;
+  };
+
+  const readNextChunk = async () => {
+    if (!idleTimeoutMs || idleTimeoutMs <= 0) {
+      return reader.read();
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void reader.cancel().catch(() => {});
+            reject(new DOMException(`SSE stream idle timeout after ${idleTimeoutMs}ms`, 'TimeoutError'));
+          }, idleTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   };
 
   try {
@@ -38,47 +112,70 @@ export async function* parseSseStream(
       if (signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
-      const { value, done } = await reader.read();
-      if (done) break;
+      const { value, done } = await readNextChunk();
+      if (done) {
+        reachedDone = true;
+        break;
+      }
 
       buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > maxBufferBytes) {
+        throw new Error(`SSE stream exceeded maximum buffer size (${maxBufferBytes} bytes)`);
+      }
 
-      let lineEnd = buffer.indexOf('\n');
-      while (lineEnd !== -1) {
-        let line = buffer.slice(0, lineEnd);
-        buffer = buffer.slice(lineEnd + 1);
-        if (line.endsWith('\r')) line = line.slice(0, -1);
+      // Normalize standalone CR line endings only when not followed by LF (preserve trailing \r if at end of chunk)
+      let offset = 0;
+      while (offset < buffer.length) {
+        const lfIdx = buffer.indexOf('\n', offset);
+        const crIdx = buffer.indexOf('\r', offset);
 
-        if (line === '') {
-          const frame = flush();
-          if (frame) yield frame;
-        } else if (line.startsWith(':')) {
-          // SSE comment / keep-alive ping
-        } else if (line.startsWith('event:')) {
-          currentEvent = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          const raw = line.slice(5);
-          dataLines.push(raw.startsWith(' ') ? raw.slice(1) : raw);
+        let lineEnd = -1;
+        let step = 1;
+        if (lfIdx !== -1 && (crIdx === -1 || lfIdx < crIdx)) {
+          lineEnd = lfIdx;
+          step = 1;
+        } else if (crIdx !== -1) {
+          if (crIdx + 1 === buffer.length) {
+            // Wait for next chunk in case `\r` is part of `\r\n`
+            break;
+          }
+          lineEnd = crIdx;
+          step = buffer[crIdx + 1] === '\n' ? 2 : 1;
+        } else {
+          break;
         }
 
-        lineEnd = buffer.indexOf('\n');
+        const line = buffer.slice(offset, lineEnd);
+        offset = lineEnd + step;
+        const frame = processLine(line);
+        if (frame) yield frame;
+      }
+
+      if (offset > 0) {
+        buffer = buffer.slice(offset);
       }
     }
 
     buffer += decoder.decode();
-    if (buffer.trim().length > 0) {
-      for (const rawLine of buffer.split(/\r?\n/)) {
-        if (rawLine.startsWith('data:')) {
-          const raw = rawLine.slice(5);
-          dataLines.push(raw.startsWith(' ') ? raw.slice(1) : raw);
-        } else if (rawLine.startsWith('event:')) {
-          currentEvent = rawLine.slice(6).trim();
-        }
+    if (buffer.length > 0) {
+      for (const rawLine of buffer.split(/\r\n|\n|\r/)) {
+        const frame = processLine(rawLine);
+        if (frame) yield frame;
       }
     }
     const last = flush();
     if (last) yield last;
   } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    if (!reachedDone) {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
+    }
     try {
       reader.releaseLock();
     } catch {

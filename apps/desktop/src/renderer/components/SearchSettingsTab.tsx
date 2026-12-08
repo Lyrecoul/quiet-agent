@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ExternalLink,
@@ -98,6 +98,16 @@ export function SearchSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     [searchProviders]
   );
 
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleSave = async () => {
     if (!activeProvider) return;
     const enteredKey = keyDrafts[activeProvider.id]?.trim();
@@ -113,8 +123,13 @@ export function SearchSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     if (enteredPwd) {
       setPasswordDrafts((prev) => ({ ...prev, [activeProvider.id]: '' }));
     }
-    setSavedNoticeId(activeProvider.id);
-    setTimeout(() => setSavedNoticeId((cur) => (cur === activeProvider.id ? null : cur)), 1600);
+    const targetId = activeProvider.id;
+    setSavedNoticeId(targetId);
+    if (savedTimerRef.current !== null) clearTimeout(savedTimerRef.current);
+    savedTimerRef.current = setTimeout(() => {
+      savedTimerRef.current = null;
+      setSavedNoticeId((cur) => (cur === targetId ? null : cur));
+    }, 1600);
   };
 
   const handleTest = async () => {

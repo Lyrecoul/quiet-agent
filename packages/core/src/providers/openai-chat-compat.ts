@@ -12,6 +12,7 @@ import {
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
 import { buildUserMessageTextWithAttachments, getAttachmentImages } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
+import { fetchWithConnectTimeout, fetchWithTimeout } from '../shared/http.js';
 
 const DEFAULT_COMPAT_BASE = 'https://api.deepseek.com/v1';
 
@@ -61,7 +62,7 @@ export function buildChatCompatMessages(
     if (!pendingReasoning && !pendingAssistantText && pendingToolCalls.length === 0) return;
     const msg: Record<string, unknown> = {
       role: 'assistant',
-      content: pendingAssistantText || (pendingToolCalls.length > 0 ? '' : ''),
+      content: pendingAssistantText,
     };
     if (pendingReasoning) {
       msg.reasoning_content = pendingReasoning;
@@ -180,13 +181,22 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_COMPAT_BASE);
     const start = Date.now();
     try {
-      const res = await this.fetchImpl(`${base}/models`, {
-        method: 'GET',
-        headers: this.buildHeaders(provider, credentials),
-      });
+      const res = await fetchWithTimeout(
+        this.fetchImpl,
+        `${base}/models`,
+        {
+          method: 'GET',
+          headers: this.buildHeaders(provider, credentials),
+        },
+        15_000
+      );
       const latencyMs = Date.now() - start;
       if (!res.ok) {
-        return { ok: false, latencyMs, message: `HTTP ${res.status}: ${await res.text()}` };
+        return {
+          ok: false,
+          latencyMs,
+          message: formatProviderHttpError('连接测试失败', res.status, await res.text()),
+        };
       }
       const json = (await res.json()) as { data?: unknown[] };
       return {
@@ -209,10 +219,15 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
     credentials: ResolvedCredentials
   ): Promise<ModelDefinition[]> {
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_COMPAT_BASE);
-    const res = await this.fetchImpl(`${base}/models`, {
-      method: 'GET',
-      headers: this.buildHeaders(provider, credentials),
-    });
+    const res = await fetchWithTimeout(
+      this.fetchImpl,
+      `${base}/models`,
+      {
+        method: 'GET',
+        headers: this.buildHeaders(provider, credentials),
+      },
+      15_000
+    );
     if (!res.ok) {
       throw new Error(formatProviderHttpError('拉取模型失败', res.status, await res.text()));
     }
@@ -227,7 +242,7 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
         const id = String(m.id);
         const isReasoning = /(reasoner|r1|thinking|qwq|deepseek-v4|deepseek-chat|o1|o3|o4)/i.test(id);
         const isVision = /(vl|vision|gpt-4o|gpt-5|claude|gemini|pixtral)/i.test(id);
-        const ctx = m.context_length ?? (/deepseek/i.test(id) ? 128_000 : 128_000);
+        const ctx = m.context_length ?? 128_000;
         const ctxLabel = ctx >= 1_000_000 ? `${Math.round(ctx / 1_000_000)}M` : `${Math.round(ctx / 1000)}K`;
         return {
           id,
@@ -294,12 +309,17 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
       }
     }
 
-    const res = await this.fetchImpl(`${base}/chat/completions`, {
-      method: 'POST',
-      headers: this.buildHeaders(provider, credentials),
-      signal,
-      body: JSON.stringify(payload),
-    });
+    const res = await fetchWithConnectTimeout(
+      this.fetchImpl,
+      `${base}/chat/completions`,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(provider, credentials),
+        signal,
+        body: JSON.stringify(payload),
+      },
+      30_000
+    );
 
     if (!res.ok) {
       const errText = await res.text();
@@ -326,8 +346,10 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
     let reasoningId: string | null = null;
     let reasoningText = '';
     let reasoningStartedAt = 0;
+    let reasoningCounter = 0;
     let messageId: string | null = null;
     const toolByIndex = new Map<number, { localId: string; callId: string }>();
+    const toolIndexById = new Map<string, number>();
 
     const finishReasoning = function* (): Generator<RunEvent> {
       if (!reasoningId) return;
@@ -355,6 +377,7 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
       }
       yield { type: 'reasoning.completed', runId, itemId: reasoningId, durationMs };
       reasoningId = null;
+      reasoningText = '';
     };
 
     for await (const frame of parseSseStream(res.body, signal)) {
@@ -384,7 +407,8 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
         const thoughtDelta = delta.reasoning_content ?? delta.reasoning;
         if (thoughtDelta) {
           if (!reasoningId) {
-            reasoningId = `${turnId}_compat_reasoning`;
+            reasoningId = `${turnId}_compat_reasoning_${++reasoningCounter}`;
+            reasoningText = '';
             reasoningStartedAt = Date.now();
             yield {
               type: 'item.added',
@@ -429,7 +453,20 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
         if (delta.tool_calls) {
           yield* finishReasoning();
           for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0;
+            let idx: number;
+            if (typeof tc.index === 'number') {
+              idx = tc.index;
+            } else if (tc.id) {
+              const existingIdx = toolIndexById.get(tc.id);
+              if (existingIdx !== undefined) {
+                idx = existingIdx;
+              } else {
+                idx = toolByIndex.size;
+                toolIndexById.set(tc.id, idx);
+              }
+            } else {
+              idx = toolByIndex.size;
+            }
             let entry = toolByIndex.get(idx);
             if (!entry) {
               const callId = tc.id ?? `${turnId}_tc_${idx}`;

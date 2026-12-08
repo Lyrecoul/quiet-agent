@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, shell } from 'electron';
 import {
   buildContextUsageSnapshot,
   buildMcpPromptSection,
@@ -13,14 +15,14 @@ import {
   countCompletedConversationTurns,
   DEFAULT_MODEL_CATALOG,
   DEFAULT_TITLE_GENERATION_CONFIG,
-  detectSandboxCapabilities,
+  detectSandboxCapabilitiesAsync,
   DOCUMENT_ATTACHMENT_TOOLS,
   DocumentValidationError,
   extractLeadingSkillInvocations,
   fetchModelsDevCatalog,
   generateConversationTitle,
   isSearchProviderReady,
-  listWorkspaceFiles,
+  listWorkspaceFilesAsync,
   LocalDocumentStore,
   LocalSkillsManager,
   McpServerManager,
@@ -69,7 +71,7 @@ import {
   type WindowStateSnapshot,
   type WorkspaceProject,
 } from '@quiet-agent/core/node';
-import { LocalHarnessStorage } from './storage';
+import { LocalHarnessStorage, providerRequiresSecret } from './storage';
 
 interface ResolvedWebSearchRuntime {
   context: WebSearchExecutionContext;
@@ -172,9 +174,17 @@ function resolveAgentModeConfig(
   };
 }
 
+interface ActiveRunEntry {
+  runId: string;
+  conversationId: string;
+  webContentsId: number;
+  controller: AbortController;
+}
+
 const registry = new ProviderRegistry();
 const approvalGate = new PendingApprovalRegistry();
-const activeRuns = new Map<string, AbortController>();
+const activeRuns = new Map<string, ActiveRunEntry>();
+const activeRunByConv = new Map<string, string>();
 const sessionAllowedByConv = new Map<string, Set<string>>();
 const activeTitleJobs = new Map<string, AbortController>();
 const titleVersionByConv = new Map<string, number>();
@@ -183,19 +193,40 @@ let documentStore: LocalDocumentStore;
 let skillsManager: LocalSkillsManager;
 let mcpManager: McpServerManager;
 
-function broadcastMcpStatusUpdated(): void {
-  if (!storage || !mcpManager) return;
-  const snapshots = mcpManager.getSnapshots(storage.listMcpServers());
+function broadcastToWindows(channel: string, payload: unknown): void {
   for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) {
-      win.webContents.send('mcp:statusUpdated', snapshots);
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send(channel, payload);
     }
   }
 }
 
+function abortActiveRunForConversation(conversationId: string): void {
+  const runId = activeRunByConv.get(conversationId);
+  if (!runId) return;
+  activeRunByConv.delete(conversationId);
+  activeRuns.get(runId)?.controller.abort();
+}
+
+function abortRunsForWebContents(webContentsId: number): void {
+  for (const [runId, entry] of activeRuns.entries()) {
+    if (entry.webContentsId === webContentsId) {
+      if (activeRunByConv.get(entry.conversationId) === runId) {
+        activeRunByConv.delete(entry.conversationId);
+      }
+      entry.controller.abort();
+    }
+  }
+}
+
+function broadcastMcpStatusUpdated(): void {
+  if (!storage || !mcpManager) return;
+  const snapshots = mcpManager.getSnapshots(storage.listMcpServers());
+  broadcastToWindows('mcp:statusUpdated', snapshots);
+}
+
 function resolveProjectRootById(projectId?: string): string | undefined {
-  if (!projectId) return storage.listProjects()[0]?.rootPath;
-  return storage.listProjects().find((p) => p.id === projectId)?.rootPath;
+  return storage.getProjectRootById(projectId);
 }
 
 function estimateOffscreenHtmlHeight(html: string): number {
@@ -243,49 +274,87 @@ function cropTrailingWhiteMargin(image: Electron.NativeImage, minHeight = 640): 
   return image.crop({ x: 0, y: 0, width, height: targetHeight });
 }
 
+const OFFSCREEN_PARTITION = 'offscreen-render';
+let offscreenSessionConfigured = false;
+let offscreenRenderQueue: Promise<unknown> = Promise.resolve();
+
+function ensureOffscreenSessionHardened(): void {
+  if (offscreenSessionConfigured) return;
+  offscreenSessionConfigured = true;
+  const ses = session.fromPartition(OFFSCREEN_PARTITION);
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    const url = details.url;
+    const allowed =
+      url.startsWith('file://') || url.startsWith('data:') || url.startsWith('about:');
+    callback({ cancel: !allowed });
+  });
+}
+
 async function renderHtmlPageOffscreen(
   html: string
 ): Promise<{ mimeType: string; dataUrl: string } | null> {
-  let win: BrowserWindow | null = null;
-  try {
-    const captureWidth = 960;
-    const captureHeight = estimateOffscreenHtmlHeight(html);
-    win = new BrowserWindow({
-      show: false,
-      width: captureWidth,
-      height: captureHeight,
-      backgroundColor: '#ffffff',
-      webPreferences: {
-        offscreen: true,
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        javascript: false,
-      },
-    });
-    const encoded = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
-    await win.loadURL(encoded);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    const rawImage = await win.webContents.capturePage({
-      x: 0,
-      y: 0,
-      width: captureWidth,
-      height: captureHeight,
-    });
-    if (rawImage.isEmpty()) return null;
-    const cropped = cropTrailingWhiteMargin(rawImage);
-    const jpeg = cropped.toJPEG(84);
-    return {
-      mimeType: 'image/jpeg',
-      dataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
-    };
-  } catch {
-    return null;
-  } finally {
-    if (win && !win.isDestroyed()) {
-      win.destroy();
+  const runTask = async (): Promise<{ mimeType: string; dataUrl: string } | null> => {
+    let win: BrowserWindow | null = null;
+    const tmpHtmlPath = join(tmpdir(), `quiet-offscreen-${randomUUID()}.html`);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      ensureOffscreenSessionHardened();
+      const captureWidth = 960;
+      const captureHeight = estimateOffscreenHtmlHeight(html);
+      await writeFile(tmpHtmlPath, html, 'utf-8');
+      win = new BrowserWindow({
+        show: false,
+        width: captureWidth,
+        height: captureHeight,
+        backgroundColor: '#ffffff',
+        webPreferences: {
+          partition: OFFSCREEN_PARTITION,
+          offscreen: true,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          javascript: false,
+        },
+      });
+      const capturePromise = (async () => {
+        await win!.loadFile(tmpHtmlPath);
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        const rawImage = await win!.webContents.capturePage({
+          x: 0,
+          y: 0,
+          width: captureWidth,
+          height: captureHeight,
+        });
+        if (rawImage.isEmpty()) return null;
+        const cropped = cropTrailingWhiteMargin(rawImage);
+        const jpeg = cropped.toJPEG(84);
+        return {
+          mimeType: 'image/jpeg',
+          dataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
+        };
+      })();
+      const timeoutPromise = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 10_000);
+      });
+      return await Promise.race([capturePromise, timeoutPromise]);
+    } catch (err) {
+      console.warn('[offscreen] renderHtmlPageOffscreen failed:', err);
+      return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (win && !win.isDestroyed()) {
+        win.destroy();
+      }
+      await unlink(tmpHtmlPath).catch(() => {});
     }
-  }
+  };
+
+  const next = offscreenRenderQueue.then(runTask, runTask);
+  offscreenRenderQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
 }
 
 /**
@@ -314,6 +383,21 @@ function configureLinuxWaylandIme(): void {
 }
 
 configureLinuxWaylandIme();
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const existingWin = BrowserWindow.getAllWindows()[0];
+    if (existingWin && !existingWin.isDestroyed()) {
+      if (existingWin.isMinimized()) existingWin.restore();
+      existingWin.focus();
+    } else if (app.isReady() && storage) {
+      createWindow();
+    }
+  });
+}
 
 const THEME_SHELL_BG: Record<string, string> = {
   default: '#dce7ed',
@@ -413,12 +497,26 @@ function createWindow(): BrowserWindow {
   win.on('focus', pushWindowState);
   win.on('blur', pushWindowState);
 
+  const wcId = win.webContents.id;
+  win.webContents.on('destroyed', () => {
+    abortRunsForWebContents(wcId);
+  });
+  win.webContents.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) {
+      abortRunsForWebContents(wcId);
+    }
+  });
+
   const rendererIndexPath = join(__dirname, '../renderer/index.html');
   const rendererIndexUrl = pathToFileURL(rendererIndexPath).href;
   if (process.env.ELECTRON_RENDERER_URL) {
-    void win.loadURL(process.env.ELECTRON_RENDERER_URL);
+    win.loadURL(process.env.ELECTRON_RENDERER_URL).catch((err) => {
+      console.error('[window] loadURL failed:', err);
+    });
   } else {
-    void win.loadFile(rendererIndexPath);
+    win.loadFile(rendererIndexPath).catch((err) => {
+      console.error('[window] loadFile failed:', err);
+    });
   }
 
   // Prevent Electron from ever opening untrusted web popups or navigating away from the local app shell
@@ -456,27 +554,15 @@ function broadcastModelsCatalogUpdated(): void {
     models: storage.listModels(),
     presets,
   };
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) {
-      win.webContents.send('models:catalogUpdated', payload);
-    }
-  }
+  broadcastToWindows('models:catalogUpdated', payload);
 }
 
 function broadcastConversationTitleUpdated(payload: ConversationTitleUpdatedPayload): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) {
-      win.webContents.send('conversations:titleUpdated', payload);
-    }
-  }
+  broadcastToWindows('conversations:titleUpdated', payload);
 }
 
 function broadcastConversationTitleGenerating(payload: ConversationTitleGeneratingPayload): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) {
-      win.webContents.send('conversations:titleGenerating', payload);
-    }
-  }
+  broadcastToWindows('conversations:titleGenerating', payload);
 }
 
 function bumpTitleVersionAndAbort(conversationId: string): number {
@@ -540,7 +626,15 @@ function resolveTitleGenerationTarget(
     DEFAULT_MODEL_CATALOG[0]!;
   const fallbackProvider =
     allProviders.find((p) => p.id === fallbackModel.providerId) ??
-    allProviders.find((p) => p.protocol === 'fixture')!;
+    allProviders.find((p) => p.protocol === 'fixture') ??
+    allProviders[0] ?? {
+      id: 'fixture',
+      name: '本地回放夹具',
+      protocol: 'fixture' as const,
+      authMode: 'none' as const,
+      enabled: true,
+      hasStoredSecret: true,
+    };
   const fallbackApiKey =
     fallbackProvider.protocol === 'fixture'
       ? undefined
@@ -613,6 +707,9 @@ async function runConversationTitleGeneration(
       signal: controller.signal,
     });
 
+    if (controller.signal.aborted || activeTitleJobs.get(conversationId) !== controller) {
+      return { status: 'skipped', message: '标题生成已取消' };
+    }
     if (outcome.status !== 'ok') {
       return { status: outcome.status, message: outcome.message };
     }
@@ -899,15 +996,18 @@ function registerIpcHandlers(): void {
   ipcMain.handle('skills:remove', (_e, skillId: string) =>
     skillsManager.removeSkill(skillId)
   );
-  ipcMain.handle('skills:pickSource', async (_e, mode: 'directory' | 'file') => {
-    const res = await dialog.showOpenDialog(
+  ipcMain.handle('skills:pickSource', async (event, mode: 'directory' | 'file') => {
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    const openOpts: Electron.OpenDialogOptions =
       mode === 'directory'
         ? { properties: ['openDirectory'] }
         : {
             properties: ['openFile'],
             filters: [{ name: 'Skill Markdown', extensions: ['md', 'markdown'] }],
-          }
-    );
+          };
+    const res = owner
+      ? await dialog.showOpenDialog(owner, openOpts)
+      : await dialog.showOpenDialog(openOpts);
     return res.canceled ? null : (res.filePaths[0] ?? null);
   });
 
@@ -1013,7 +1113,9 @@ function registerIpcHandlers(): void {
       // Auto-connect imported enabled servers in background
       for (const cfg of savedConfigs) {
         if (cfg.enabled && cfg.autoConnect) {
-          void mcpManager.connect(cfg);
+          mcpManager.connect(cfg).catch((err) => {
+            console.warn('[mcp] background connect failed after import:', cfg.id, err);
+          });
         }
       }
       const snapshots = mcpManager.getSnapshots(storage.listMcpServers());
@@ -1045,14 +1147,18 @@ function registerIpcHandlers(): void {
   ipcMain.handle('projects:delete', (_e, projectId: string) => {
     storage.deleteProject(projectId);
   });
-  ipcMain.handle('dialog:pickDirectory', async () => {
-    const res = await dialog.showOpenDialog({ properties: ['openDirectory'] });
+  ipcMain.handle('dialog:pickDirectory', async (event) => {
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    const openOpts: Electron.OpenDialogOptions = { properties: ['openDirectory'] };
+    const res = owner
+      ? await dialog.showOpenDialog(owner, openOpts)
+      : await dialog.showOpenDialog(openOpts);
     return res.canceled ? null : (res.filePaths[0] ?? null);
   });
-  ipcMain.handle('workspace:listFiles', (_e, projectId: string, query?: string) => {
-    const project = storage.listProjects().find((p) => p.id === projectId);
-    if (!project?.rootPath) return [];
-    return listWorkspaceFiles(project.rootPath, query ?? '', 40);
+  ipcMain.handle('workspace:listFiles', async (_e, projectId: string, query?: string) => {
+    const root = storage.getProjectRootById(projectId);
+    if (!root) return [];
+    return listWorkspaceFilesAsync(root, query ?? '', 40);
   });
 
   ipcMain.handle('conversations:list', (_e, projectId?: string) => storage.listConversations(projectId));
@@ -1090,6 +1196,7 @@ function registerIpcHandlers(): void {
       })
   );
   ipcMain.handle('conversations:delete', (_e, conversationId: string) => {
+    abortActiveRunForConversation(conversationId);
     bumpTitleVersionAndAbort(conversationId);
     titleVersionByConv.delete(conversationId);
     storage.deleteConversation(conversationId);
@@ -1101,6 +1208,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'conversations:truncateBeforeTurn',
     (_e, conversationId: string, turnId: string) => {
+      abortActiveRunForConversation(conversationId);
+      bumpTitleVersionAndAbort(conversationId);
       storage.truncateConversationBeforeTurn(conversationId, turnId);
     }
   );
@@ -1160,10 +1269,20 @@ function registerIpcHandlers(): void {
       DEFAULT_MODEL_CATALOG.find((m) => m.id === settings.activeModelId) ??
       allModels[0] ??
       DEFAULT_MODEL_CATALOG[0]!;
+    const allProviders = storage.listProviders();
     const provider =
-      storage.listProviders().find((p) => p.id === model.providerId) ??
-      storage.listProviders().find((p) => p.protocol === 'fixture')!;
+      allProviders.find((p) => p.id === model.providerId) ??
+      allProviders.find((p) => p.protocol === 'fixture') ??
+      allProviders[0] ?? {
+        id: 'fixture',
+        name: '本地回放夹具',
+        protocol: 'fixture' as const,
+        authMode: 'none' as const,
+        enabled: true,
+        hasStoredSecret: true,
+      };
     const items = storage.getConversationItems(conversationId);
+    const startRevision = storage.getConversationRevision(conversationId);
 
     const currentUsage = buildContextUsageSnapshot({
       items,
@@ -1175,7 +1294,7 @@ function registerIpcHandlers(): void {
     const apiKey =
       provider.protocol === 'fixture' ? undefined : storage.getDecryptedApiKey(provider.id);
 
-    if (provider.protocol !== 'fixture' && provider.authMode !== 'none' && !apiKey) {
+    if (providerRequiresSecret(provider) && !apiKey) {
       return {
         status: 'error',
         message: `尚未配置 ${provider.name} 的 API Key，无法调用模型压缩上下文`,
@@ -1203,6 +1322,17 @@ function registerIpcHandlers(): void {
           status: 'limit',
           message: outcome.message,
           usage: outcome.usage,
+        };
+      }
+
+      if (
+        storage.getConversationRevision(conversationId) !== startRevision ||
+        !storage.listConversations().some((c) => c.id === conversationId)
+      ) {
+        return {
+          status: 'limit',
+          message: '会话在压缩期间发生变更，已安全取消提交',
+          usage: currentUsage,
         };
       }
 
@@ -1256,7 +1386,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('sandbox:capabilities', () => detectSandboxCapabilities());
+  ipcMain.handle('sandbox:capabilities', async () => detectSandboxCapabilitiesAsync());
   ipcMain.handle('approval:listSessionRules', (_e, conversationId: string) =>
     Array.from(sessionAllowedByConv.get(conversationId) ?? [])
   );
@@ -1283,27 +1413,42 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('run:start', async (event, input: StartRunInput) => {
+    abortActiveRunForConversation(input.conversationId);
+
     const runId = randomUUID();
     const turnId = randomUUID();
     const controller = new AbortController();
-    activeRuns.set(runId, controller);
+    activeRuns.set(runId, {
+      runId,
+      conversationId: input.conversationId,
+      webContentsId: event.sender.id,
+      controller,
+    });
+    activeRunByConv.set(input.conversationId, runId);
 
     const allModels = storage.listModels();
+    const allProviders = storage.listProviders();
     const model =
       allModels.find((m) => m.id === input.modelId) ??
       DEFAULT_MODEL_CATALOG.find((m) => m.id === input.modelId) ??
       allModels[0] ??
       DEFAULT_MODEL_CATALOG[0]!;
     const provider =
-      storage.listProviders().find((p) => p.id === model.providerId) ??
-      storage.listProviders().find((p) => p.protocol === 'fixture')!;
+      allProviders.find((p) => p.id === model.providerId) ??
+      allProviders.find((p) => p.protocol === 'fixture') ??
+      allProviders[0] ?? {
+        id: 'fixture',
+        name: '本地回放夹具',
+        protocol: 'fixture' as const,
+        authMode: 'none' as const,
+        enabled: true,
+        hasStoredSecret: true,
+      };
 
     const apiKey = provider.protocol === 'fixture' ? undefined : storage.getDecryptedApiKey(provider.id);
 
     const conv = storage.listConversations().find((c) => c.id === input.conversationId);
-    const project = conv
-      ? storage.listProjects().find((p) => p.id === conv.projectId)
-      : storage.listProjects()[0];
+    const workspaceRoot = storage.getProjectRootById(conv?.projectId);
 
     let sessionAllowed = sessionAllowedByConv.get(input.conversationId);
     if (!sessionAllowed) {
@@ -1329,221 +1474,281 @@ function registerIpcHandlers(): void {
     };
     storage.appendConversationItem(input.conversationId, userItem);
 
-    void (async () => {
-      try {
-        if (provider.protocol !== 'fixture' && !apiKey) {
-          emit({
-            type: 'run.error',
-            runId,
-            conversationId: input.conversationId,
-            code: 'auth_failed',
-            message: `尚未配置 ${provider.name} 的 API Key。请打开「设置 → 模型提供方」填写密钥，或切换至「本地回放夹具」离线体验。`,
-            retryable: false,
-          });
-          return;
-        }
+    // Defer execution until after `run:start` IPC returns `{ runId, turnId }` so the renderer
+    // never observes a synchronous `run.error` before registering `runId`.
+    setImmediate(() => {
+      void (async () => {
+        try {
+          if (controller.signal.aborted) {
+            emit({ type: 'run.cancelled', runId, conversationId: input.conversationId });
+            return;
+          }
+          if (providerRequiresSecret(provider) && !apiKey) {
+            emit({
+              type: 'run.error',
+              runId,
+              conversationId: input.conversationId,
+              code: 'auth_failed',
+              message: `尚未配置 ${provider.name} 的 API Key。请打开「设置 → 模型提供方」填写密钥，或切换至「本地回放夹具」离线体验。`,
+              retryable: false,
+            });
+            return;
+          }
 
-        const adapter = registry.get(provider.protocol);
-        const initialHistory = storage.getConversationItems(input.conversationId);
-        const settings = storage.getSettings();
-        const sandboxCaps = detectSandboxCapabilities();
+          const adapter = registry.get(provider.protocol);
+          const initialHistory = storage.getConversationItems(input.conversationId);
+          const settings = storage.getSettings();
+          const sandboxCaps = await detectSandboxCapabilitiesAsync();
 
-        // Resolve optional Decision Model target (dedicated fast model or follow active model)
-        let decisionModelTarget: DecisionModelTarget | undefined;
-        if (settings.decisionModel.mode !== 'off') {
-          const requestedModelId = settings.decisionModel.modelId;
-          if (requestedModelId && requestedModelId !== 'follow_active') {
-            const dmModel = allModels.find((m) => m.id === requestedModelId);
-            const dmProvider = dmModel
-              ? storage.listProviders().find((p) => p.id === dmModel.providerId && p.enabled)
-              : undefined;
-            const dmApiKey =
-              dmProvider && dmProvider.protocol !== 'fixture'
-                ? storage.getDecryptedApiKey(dmProvider.id)
+          // Resolve optional Decision Model target (dedicated fast model or follow active model)
+          let decisionModelTarget: DecisionModelTarget | undefined;
+          if (settings.decisionModel.mode !== 'off') {
+            const requestedModelId = settings.decisionModel.modelId;
+            if (requestedModelId && requestedModelId !== 'follow_active') {
+              const dmModel = allModels.find((m) => m.id === requestedModelId);
+              const dmProvider = dmModel
+                ? allProviders.find((p) => p.id === dmModel.providerId && p.enabled)
                 : undefined;
-            if (dmModel && dmProvider && (dmProvider.authMode === 'none' || dmApiKey)) {
+              const dmApiKey =
+                dmProvider && dmProvider.protocol !== 'fixture'
+                  ? storage.getDecryptedApiKey(dmProvider.id)
+                  : undefined;
+              if (dmModel && dmProvider && (!providerRequiresSecret(dmProvider) || dmApiKey)) {
+                decisionModelTarget = {
+                  provider: dmProvider,
+                  model: dmModel,
+                  credentials: { mode: dmProvider.authMode, apiKey: dmApiKey },
+                  adapter: registry.get(dmProvider.protocol),
+                };
+              }
+            }
+            if (!decisionModelTarget && provider.protocol !== 'fixture') {
               decisionModelTarget = {
-                provider: dmProvider,
-                model: dmModel,
-                credentials: { mode: dmProvider.authMode, apiKey: dmApiKey },
-                adapter: registry.get(dmProvider.protocol),
+                provider,
+                model,
+                credentials: { mode: provider.authMode, apiKey },
+                adapter,
               };
             }
           }
-          if (!decisionModelTarget && provider.protocol !== 'fixture') {
-            decisionModelTarget = {
-              provider,
-              model,
-              credentials: { mode: provider.authMode, apiKey },
-              adapter,
-            };
-          }
-        }
 
-        const webSearchRuntime = resolveActiveWebSearch(settings, input.webSearchEnabled);
-        const attachedDocIds = collectConversationDocumentIds(initialHistory);
-        const availableSkills = skillsManager.listSkills(project?.rootPath);
-        const enabledSlugs = availableSkills.filter((s) => s.enabled).map((s) => s.slug);
-        const parsedInvocations = extractLeadingSkillInvocations(input.prompt, enabledSlugs);
-        const invokedSkillSlugs = Array.from(
-          new Set([...(input.activeSkillSlugs ?? []), ...parsedInvocations.slugs])
-        );
-        const mcpConfigs = storage.listMcpServers();
-        const mcpSnapshots = mcpManager.getSnapshots(mcpConfigs);
-        const mcpTools = mcpManager.getActiveTools(mcpConfigs, input.agentMode);
-        const modeCfg = resolveAgentModeConfig(input.agentMode, settings, {
-          webSearch: webSearchRuntime,
-          hasAttachedDocuments: attachedDocIds.length > 0,
-          skills: availableSkills,
-          invokedSkillSlugs,
-          mcpTools,
-          mcpSnapshots,
-        });
-
-        let runCompletedCleanly = false;
-        for await (const ev of runAgentLoop({
-          runId,
-          conversationId: input.conversationId,
-          turnId,
-          provider,
-          model,
-          credentials: { mode: provider.authMode, apiKey },
-          adapter,
-          systemPrompt: modeCfg.systemPrompt,
-          compactionSystemPrompt: resolveSystemPrompt(settings.systemPrompts, 'contextCompaction'),
-          decisionModelSystemPrompt: resolveSystemPrompt(settings.systemPrompts, 'decisionModel'),
-          initialHistory,
-          thinkingEffort: input.thinkingEffort,
-          permissionPreset: input.permissionPreset,
-          workspaceRoot: project?.rootPath,
-          webSearch: webSearchRuntime?.context,
-          documents:
-            attachedDocIds.length > 0
-              ? {
-                  store: documentStore,
-                  allowedDocIds: attachedDocIds,
-                  supportsVision: model.capabilities.vision,
-                }
-              : undefined,
-          skills:
-            availableSkills.some((s) => s.enabled)
-              ? {
-                  manager: skillsManager,
-                  workspaceRoot: project?.rootPath,
-                }
-              : undefined,
-          mcp: mcpTools.length > 0 ? { manager: mcpManager } : undefined,
-          tools: modeCfg.tools,
-          maxSteps: modeCfg.maxSteps,
-          approvalGate,
-          sessionAllowedTools: sessionAllowed,
-          persistentRules: settings.approvalRules,
-          sandboxPolicy: settings.sandbox,
-          sandboxCapabilities: sandboxCaps,
-          decisionModelConfig: settings.decisionModel,
-          decisionModelTarget,
-          onAddApprovalRule: (rule) => {
-            storage.addApprovalRule(rule);
-          },
-          signal: controller.signal,
-          onPersistItem: (item) => storage.appendConversationItem(input.conversationId, item),
-          onReplaceHistory: (nextItems) => storage.replaceConversationItems(input.conversationId, nextItems),
-        })) {
-          if (ev.type === 'artifact.upserted') {
-            storage.upsertArtifact(input.conversationId, ev.artifact);
-          }
-          if (ev.type === 'run.completed') {
-            runCompletedCleanly = true;
-          }
-          emit(ev);
-        }
-
-        if (runCompletedCleanly && !controller.signal.aborted) {
-          void runConversationTitleGeneration(input.conversationId, {
-            force: false,
-            preferredModelId: input.modelId,
+          const webSearchRuntime = resolveActiveWebSearch(settings, input.webSearchEnabled);
+          const attachedDocIds = collectConversationDocumentIds(initialHistory);
+          const availableSkills = skillsManager.listSkills(workspaceRoot);
+          const enabledSlugs = availableSkills.filter((s) => s.enabled).map((s) => s.slug);
+          const parsedInvocations = extractLeadingSkillInvocations(input.prompt, enabledSlugs);
+          const invokedSkillSlugs = Array.from(
+            new Set([...(input.activeSkillSlugs ?? []), ...parsedInvocations.slugs])
+          );
+          const mcpConfigs = storage.listMcpServers();
+          const mcpSnapshots = mcpManager.getSnapshots(mcpConfigs);
+          const mcpTools = mcpManager.getActiveTools(mcpConfigs, input.agentMode);
+          const modeCfg = resolveAgentModeConfig(input.agentMode, settings, {
+            webSearch: webSearchRuntime,
+            hasAttachedDocuments: attachedDocIds.length > 0,
+            skills: availableSkills,
+            invokedSkillSlugs,
+            mcpTools,
+            mcpSnapshots,
           });
-        }
-      } catch (err) {
-        if (controller.signal.aborted) {
-          emit({ type: 'run.cancelled', runId, conversationId: input.conversationId });
-        } else {
-          emit({
-            type: 'run.error',
+
+          let runCompletedCleanly = false;
+          for await (const ev of runAgentLoop({
             runId,
             conversationId: input.conversationId,
-            code: 'network',
-            message: err instanceof Error ? err.message : String(err),
-            retryable: true,
+            turnId,
+            provider,
+            model,
+            credentials: { mode: provider.authMode, apiKey },
+            adapter,
+            systemPrompt: modeCfg.systemPrompt,
+            compactionSystemPrompt: resolveSystemPrompt(settings.systemPrompts, 'contextCompaction'),
+            decisionModelSystemPrompt: resolveSystemPrompt(settings.systemPrompts, 'decisionModel'),
+            initialHistory,
+            thinkingEffort: input.thinkingEffort,
+            permissionPreset: input.permissionPreset,
+            workspaceRoot,
+            webSearch: webSearchRuntime?.context,
+            documents:
+              attachedDocIds.length > 0
+                ? {
+                    store: documentStore,
+                    allowedDocIds: attachedDocIds,
+                    supportsVision: model.capabilities.vision,
+                  }
+                : undefined,
+            skills:
+              availableSkills.some((s) => s.enabled)
+                ? {
+                    manager: skillsManager,
+                    workspaceRoot,
+                  }
+                : undefined,
+            mcp: mcpTools.length > 0 ? { manager: mcpManager } : undefined,
+            tools: modeCfg.tools,
+            maxSteps: modeCfg.maxSteps,
+            approvalGate,
+            sessionAllowedTools: sessionAllowed,
+            persistentRules: settings.approvalRules,
+            sandboxPolicy: settings.sandbox,
+            sandboxCapabilities: sandboxCaps,
+            decisionModelConfig: settings.decisionModel,
+            decisionModelTarget,
+            onAddApprovalRule: (rule) => {
+              storage.addApprovalRule(rule);
+            },
+            signal: controller.signal,
+            onPersistItem: (item) => storage.appendConversationItem(input.conversationId, item),
+            onReplaceHistory: (nextItems) => storage.replaceConversationItems(input.conversationId, nextItems),
+          })) {
+            if (ev.type === 'artifact.upserted') {
+              storage.upsertArtifact(input.conversationId, ev.artifact);
+            }
+            if (ev.type === 'run.completed') {
+              runCompletedCleanly = true;
+            }
+            emit(ev);
+          }
+
+          if (runCompletedCleanly && !controller.signal.aborted) {
+            runConversationTitleGeneration(input.conversationId, {
+              force: false,
+              preferredModelId: input.modelId,
+            }).catch((err) => {
+              console.warn('[title] background title generation failed:', err);
+            });
+          }
+        } catch (err) {
+          if (controller.signal.aborted) {
+            emit({ type: 'run.cancelled', runId, conversationId: input.conversationId });
+          } else {
+            emit({
+              type: 'run.error',
+              runId,
+              conversationId: input.conversationId,
+              code: 'network',
+              message: err instanceof Error ? err.message : String(err),
+              retryable: true,
+            });
+          }
+        } finally {
+          activeRuns.delete(runId);
+          if (activeRunByConv.get(input.conversationId) === runId) {
+            activeRunByConv.delete(input.conversationId);
+          }
+          storage.flushWorkspaceAsync().catch((err) => {
+            console.warn('[storage] post-run flush failed:', err);
           });
         }
-      } finally {
-        activeRuns.delete(runId);
-        void storage.flushWorkspaceAsync();
-      }
-    })();
+      })();
+    });
 
     return { runId, turnId };
   });
 
   ipcMain.handle('run:cancel', (_e, runId: string) => {
-    activeRuns.get(runId)?.abort();
+    activeRuns.get(runId)?.controller.abort();
   });
 
   ipcMain.handle(
     'run:resolveApproval',
-    (_e, _runId: string, approvalId: string, resolution: ApprovalDecision | ApprovalResolution) => {
-      approvalGate.resolve(approvalId, resolution);
+    (_e, runId: string, approvalId: string, resolution: ApprovalDecision | ApprovalResolution) => {
+      if (runId && !activeRuns.has(runId)) {
+        return false;
+      }
+      return approvalGate.resolve(approvalId, resolution);
     }
   );
 }
 
-app.whenReady().then(() => {
-  if (process.platform !== 'darwin') {
-    Menu.setApplicationMenu(null);
-  }
-  storage = new LocalHarnessStorage();
-  documentStore = new LocalDocumentStore(
-    join(app.getPath('userData'), 'quiet-agent-data', 'documents'),
-    { htmlRenderer: renderHtmlPageOffscreen }
-  );
-  skillsManager = new LocalSkillsManager({
-    managedDir: join(app.getPath('userData'), 'quiet-agent-data', 'skills'),
-    statePath: join(app.getPath('userData'), 'quiet-agent-data', 'skills-state.json'),
-  });
-  mcpManager = new McpServerManager({
-    secretResolver: (serverId) => storage.getMcpServerSecrets(serverId),
-    onStateChanged: () => broadcastMcpStatusUpdated(),
-  });
-  registerIpcHandlers();
-  createWindow();
-
-  // Auto-connect enabled MCP servers in background without blocking window startup
-  for (const cfg of storage.listMcpServers()) {
-    if (cfg.enabled && cfg.autoConnect) {
-      void mcpManager.connect(cfg);
+app.whenReady()
+  .then(() => {
+    if (!gotSingleInstanceLock) return;
+    if (process.platform !== 'darwin') {
+      Menu.setApplicationMenu(null);
     }
-  }
+    storage = new LocalHarnessStorage();
+    documentStore = new LocalDocumentStore(
+      join(app.getPath('userData'), 'quiet-agent-data', 'documents'),
+      { htmlRenderer: renderHtmlPageOffscreen }
+    );
+    skillsManager = new LocalSkillsManager({
+      managedDir: join(app.getPath('userData'), 'quiet-agent-data', 'skills'),
+      statePath: join(app.getPath('userData'), 'quiet-agent-data', 'skills-state.json'),
+    });
+    mcpManager = new McpServerManager({
+      secretResolver: (serverId) => storage.getMcpServerSecrets(serverId),
+      onStateChanged: () => broadcastMcpStatusUpdated(),
+    });
+    registerIpcHandlers();
+    createWindow();
 
-  // Silently hydrate preset model metadata from models.dev in the background if cache is stale
-  if (storage.isModelsDevStale()) {
-    void refreshModelsDevInMain();
-  }
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+    // Auto-connect enabled MCP servers in background without blocking window startup
+    for (const cfg of storage.listMcpServers()) {
+      if (cfg.enabled && cfg.autoConnect) {
+        mcpManager.connect(cfg).catch((err) => {
+          console.warn('[mcp] auto-connect failed:', cfg.id, err);
+        });
+      }
     }
-  });
-});
 
-app.on('before-quit', () => {
-  if (storage) {
-    storage.flushWorkspaceSync();
+    // Silently hydrate preset model metadata from models.dev in the background if cache is stale
+    if (storage.isModelsDevStale()) {
+      refreshModelsDevInMain().catch((err) => {
+        console.warn('[models-dev] background refresh failed:', err);
+      });
+    }
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  })
+  .catch((err) => {
+    console.error('[main] Fatal startup error:', err);
+    app.quit();
+  });
+
+let isQuitting = false;
+app.on('before-quit', (event) => {
+  if (!gotSingleInstanceLock || isQuitting) return;
+  isQuitting = true;
+  event.preventDefault();
+
+  for (const run of activeRuns.values()) {
+    run.controller.abort();
   }
-  if (mcpManager) {
-    void mcpManager.disconnectAll();
+  for (const ctrl of activeTitleJobs.values()) {
+    ctrl.abort();
   }
+
+  const shutdown = async () => {
+    try {
+      if (mcpManager) {
+        await Promise.race([
+          mcpManager.disconnectAll(),
+          new Promise<void>((resolve) => setTimeout(resolve, 2_500)),
+        ]);
+      }
+    } catch (err) {
+      console.error('[quit] mcpManager.disconnectAll failed:', err);
+    }
+    try {
+      if (storage) {
+        await Promise.race([
+          storage.flushWorkspaceAsync(),
+          new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+        ]);
+        storage.flushWorkspaceSync();
+      }
+    } catch (err) {
+      console.error('[quit] workspace flush failed:', err);
+    }
+    app.quit();
+  };
+
+  void shutdown();
 });
 
 app.on('window-all-closed', () => {

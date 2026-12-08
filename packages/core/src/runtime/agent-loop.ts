@@ -2,6 +2,7 @@ import {
   buildContextUsageSnapshot,
   compactConversationHistory,
   DEFAULT_AUTO_COMPACT_THRESHOLD,
+  estimateSystemAndToolsTokens,
   shouldAutoCompact,
   sliceEffectiveContextItems,
 } from '../context/compaction.js';
@@ -176,14 +177,19 @@ function getLatestUserIntent(history: readonly ConversationItem[]): string | und
 const LEAKED_DSML_START_RE = /<[｜|]\s*(?:DSML|tool_calls_section_begin)\b/i;
 const PARTIAL_DSML_TAIL_RE = /<[｜|]?(?:\s*D(?:S(?:M(?:L(?:[｜|]?)?)?)?)?)?$/i;
 
-function computeSafeStreamFlushEnd(raw: string): { end: number; hitLeakedMarkup: boolean } {
-  const leakMatch = LEAKED_DSML_START_RE.exec(raw);
+function computeSafeStreamFlushEnd(
+  raw: string,
+  scanFrom = 0
+): { end: number; hitLeakedMarkup: boolean } {
+  const safeStart = Math.max(0, scanFrom);
+  const windowText = safeStart > 0 ? raw.slice(safeStart) : raw;
+  const leakMatch = LEAKED_DSML_START_RE.exec(windowText);
   if (leakMatch) {
-    return { end: leakMatch.index, hitLeakedMarkup: true };
+    return { end: safeStart + leakMatch.index, hitLeakedMarkup: true };
   }
-  const partialMatch = PARTIAL_DSML_TAIL_RE.exec(raw);
+  const partialMatch = PARTIAL_DSML_TAIL_RE.exec(windowText);
   if (partialMatch && partialMatch[0].length > 0) {
-    return { end: partialMatch.index, hitLeakedMarkup: false };
+    return { end: safeStart + partialMatch.index, hitLeakedMarkup: false };
   }
   return { end: raw.length, hitLeakedMarkup: false };
 }
@@ -299,6 +305,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   rebuildHistoryIndex();
 
   let autoCompactionsThisRun = 0;
+  const precomputedSystemAndToolsTokens = estimateSystemAndToolsTokens(systemPrompt, tools);
   const dirtyItemIds = new Set<string>();
   let lastDeltaPersistAt = 0;
 
@@ -343,11 +350,24 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
 
   try {
   for (let step = 0; step < maxSteps; step++) {
+    if (signal.aborted) {
+      yield { type: 'run.cancelled', runId, conversationId };
+      return;
+    }
     const stepTurnId = step === 0 ? turnId : `${turnId}_s${step}`;
     const stepToolCalls = new Map<string, ToolCallItem>();
     const stepItemsById = new Map<string, ConversationItem>();
-    let emittedCompleted = false;
     let providerEmittedUsage = false;
+
+    const finalizeStepAssistantMessages = () => {
+      for (const item of stepItemsById.values()) {
+        if (item.type === 'assistant_message' && item.status === 'streaming') {
+          const completed = { ...item, status: 'completed' as const };
+          stepItemsById.set(item.id, completed);
+          persist(completed);
+        }
+      }
+    };
 
     // Auto-compact older history when approaching the active model's context window
     if (autoCompact && autoCompactionsThisRun < 2) {
@@ -356,6 +376,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         modelContextWindow: model.contextWindowTokens,
         systemPrompt,
         tools,
+        precomputedSystemAndToolsTokens,
       });
       if (shouldAutoCompact(preUsage, autoCompactThreshold)) {
         try {
@@ -392,9 +413,18 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
             yield { type: 'usage.updated', runId, usage: outcome.usage };
           }
         } catch {
+          if (signal.aborted) {
+            yield { type: 'run.cancelled', runId, conversationId };
+            return;
+          }
           // Never abort the main agent turn if background auto-compaction fails
         }
       }
+    }
+
+    if (signal.aborted) {
+      yield { type: 'run.cancelled', runId, conversationId };
+      return;
     }
 
     const effectiveItems = pruneOldToolResultImages(sliceEffectiveContextItems(history));
@@ -475,7 +505,6 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
 
       if (ev.type === 'run.completed') {
         flushDirtyItems();
-        emittedCompleted = true;
         // Delay emitting final run.completed until we know whether tool calls need another turn
         continue;
       }
@@ -490,6 +519,12 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     }
 
     flushDirtyItems();
+    finalizeStepAssistantMessages();
+
+    if (signal.aborted) {
+      yield { type: 'run.cancelled', runId, conversationId };
+      return;
+    }
 
     if (!providerEmittedUsage) {
       yield {
@@ -500,6 +535,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           modelContextWindow: model.contextWindowTokens,
           systemPrompt,
           tools,
+          precomputedSystemAndToolsTokens,
         }),
       };
     }
@@ -511,7 +547,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         type: 'run.completed',
         runId,
         conversationId,
-        finishReason: emittedCompleted ? 'stop' : 'stop',
+        finishReason: 'stop',
       };
       return;
     }
@@ -520,11 +556,46 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
 
     // Execute each requested tool call with 4-tier permission, Decision Model, and Sandbox governance
     for (const tc of pendingCalls) {
-      let parsedArgs: Record<string, unknown> = {};
+      if (signal.aborted) {
+        yield { type: 'run.cancelled', runId, conversationId };
+        return;
+      }
+      let parsedArgs: Record<string, unknown> | null = null;
+      let argsParseError: string | null = null;
       try {
-        parsedArgs = tc.argumentsJson ? (JSON.parse(tc.argumentsJson) as Record<string, unknown>) : {};
-      } catch {
-        parsedArgs = {};
+        const raw = tc.argumentsJson.trim() ? (JSON.parse(tc.argumentsJson) as unknown) : {};
+        if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+          parsedArgs = raw as Record<string, unknown>;
+        } else {
+          argsParseError = '工具参数必须是 JSON 对象（Object），不能为 null、数组或原始值。';
+        }
+      } catch (e) {
+        argsParseError = `工具参数 JSON 解析失败：${e instanceof Error ? e.message : String(e)}`;
+      }
+
+      if (!parsedArgs || argsParseError) {
+        const errMessage = argsParseError ?? '工具参数无效';
+        persist({ ...tc, status: 'failed' });
+        yield {
+          type: 'tool_call.failed',
+          runId,
+          itemId: tc.id,
+          callId: tc.callId,
+          errorMessage: errMessage,
+        };
+        const invalidArgsResult: ToolResultItem = {
+          id: `${stepTurnId}_res_${tc.callId}`,
+          conversationId,
+          turnId: stepTurnId,
+          createdAt: new Date().toISOString(),
+          type: 'tool_result',
+          callId: tc.callId,
+          toolName: tc.toolName,
+          outputText: `${errMessage} 请修正后重新以合法 JSON 对象格式调用该工具。`,
+          isError: true,
+        };
+        persist(invalidArgsResult);
+        continue;
       }
 
       const commandAnalysis =
@@ -817,6 +888,10 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         skills,
         mcp,
       });
+      if (signal.aborted) {
+        yield { type: 'run.cancelled', runId, conversationId };
+        return;
+      }
       const durationMs = Date.now() - startedAt;
 
       if (res.artifact) {
@@ -890,6 +965,11 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       };
       persist(toolResultItem);
     }
+  }
+
+  if (signal.aborted) {
+    yield { type: 'run.cancelled', runId, conversationId };
+    return;
   }
 
   // Reached maxSteps while still calling tools: run one final wrap-up turn with
@@ -972,7 +1052,10 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         continue;
       }
       wrapRawText += ev.delta;
-      const { end, hitLeakedMarkup } = computeSafeStreamFlushEnd(wrapRawText);
+      const { end, hitLeakedMarkup } = computeSafeStreamFlushEnd(
+        wrapRawText,
+        Math.max(0, wrapEmittedLen - 32)
+      );
       if (hitLeakedMarkup) {
         wrapHitLeak = true;
       }
@@ -1013,31 +1096,41 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
 
   flushDirtyItems();
 
+  if (signal.aborted) {
+    yield { type: 'run.cancelled', runId, conversationId };
+    return;
+  }
+
   // If the model still produced no usable summary (e.g. relay emitted only leaked DSML),
   // emit a clean human-readable wrap-up notice so the user never sees blank/broken output.
   if (wrapEmittedProse.trim().length === 0) {
     const fallbackText = `已达到本轮工具调用步数上限（${maxSteps} 步），以上工具步骤均已执行完毕。如需继续执行剩余检查或操作，请回复「继续」。`;
     const fallbackItemId = wrapAssistantItemId ?? `${wrapUpTurnId}_fallback`;
     if (!wrapItemsById.has(fallbackItemId)) {
-      const fallbackItem: ConversationItem = {
+      const emptyFallbackItem: ConversationItem = {
         id: fallbackItemId,
         conversationId,
         turnId: wrapUpTurnId,
         createdAt: new Date().toISOString(),
         type: 'assistant_message',
-        text: fallbackText,
-        status: 'completed',
+        text: '',
+        status: 'streaming',
         modelId: model.id,
       };
-      persist(fallbackItem);
-      yield { type: 'item.added', runId, item: fallbackItem };
-    } else {
-      const cur = wrapItemsById.get(fallbackItemId);
-      if (cur?.type === 'assistant_message') {
-        persist({ ...cur, text: fallbackText, status: 'completed' });
-      }
+      wrapItemsById.set(fallbackItemId, emptyFallbackItem);
+      persist(emptyFallbackItem);
+      yield { type: 'item.added', runId, item: emptyFallbackItem };
+    }
+    const cur = wrapItemsById.get(fallbackItemId);
+    if (cur?.type === 'assistant_message') {
+      persist({ ...cur, text: fallbackText, status: 'completed' });
     }
     yield { type: 'text.delta', runId, itemId: fallbackItemId, delta: fallbackText };
+  } else if (wrapAssistantItemId) {
+    const cur = wrapItemsById.get(wrapAssistantItemId);
+    if (cur?.type === 'assistant_message' && cur.status === 'streaming') {
+      persist({ ...cur, status: 'completed' });
+    }
   }
 
   yield { type: 'run.completed', runId, conversationId, finishReason: 'tool_limit' };

@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -236,5 +236,44 @@ describe('LocalSkillsManager lifecycle (install, update, workspace discovery, us
 
     const removed = mgr.removeSkill(installRes.skill!.id);
     expect(removed.ok).toBe(true);
+  });
+
+  it('round-trips YAML special characters and rejects dangling symlinks escaping skill directory', async () => {
+    const serialized = serializeSkillMarkdown(
+      {
+        name: 'Quote "Guard" \\ Backslash',
+        description: 'Checks "alpha, beta", \\n escapes, and colons: ok',
+        version: '1.0.0',
+        tags: ['lint,fast', 'quote"tag', 'path\\sep'],
+      },
+      'Checklist body'
+    );
+    const parsed = parseSkillMarkdown(serialized, 'quote-guard');
+    expect(parsed.name).toBe('Quote "Guard" \\ Backslash');
+    expect(parsed.description).toBe('Checks "alpha, beta", \\n escapes, and colons: ok');
+    expect(parsed.tags).toEqual(['lint,fast', 'quote"tag', 'path\\sep']);
+
+    const dataRoot = makeTempDir('quiet-skill-sym-data-');
+    const wsRoot = makeTempDir('quiet-skill-sym-ws-');
+    const skillDir = join(wsRoot, '.quiet-agent', 'skills', 'sym-skill');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, 'SKILL.md'),
+      '---\nname: "Sym Skill"\ndescription: "Symlink test"\n---\nBody',
+      'utf-8'
+    );
+    symlinkSync(join(wsRoot, '../../nonexistent-secret.txt'), join(skillDir, 'escape-ref.md'));
+
+    const mgr = new LocalSkillsManager({
+      managedDir: join(dataRoot, 'skills'),
+      statePath: join(dataRoot, 'skills-state.json'),
+    });
+    const res = mgr.readSkillForTool({
+      slug: 'sym-skill',
+      file: 'escape-ref.md',
+      workspaceRoot: wsRoot,
+    });
+    expect(res.isError).toBe(true);
+    expect(res.outputText).toMatch(/越界|符号链接/);
   });
 });

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
 import {
   BookOpen,
   ChevronDown,
@@ -19,7 +19,7 @@ import {
   Sparkles,
   Terminal,
 } from 'lucide-react';
-import type { AgentMode, AttachmentItem } from '@quiet-agent/core';
+import type { AgentMode, ApprovalResolution, AttachmentItem } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { GlisseSegmented } from './GlisseSegmented';
@@ -29,6 +29,7 @@ import { CopyIconMorph } from './CopyIconMorph';
 import { ApprovalCard } from './ApprovalCard';
 import { HighlightedCode } from './HighlightedCode';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
+import { ErrorBoundary } from './ErrorBoundary';
 import type { ChatTurn, CompactionBannerState, TraceStepItem } from '../data/seedData';
 import { formatTokensCompact } from '../utils/time';
 import { formatAttachmentSize } from '../utils/attachments';
@@ -494,7 +495,9 @@ export function ConversationStage() {
   const activeConvId = useAppStore((s) => s.activeConvId);
   const loadingConvId = useAppStore((s) => s.loadingConvId);
   const runningId = useAppStore((s) => s.runningId);
-  const turnsByConv = useAppStore((s) => s.turnsByConv);
+  const loadedTurns = useAppStore((s) =>
+    s.activeConvId ? s.turnsByConv[s.activeConvId] : undefined
+  );
   const agentMode = useAppStore((s) => s.settings.activeAgentMode);
   const setAgentMode = useAppStore((s) => s.setAgentMode);
   const setDraft = useAppStore((s) => s.setDraft);
@@ -526,6 +529,11 @@ export function ConversationStage() {
   });
   const userPausedTraceFollowRef = useRef(false);
   const proseAnchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyTimerRefs = useRef<{
+    code: ReturnType<typeof setTimeout> | null;
+    turn: ReturnType<typeof setTimeout> | null;
+    user: ReturnType<typeof setTimeout> | null;
+  }>({ code: null, turn: null, user: null });
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
@@ -533,13 +541,10 @@ export function ConversationStage() {
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [editingInitialText, setEditingInitialText] = useState('');
   const [editingHasText, setEditingHasText] = useState(false);
-  const [expandedTraceSteps, setExpandedTraceSteps] = useState<Record<string, boolean>>({});
-  const [expandedCompactions, setExpandedCompactions] = useState<Record<string, boolean>>({});
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentItem | null>(null);
 
   useSmoothWheelScroll(stageScrollRef);
 
-  const loadedTurns = activeConvId ? turnsByConv[activeConvId] : undefined;
   const turns: ChatTurn[] = loadedTurns ?? [];
   const isLoadingConv = Boolean(
     activeConvId &&
@@ -633,6 +638,9 @@ export function ConversationStage() {
   useEffect(() => {
     return () => {
       if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
+      if (copyTimerRefs.current.code) clearTimeout(copyTimerRefs.current.code);
+      if (copyTimerRefs.current.turn) clearTimeout(copyTimerRefs.current.turn);
+      if (copyTimerRefs.current.user) clearTimeout(copyTimerRefs.current.user);
     };
   }, []);
 
@@ -707,16 +715,25 @@ export function ConversationStage() {
       prev.lastStatus === 'streaming' &&
       lastTurn.status === 'completed';
 
+    let rafId = 0;
     if (startedNewOrRegeneratedTurn) {
       userPausedTraceFollowRef.current = false;
-      if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
-      requestAnimationFrame(() => {
+      if (proseAnchorTimerRef.current) {
+        clearTimeout(proseAnchorTimerRef.current);
+        proseAnchorTimerRef.current = null;
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
         const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
         if (lastTurnEl) scrollElementToTop(lastTurnEl, 'smooth');
       });
     } else if (transitionedToFinalProse || finishedWaterfallTurn) {
-      if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
-      requestAnimationFrame(() => {
+      if (proseAnchorTimerRef.current) {
+        clearTimeout(proseAnchorTimerRef.current);
+        proseAnchorTimerRef.current = null;
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
         const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
         if (!lastTurnEl) return;
         const scRect = el.getBoundingClientRect();
@@ -725,6 +742,7 @@ export function ConversationStage() {
         if (turnRect.top <= scRect.bottom + 160) {
           scrollElementToTop(lastTurnEl, 'smooth');
           proseAnchorTimerRef.current = setTimeout(() => {
+            proseAnchorTimerRef.current = null;
             if (!userPausedTraceFollowRef.current) {
               anchorToProseTop(el);
             }
@@ -734,6 +752,9 @@ export function ConversationStage() {
         updateScrollDownCue();
       });
     }
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [
     activeConvId,
     turns.length,
@@ -787,33 +808,45 @@ export function ConversationStage() {
     };
   }, [isWorkingPhase, traceCount, approvalSig, followWorkingTail, updateScrollDownCue]);
 
-  const scrollToLatest = () => {
+  const scrollToLatest = useCallback(() => {
     const el = stageScrollRef.current;
     if (!el) return;
     userPausedTraceFollowRef.current = false;
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-  };
+  }, []);
 
-  const copyText = async (
+  const copyText = useCallback(async (
     text: string,
     mode: { kind: 'code'; id: string } | { kind: 'turn'; id: string } | { kind: 'user'; id: string }
   ) => {
     try {
       await navigator.clipboard.writeText(text);
       if (mode.kind === 'code') {
+        if (copyTimerRefs.current.code) clearTimeout(copyTimerRefs.current.code);
         setCopiedCodeId(mode.id);
-        setTimeout(() => setCopiedCodeId((cur) => (cur === mode.id ? null : cur)), 1600);
+        copyTimerRefs.current.code = setTimeout(() => {
+          copyTimerRefs.current.code = null;
+          setCopiedCodeId((cur) => (cur === mode.id ? null : cur));
+        }, 1600);
       } else if (mode.kind === 'user') {
+        if (copyTimerRefs.current.user) clearTimeout(copyTimerRefs.current.user);
         setCopiedUserId(mode.id);
-        setTimeout(() => setCopiedUserId((cur) => (cur === mode.id ? null : cur)), 1600);
+        copyTimerRefs.current.user = setTimeout(() => {
+          copyTimerRefs.current.user = null;
+          setCopiedUserId((cur) => (cur === mode.id ? null : cur));
+        }, 1600);
       } else {
+        if (copyTimerRefs.current.turn) clearTimeout(copyTimerRefs.current.turn);
         setCopiedTurnId(mode.id);
-        setTimeout(() => setCopiedTurnId((cur) => (cur === mode.id ? null : cur)), 1600);
+        copyTimerRefs.current.turn = setTimeout(() => {
+          copyTimerRefs.current.turn = null;
+          setCopiedTurnId((cur) => (cur === mode.id ? null : cur));
+        }, 1600);
       }
     } catch {
       showToast('复制失败，请检查剪贴板权限');
     }
-  };
+  }, [showToast]);
 
   const syncEditTextareaHeight = useCallback((growOnly = false) => {
     const ta = editTextareaRef.current;
@@ -855,11 +888,36 @@ export function ConversationStage() {
     setPreviewAttachment(null);
   }, []);
 
-  const handleToggleTraceStep = useCallback((stepId: string) => {
-    setExpandedTraceSteps((prev) => ({
-      ...prev,
-      [stepId]: !prev[stepId],
-    }));
+  const handleResolveApproval = useCallback(
+    (turnId: string, approvalId: string, resolution: ApprovalResolution) => {
+      userPausedTraceFollowRef.current = false;
+      if (activeConvId) {
+        resolveTurnApproval(activeConvId, turnId, approvalId, resolution);
+      }
+    },
+    [activeConvId, resolveTurnApproval]
+  );
+
+  const handleToggleTurnTrace = useCallback(
+    (turnId: string) => {
+      if (activeConvId) {
+        toggleTurnTrace(activeConvId, turnId);
+      }
+    },
+    [activeConvId, toggleTurnTrace]
+  );
+
+  const handleRegenerateTurn = useCallback(
+    (turnId: string) => {
+      if (activeConvId) {
+        void regenerateTurn(activeConvId, turnId);
+      }
+    },
+    [activeConvId, regenerateTurn]
+  );
+
+  const handleEditHasTextChange = useCallback((hasText: boolean) => {
+    setEditingHasText(hasText);
   }, []);
 
   useEffect(() => {
@@ -879,69 +937,6 @@ export function ConversationStage() {
     });
     return () => cancelAnimationFrame(rafId);
   }, [editingTurnId, syncEditTextareaHeight]);
-
-  const renderCompactionBanner = (banner: CompactionBannerState) => {
-    const open = Boolean(expandedCompactions[banner.id]);
-    const saved = Math.max(0, banner.tokensBefore - banner.tokensAfter);
-    const titlePrefix = banner.automatic ? '已自动压缩较早上下文' : '已压缩较早上下文';
-    const metaParts: string[] = [];
-    if (banner.compactedTurns && banner.compactedTurns > 0) {
-      metaParts.push(`${banner.compactedTurns} 轮对话`);
-    }
-    if (saved > 0) {
-      metaParts.push(`节省 ${formatTokensCompact(saved)} tokens`);
-    }
-    return (
-      <div key={banner.id} className={`compaction-divider${open ? ' open' : ''}`}>
-        <div className="compaction-divider-bar">
-          <span className="compaction-divider-rule" aria-hidden="true" />
-          <button
-            type="button"
-            className="compaction-divider-pill"
-            aria-expanded={open}
-            title="点击展开或收起上下文压缩摘要"
-            onClick={() =>
-              setExpandedCompactions((prev) => ({ ...prev, [banner.id]: !prev[banner.id] }))
-            }
-          >
-            <Minimize2 size={12} strokeWidth={1.7} />
-            <span>{titlePrefix}</span>
-            {metaParts.length > 0 && (
-              <span className="compaction-divider-meta">· {metaParts.join(' · ')}</span>
-            )}
-            <ChevronDown size={12.5} strokeWidth={1.6} className="compaction-divider-chevron" />
-          </button>
-          <span className="compaction-divider-rule" aria-hidden="true" />
-        </div>
-        <div className="compaction-summary-shell" aria-hidden={!open}>
-          <div className="compaction-summary-inner">
-            <div className="compaction-summary-card">
-              <div className="compaction-summary-head">
-                <span>上下文摘要快照</span>
-                <span className="mono">
-                  {formatTokensCompact(banner.tokensBefore)} → {formatTokensCompact(banner.tokensAfter)} tokens
-                </span>
-              </div>
-              <div className="compaction-summary-prose">
-                <MarkdownProse content={banner.summaryText} streaming={false} mode="stream" />
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  };
-
-  const renderTurnProseText = (turn: ChatTurn): string => {
-    const parts: string[] = [];
-    if (turn.proseParagraphs) parts.push(...turn.proseParagraphs);
-    if (turn.proseHeading) parts.push(`## ${turn.proseHeading}`);
-    if (turn.proseBullets) {
-      parts.push(...turn.proseBullets.map((b) => `- **${b.bold}**：${b.body}`));
-    }
-    if (turn.streamChunks?.length) parts.push(turn.streamChunks.join(''));
-    return parts.join('\n\n');
-  };
 
   return (
     <div className="workspace-view" id="workspaceView">
@@ -1002,318 +997,33 @@ export function ConversationStage() {
           <div className="reading-container" id="chatStream" aria-busy="true" />
         ) : (
           <div key={activeConvId} className="reading-container stage-slide-in" id="chatStream">
-            {turns.map((turn) => {
-              const isEditing = editingTurnId === turn.id;
-              return (
-              <div key={turn.id} className="turn">
-                {turn.compactionsBefore?.map((banner) => renderCompactionBanner(banner))}
-                <div className={`user-row${isEditing ? ' is-editing' : ''}`}>
-                  <div className={`user-bubble-wrap${isEditing ? ' is-editing' : ''}`}>
-                    {isEditing ? (
-                      <div className="user-edit-card">
-                        <textarea
-                          key={turn.id}
-                          ref={editTextareaRef}
-                          className="user-edit-textarea"
-                          rows={2}
-                          defaultValue={editingInitialText}
-                          placeholder="修改消息内容…"
-                          onCompositionStart={() => {
-                            editComposingRef.current = true;
-                          }}
-                          onCompositionEnd={(e) => {
-                            editComposingRef.current = false;
-                            setEditingHasText(Boolean(e.currentTarget.value.trim()));
-                            syncEditTextareaHeight(false);
-                          }}
-                          onBlur={() => {
-                            editComposingRef.current = false;
-                          }}
-                          onChange={(e) => {
-                            const nativeComposing = Boolean(
-                              (e.nativeEvent as InputEvent | undefined)?.isComposing
-                            );
-                            if (editComposingRef.current || nativeComposing) {
-                              syncEditTextareaHeight(true);
-                              return;
-                            }
-                            setEditingHasText(Boolean(e.target.value.trim()));
-                            syncEditTextareaHeight(false);
-                          }}
-                          onKeyDown={(e) => {
-                            const composing =
-                              editComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
-                            if (e.key === 'Escape' && !composing) {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              cancelEditTurn();
-                              return;
-                            }
-                            if (e.key === 'Enter' && !e.shiftKey && !composing) {
-                              e.preventDefault();
-                              void submitEditTurn();
-                            }
-                          }}
-                        />
-                        <div className="user-edit-footer">
-                          <span className="user-edit-hint">Enter 发送 · Shift+Enter 换行 · Esc 取消</span>
-                          <div className="user-edit-actions">
-                            <button
-                              type="button"
-                              className="btn-ghost user-edit-cancel"
-                              onClick={cancelEditTurn}
-                            >
-                              取消
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-primary user-edit-submit"
-                              disabled={!editingHasText || Boolean(runningId)}
-                              onClick={() => void submitEditTurn()}
-                            >
-                              保存并发送
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <>
-                        {turn.attachments && turn.attachments.length > 0 && (
-                          <div className="user-attachments">
-                            {turn.attachments.map((att) =>
-                              att.imageDataUrl ? (
-                                <button
-                                  key={att.id}
-                                  type="button"
-                                  className="user-attach-img-btn"
-                                  title={`${att.name} · ${formatAttachmentSize(att.sizeBytes)}（点击查看大图）`}
-                                  onClick={() => setPreviewAttachment(att)}
-                                >
-                                  <img src={att.imageDataUrl} alt={att.name} className="user-attach-thumb" />
-                                </button>
-                              ) : (
-                                <button
-                                  key={att.id}
-                                  type="button"
-                                  className="user-attach-file-pill"
-                                  title={
-                                    att.textContent !== undefined || (att.pageImages && att.pageImages.length > 0)
-                                      ? `${att.name} · ${formatAttachmentSize(att.sizeBytes)}（点击预览内容）`
-                                      : `${att.name} · ${formatAttachmentSize(att.sizeBytes)}`
-                                  }
-                                  onClick={() => {
-                                    if (att.textContent !== undefined || (att.pageImages && att.pageImages.length > 0)) {
-                                      setPreviewAttachment(att);
-                                    }
-                                  }}
-                                >
-                                  <Paperclip size={11.5} strokeWidth={1.7} />
-                                  <span className="mono user-attach-ext">{att.extLabel}</span>
-                                  <span className="user-attach-name truncate">{att.name}</span>
-                                  <span className="mono user-attach-size">
-                                    {att.documentMeta
-                                      ? `${att.documentMeta.pageCount}页 · ${formatAttachmentSize(att.sizeBytes)}`
-                                      : formatAttachmentSize(att.sizeBytes)}
-                                  </span>
-                                </button>
-                              )
-                            )}
-                          </div>
-                        )}
-                        {turn.userText && <div className="user-bubble">{turn.userText}</div>}
-                        <div className={`user-bubble-actions${copiedUserId === turn.id ? ' is-copied' : ''}`}>
-                          {turn.userText && (
-                            <button
-                              type="button"
-                              className="msg-action-btn"
-                              title={copiedUserId === turn.id ? '已复制' : '复制消息'}
-                              onClick={() => void copyText(turn.userText, { kind: 'user', id: turn.id })}
-                            >
-                              <CopyIconMorph copied={copiedUserId === turn.id} size={14} />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="msg-action-btn"
-                            title={runningId ? '输出中暂不可编辑' : '编辑并重新发送'}
-                            disabled={Boolean(runningId)}
-                            onClick={() => startEditTurn(turn)}
-                          >
-                            <Pencil size={13.5} strokeWidth={1.6} />
-                          </button>
-                        </div>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {/* Whisper-quiet Collapsible Thinking & Tool Timeline */}
-                {turn.traceSummary && (
-                  <div className={`trace-block${turn.traceOpen ? ' open' : ''}`}>
-                    <button
-                      type="button"
-                      className="trace-toggle"
-                      onClick={() => activeConvId && toggleTurnTrace(activeConvId, turn.id)}
-                    >
-                      <Lightbulb size={14} strokeWidth={1.5} />
-                      <span className={turn.traceRunning ? 'shimmer' : ''}>{turn.traceSummary}</span>
-                      <ChevronDown className="chevron" size={13} strokeWidth={1.5} />
-                    </button>
-                    <div className="trace-timeline-shell">
-                      <div className="trace-timeline-inner">
-                        <div className="trace-timeline">
-                          {(turn.traceSteps ?? []).map((step) => (
-                            <TraceStepRow
-                              key={step.id}
-                              step={step}
-                              isExpanded={Boolean(expandedTraceSteps[step.id])}
-                              onToggle={handleToggleTraceStep}
-                              onOpenArtifact={openArtifact}
-                              onRequestOpenExternalLink={requestOpenExternalLink}
-                            />
-                          ))}
-                          {turn.traceRunning &&
-                            !(turn.traceSteps ?? []).some((st) => st.status === 'running') && (
-                              <div className="trace-working-foot shimmer">正在处理…</div>
-                            )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Inline Minimalist Paper Approval Cards (supports multi-tool turns & Decision Model evaluation) */}
-                {turn.approvals && turn.approvals.length > 0 && (
-                  <div className="approval-stack">
-                    {turn.approvals.map((appr) => (
-                      <ApprovalCard
-                        key={appr.id}
-                        approval={appr}
-                        onResolve={(resolution) => {
-                          userPausedTraceFollowRef.current = false;
-                          if (activeConvId) {
-                            resolveTurnApproval(activeConvId, turn.id, appr.id, resolution);
-                          }
-                        }}
-                      />
-                    ))}
-                  </div>
-                )}
-
-                {/* Frameless Editorial Serif Response */}
-                <article className="agent-prose">
-                  {turn.proseParagraphs?.map((p, idx) => (
-                    <p key={idx}>{p}</p>
-                  ))}
-
-                  {turn.proseHeading && <h2>{turn.proseHeading}</h2>}
-
-                  {turn.proseBullets && (
-                    <ul>
-                      {turn.proseBullets.map((b, idx) => (
-                        <li key={idx}>
-                          <strong>{b.bold}</strong>：{b.body}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-
-                  {turn.table && (
-                    <div className="editorial-table-wrap">
-                      <table className="editorial-table">
-                        <thead>
-                          <tr>
-                            {turn.table.headers.map((h) => (
-                              <th key={h}>{h}</th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {turn.table.rows.map((row, rIdx) => (
-                            <tr key={rIdx}>
-                              {row.map((cell, cIdx) => (
-                                <td key={cIdx}>{cIdx === 0 ? <strong>{cell}</strong> : cell}</td>
-                              ))}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-
-                  {turn.codeBlock && (
-                    <div className="code-card">
-                      <div className="code-header">
-                        <span className="mono">{turn.codeBlock.title}</span>
-                        <button
-                          type="button"
-                          className="btn-ghost"
-                          style={{ height: 22, fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                          onClick={() => void copyText(turn.codeBlock!.code, { kind: 'code', id: turn.id })}
-                        >
-                          <CopyIconMorph copied={copiedCodeId === turn.id} size={12} />
-                          <span>{copiedCodeId === turn.id ? '已复制' : '复制'}</span>
-                        </button>
-                      </div>
-                      <HighlightedCode
-                        code={turn.codeBlock.code}
-                        language={turn.codeBlock.language}
-                        streaming={turn.codeBlock.streaming}
-                      />
-                    </div>
-                  )}
-
-                  {/* Streamed Markdown prose with Demo-grade Ink Blur-Reveal & Spotlight Waterfall */}
-                  {turn.streamChunks && turn.streamChunks.length > 0 && (
-                    <MarkdownProse
-                      content={turn.streamChunks.join('')}
-                      streaming={turn.status === 'streaming'}
-                      mode={turn.waterfall ? 'waterfall' : 'stream'}
-                    />
-                  )}
-
-                  {turn.status === 'error' && turn.errorMessage && (
-                    <div
-                      style={{
-                        borderLeft: '2px solid var(--status-danger)',
-                        background: 'rgba(198, 67, 62, 0.06)',
-                        padding: '10px 14px',
-                        borderRadius: 'var(--radius-sm)',
-                        fontSize: 13,
-                        color: 'var(--status-danger)',
-                      }}
-                    >
-                      {turn.errorMessage}
-                    </div>
-                  )}
-                </article>
-
-                {/* Subtle Message Footer Actions */}
-                {turn.status !== 'streaming' && (
-                  <div className="msg-actions">
-                    <button
-                      type="button"
-                      className="msg-action-btn"
-                      title={copiedTurnId === turn.id ? '已复制' : '复制全文'}
-                      onClick={() => void copyText(renderTurnProseText(turn), { kind: 'turn', id: turn.id })}
-                    >
-                      <CopyIconMorph copied={copiedTurnId === turn.id} size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      className="msg-action-btn"
-                      title="退回此条消息重新生成"
-                      onClick={() => activeConvId && void regenerateTurn(activeConvId, turn.id)}
-                    >
-                      <RotateCcw size={15} strokeWidth={1.5} />
-                    </button>
-                  </div>
-                )}
-
-                {turn.compactionsAfter?.map((banner) => renderCompactionBanner(banner))}
-              </div>
-              );
-            })}
+            {turns.map((turn) => (
+              <TurnRow
+                key={turn.id}
+                turn={turn}
+                isEditing={editingTurnId === turn.id}
+                isRunning={Boolean(runningId)}
+                copiedCode={copiedCodeId === turn.id}
+                copiedTurn={copiedTurnId === turn.id}
+                copiedUser={copiedUserId === turn.id}
+                editingInitialText={editingTurnId === turn.id ? editingInitialText : ''}
+                editingHasText={editingTurnId === turn.id ? editingHasText : false}
+                editTextareaRef={editTextareaRef}
+                editComposingRef={editComposingRef}
+                onEditHasTextChange={handleEditHasTextChange}
+                onSyncEditTextareaHeight={syncEditTextareaHeight}
+                onStartEdit={startEditTurn}
+                onCancelEdit={cancelEditTurn}
+                onSubmitEdit={submitEditTurn}
+                onCopyText={copyText}
+                onPreviewAttachment={setPreviewAttachment}
+                onToggleTrace={handleToggleTurnTrace}
+                onOpenArtifact={openArtifact}
+                onRequestOpenExternalLink={requestOpenExternalLink}
+                onResolveApproval={handleResolveApproval}
+                onRegenerate={handleRegenerateTurn}
+              />
+            ))}
           </div>
         )}
       </div>
@@ -1324,3 +1034,466 @@ export function ConversationStage() {
     </div>
   );
 }
+
+function formatTurnProseForCopy(turn: ChatTurn): string {
+  const parts: string[] = [];
+  if (turn.proseParagraphs) parts.push(...turn.proseParagraphs);
+  if (turn.proseHeading) parts.push(`## ${turn.proseHeading}`);
+  if (turn.proseBullets) {
+    parts.push(...turn.proseBullets.map((b) => `- **${b.bold}**：${b.body}`));
+  }
+  if (turn.streamChunks?.length) parts.push(turn.streamChunks.join(''));
+  return parts.join('\n\n');
+}
+
+const CompactionBannerItem = memo(function CompactionBannerItem({
+  banner,
+  open,
+  onToggle,
+}: {
+  banner: CompactionBannerState;
+  open: boolean;
+  onToggle: (id: string) => void;
+}) {
+  const saved = Math.max(0, banner.tokensBefore - banner.tokensAfter);
+  const titlePrefix = banner.automatic ? '已自动压缩较早上下文' : '已压缩较早上下文';
+  const metaParts: string[] = [];
+  if (banner.compactedTurns && banner.compactedTurns > 0) {
+    metaParts.push(`${banner.compactedTurns} 轮对话`);
+  }
+  if (saved > 0) {
+    metaParts.push(`节省 ${formatTokensCompact(saved)} tokens`);
+  }
+  return (
+    <div className={`compaction-divider${open ? ' open' : ''}`}>
+      <div className="compaction-divider-bar">
+        <span className="compaction-divider-rule" aria-hidden="true" />
+        <button
+          type="button"
+          className="compaction-divider-pill"
+          aria-expanded={open}
+          title="点击展开或收起上下文压缩摘要"
+          onClick={() => onToggle(banner.id)}
+        >
+          <Minimize2 size={12} strokeWidth={1.7} />
+          <span>{titlePrefix}</span>
+          {metaParts.length > 0 && (
+            <span className="compaction-divider-meta">· {metaParts.join(' · ')}</span>
+          )}
+          <ChevronDown size={12.5} strokeWidth={1.6} className="compaction-divider-chevron" />
+        </button>
+        <span className="compaction-divider-rule" aria-hidden="true" />
+      </div>
+      <div className="compaction-summary-shell" aria-hidden={!open}>
+        <div className="compaction-summary-inner">
+          {open && (
+            <div className="compaction-summary-card">
+              <div className="compaction-summary-head">
+                <span>上下文摘要快照</span>
+                <span className="mono">
+                  {formatTokensCompact(banner.tokensBefore)} → {formatTokensCompact(banner.tokensAfter)} tokens
+                </span>
+              </div>
+              <div className="compaction-summary-prose">
+                <MarkdownProse content={banner.summaryText} streaming={false} mode="stream" />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+interface TurnRowProps {
+  turn: ChatTurn;
+  isEditing: boolean;
+  isRunning: boolean;
+  copiedCode: boolean;
+  copiedTurn: boolean;
+  copiedUser: boolean;
+  editingInitialText: string;
+  editingHasText: boolean;
+  editTextareaRef: RefObject<HTMLTextAreaElement | null>;
+  editComposingRef: MutableRefObject<boolean>;
+  onEditHasTextChange: (hasText: boolean) => void;
+  onSyncEditTextareaHeight: (growOnly?: boolean) => void;
+  onStartEdit: (turn: ChatTurn) => void;
+  onCancelEdit: () => void;
+  onSubmitEdit: () => Promise<void>;
+  onCopyText: (
+    text: string,
+    mode: { kind: 'code'; id: string } | { kind: 'turn'; id: string } | { kind: 'user'; id: string }
+  ) => Promise<void>;
+  onPreviewAttachment: (att: AttachmentItem) => void;
+  onToggleTrace: (turnId: string) => void;
+  onOpenArtifact: (artifactId: string) => void;
+  onRequestOpenExternalLink: (url: string, label?: string) => void;
+  onResolveApproval: (turnId: string, approvalId: string, resolution: ApprovalResolution) => void;
+  onRegenerate: (turnId: string) => void;
+}
+
+const TurnRow = memo(function TurnRow({
+  turn,
+  isEditing,
+  isRunning,
+  copiedCode,
+  copiedTurn,
+  copiedUser,
+  editingInitialText,
+  editingHasText,
+  editTextareaRef,
+  editComposingRef,
+  onEditHasTextChange,
+  onSyncEditTextareaHeight,
+  onStartEdit,
+  onCancelEdit,
+  onSubmitEdit,
+  onCopyText,
+  onPreviewAttachment,
+  onToggleTrace,
+  onOpenArtifact,
+  onRequestOpenExternalLink,
+  onResolveApproval,
+  onRegenerate,
+}: TurnRowProps) {
+  const [expandedTraceSteps, setExpandedTraceSteps] = useState<Record<string, boolean>>({});
+  const [expandedCompactions, setExpandedCompactions] = useState<Record<string, boolean>>({});
+
+  const handleToggleTraceStep = useCallback((stepId: string) => {
+    setExpandedTraceSteps((prev) => ({
+      ...prev,
+      [stepId]: !prev[stepId],
+    }));
+  }, []);
+
+  const handleToggleCompaction = useCallback((bannerId: string) => {
+    setExpandedCompactions((prev) => ({
+      ...prev,
+      [bannerId]: !prev[bannerId],
+    }));
+  }, []);
+
+  const streamedText = turn.streamChunks && turn.streamChunks.length > 0 ? turn.streamChunks.join('') : '';
+
+  return (
+    <div className="turn">
+      {turn.compactionsBefore?.map((banner) => (
+        <CompactionBannerItem
+          key={banner.id}
+          banner={banner}
+          open={Boolean(expandedCompactions[banner.id])}
+          onToggle={handleToggleCompaction}
+        />
+      ))}
+      <div className={`user-row${isEditing ? ' is-editing' : ''}`}>
+        <div className={`user-bubble-wrap${isEditing ? ' is-editing' : ''}`}>
+          {isEditing ? (
+            <div className="user-edit-card">
+              <textarea
+                key={turn.id}
+                ref={editTextareaRef}
+                className="user-edit-textarea"
+                rows={2}
+                defaultValue={editingInitialText}
+                placeholder="修改消息内容…"
+                onCompositionStart={() => {
+                  editComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  editComposingRef.current = false;
+                  onEditHasTextChange(Boolean(e.currentTarget.value.trim()));
+                  onSyncEditTextareaHeight(false);
+                }}
+                onBlur={() => {
+                  editComposingRef.current = false;
+                }}
+                onChange={(e) => {
+                  const nativeComposing = Boolean(
+                    (e.nativeEvent as InputEvent | undefined)?.isComposing
+                  );
+                  if (editComposingRef.current || nativeComposing) {
+                    onSyncEditTextareaHeight(true);
+                    return;
+                  }
+                  onEditHasTextChange(Boolean(e.target.value.trim()));
+                  onSyncEditTextareaHeight(false);
+                }}
+                onKeyDown={(e) => {
+                  const composing =
+                    editComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
+                  if (e.key === 'Escape' && !composing) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onCancelEdit();
+                    return;
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey && !composing) {
+                    e.preventDefault();
+                    void onSubmitEdit();
+                  }
+                }}
+              />
+              <div className="user-edit-footer">
+                <span className="user-edit-hint">Enter 发送 · Shift+Enter 换行 · Esc 取消</span>
+                <div className="user-edit-actions">
+                  <button
+                    type="button"
+                    className="btn-ghost user-edit-cancel"
+                    onClick={onCancelEdit}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary user-edit-submit"
+                    disabled={!editingHasText || isRunning}
+                    onClick={() => void onSubmitEdit()}
+                  >
+                    保存并发送
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              {turn.attachments && turn.attachments.length > 0 && (
+                <div className="user-attachments">
+                  {turn.attachments.map((att) =>
+                    att.imageDataUrl ? (
+                      <button
+                        key={att.id}
+                        type="button"
+                        className="user-attach-img-btn"
+                        title={`${att.name} · ${formatAttachmentSize(att.sizeBytes)}（点击查看大图）`}
+                        onClick={() => onPreviewAttachment(att)}
+                      >
+                        <img src={att.imageDataUrl} alt={att.name} className="user-attach-thumb" />
+                      </button>
+                    ) : (
+                      <button
+                        key={att.id}
+                        type="button"
+                        className="user-attach-file-pill"
+                        title={
+                          att.textContent !== undefined || (att.pageImages && att.pageImages.length > 0)
+                            ? `${att.name} · ${formatAttachmentSize(att.sizeBytes)}（点击预览内容）`
+                            : `${att.name} · ${formatAttachmentSize(att.sizeBytes)}`
+                        }
+                        onClick={() => {
+                          if (att.textContent !== undefined || (att.pageImages && att.pageImages.length > 0)) {
+                            onPreviewAttachment(att);
+                          }
+                        }}
+                      >
+                        <Paperclip size={11.5} strokeWidth={1.7} />
+                        <span className="mono user-attach-ext">{att.extLabel}</span>
+                        <span className="user-attach-name truncate">{att.name}</span>
+                        <span className="mono user-attach-size">
+                          {att.documentMeta
+                            ? `${att.documentMeta.pageCount}页 · ${formatAttachmentSize(att.sizeBytes)}`
+                            : formatAttachmentSize(att.sizeBytes)}
+                        </span>
+                      </button>
+                    )
+                  )}
+                </div>
+              )}
+              {turn.userText && <div className="user-bubble">{turn.userText}</div>}
+              <div className={`user-bubble-actions${copiedUser ? ' is-copied' : ''}`}>
+                {turn.userText && (
+                  <button
+                    type="button"
+                    className="msg-action-btn"
+                    title={copiedUser ? '已复制' : '复制消息'}
+                    onClick={() => void onCopyText(turn.userText, { kind: 'user', id: turn.id })}
+                  >
+                    <CopyIconMorph copied={copiedUser} size={14} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="msg-action-btn"
+                  title={isRunning ? '输出中暂不可编辑' : '编辑并重新发送'}
+                  disabled={isRunning}
+                  onClick={() => onStartEdit(turn)}
+                >
+                  <Pencil size={13.5} strokeWidth={1.6} />
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Whisper-quiet Collapsible Thinking & Tool Timeline */}
+      {turn.traceSummary && (
+        <div className={`trace-block${turn.traceOpen ? ' open' : ''}`}>
+          <button
+            type="button"
+            className="trace-toggle"
+            onClick={() => onToggleTrace(turn.id)}
+          >
+            <Lightbulb size={14} strokeWidth={1.5} />
+            <span className={turn.traceRunning ? 'shimmer' : ''}>{turn.traceSummary}</span>
+            <ChevronDown className="chevron" size={13} strokeWidth={1.5} />
+          </button>
+          <div className="trace-timeline-shell">
+            <div className="trace-timeline-inner">
+              <div className="trace-timeline">
+                {(turn.traceSteps ?? []).map((step) => (
+                  <TraceStepRow
+                    key={step.id}
+                    step={step}
+                    isExpanded={Boolean(expandedTraceSteps[step.id])}
+                    onToggle={handleToggleTraceStep}
+                    onOpenArtifact={onOpenArtifact}
+                    onRequestOpenExternalLink={onRequestOpenExternalLink}
+                  />
+                ))}
+                {turn.traceRunning &&
+                  !(turn.traceSteps ?? []).some((st) => st.status === 'running') && (
+                    <div className="trace-working-foot shimmer">正在处理…</div>
+                  )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Minimalist Paper Approval Cards (supports multi-tool turns & Decision Model evaluation) */}
+      {turn.approvals && turn.approvals.length > 0 && (
+        <div className="approval-stack">
+          {turn.approvals.map((appr) => (
+            <ApprovalCard
+              key={appr.id}
+              approval={appr}
+              onResolve={(resolution) => onResolveApproval(turn.id, appr.id, resolution)}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Frameless Editorial Serif Response */}
+      <article className="agent-prose">
+        {turn.proseParagraphs?.map((p, idx) => (
+          <p key={idx}>{p}</p>
+        ))}
+
+        {turn.proseHeading && <h2>{turn.proseHeading}</h2>}
+
+        {turn.proseBullets && (
+          <ul>
+            {turn.proseBullets.map((b, idx) => (
+              <li key={idx}>
+                <strong>{b.bold}</strong>：{b.body}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {turn.table && (
+          <div className="editorial-table-wrap">
+            <table className="editorial-table">
+              <thead>
+                <tr>
+                  {turn.table.headers.map((h) => (
+                    <th key={h}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {turn.table.rows.map((row, rIdx) => (
+                  <tr key={rIdx}>
+                    {row.map((cell, cIdx) => (
+                      <td key={cIdx}>{cIdx === 0 ? <strong>{cell}</strong> : cell}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {turn.codeBlock && (
+          <div className="code-card">
+            <div className="code-header">
+              <span className="mono">{turn.codeBlock.title}</span>
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ height: 22, fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                onClick={() => void onCopyText(turn.codeBlock!.code, { kind: 'code', id: turn.id })}
+              >
+                <CopyIconMorph copied={copiedCode} size={12} />
+                <span>{copiedCode ? '已复制' : '复制'}</span>
+              </button>
+            </div>
+            <HighlightedCode
+              code={turn.codeBlock.code}
+              language={turn.codeBlock.language}
+              streaming={turn.codeBlock.streaming}
+            />
+          </div>
+        )}
+
+        {/* Streamed Markdown prose with Demo-grade Ink Blur-Reveal & Spotlight Waterfall */}
+        {streamedText.length > 0 && (
+          <ErrorBoundary variant="inline" resetKey={turn.id} fallbackText={streamedText}>
+            <MarkdownProse
+              content={streamedText}
+              streaming={turn.status === 'streaming'}
+              mode={turn.waterfall ? 'waterfall' : 'stream'}
+            />
+          </ErrorBoundary>
+        )}
+
+        {turn.status === 'error' && turn.errorMessage && (
+          <div
+            style={{
+              borderLeft: '2px solid var(--status-danger)',
+              background: 'rgba(198, 67, 62, 0.06)',
+              padding: '10px 14px',
+              borderRadius: 'var(--radius-sm)',
+              fontSize: 13,
+              color: 'var(--status-danger)',
+            }}
+          >
+            {turn.errorMessage}
+          </div>
+        )}
+      </article>
+
+      {/* Subtle Message Footer Actions */}
+      {turn.status !== 'streaming' && (
+        <div className="msg-actions">
+          <button
+            type="button"
+            className="msg-action-btn"
+            title={copiedTurn ? '已复制' : '复制全文'}
+            onClick={() => void onCopyText(formatTurnProseForCopy(turn), { kind: 'turn', id: turn.id })}
+          >
+            <CopyIconMorph copied={copiedTurn} size={15} />
+          </button>
+          <button
+            type="button"
+            className="msg-action-btn"
+            title="退回此条消息重新生成"
+            onClick={() => onRegenerate(turn.id)}
+          >
+            <RotateCcw size={15} strokeWidth={1.5} />
+          </button>
+        </div>
+      )}
+
+      {turn.compactionsAfter?.map((banner) => (
+        <CompactionBannerItem
+          key={banner.id}
+          banner={banner}
+          open={Boolean(expandedCompactions[banner.id])}
+          onToggle={handleToggleCompaction}
+        />
+      ))}
+    </div>
+  );
+});

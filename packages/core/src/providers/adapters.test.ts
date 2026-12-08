@@ -7,6 +7,7 @@ import { OpenAIResponsesAdapter, type FetchLike } from './openai-responses.js';
 import { AnthropicMessagesAdapter, buildAnthropicMessages } from './anthropic-messages.js';
 import { GoogleGeminiAdapter, buildGeminiContents } from './google-gemini.js';
 import { OpenAIChatCompatAdapter, buildChatCompatMessages } from './openai-chat-compat.js';
+import { parseSseStream } from './sse.js';
 
 function makeSseResponse(chunks: string[]): Response {
   const encoder = new TextEncoder();
@@ -373,5 +374,142 @@ describe('Multi-Provider Protocol Adapters (Recorded SSE Fixtures)', () => {
     const assistantTurn = serialized.find((m) => m.role === 'assistant');
     expect(assistantTurn?.reasoning_content).toBe('深度推演中…');
     expect(Array.isArray(assistantTurn?.tool_calls)).toBe(true);
+  });
+
+  it('parseSseStream cancels reader on abort and rejects buffers exceeding maxBufferBytes', async () => {
+    let readerCancelled = false;
+    const ac = new AbortController();
+    const hangingStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"hello":1}\n\n'));
+      },
+      cancel() {
+        readerCancelled = true;
+      },
+    });
+
+    await expect(async () => {
+      for await (const _frame of parseSseStream(hangingStream, ac.signal)) {
+        ac.abort();
+      }
+    }).rejects.toThrow();
+    expect(readerCancelled).toBe(true);
+
+    const oversized = makeSseResponse([`data: ${'x'.repeat(256)}\n\n`]);
+    await expect(async () => {
+      for await (const _frame of parseSseStream(oversized.body, undefined, { maxBufferBytes: 64 })) {
+        // should fail before emitting oversized frame
+      }
+    }).rejects.toThrow(/maximum buffer/i);
+  });
+
+  it('handles Responses missing compaction item, Anthropic legacy budget max_tokens & redacted_thinking, and single Gemini usage event', async () => {
+    const badCompactAdapter = new OpenAIResponsesAdapter(async () =>
+      new Response(JSON.stringify({ output: [] }), { status: 200 })
+    );
+    await expect(
+      badCompactAdapter.compact({
+        provider: {
+          id: 'openai',
+          name: 'OpenAI',
+          protocol: 'openai-responses',
+          authMode: 'api_key',
+          enabled: true,
+          hasStoredSecret: true,
+        },
+        model: DEFAULT_MODEL_CATALOG.find((m) => m.protocol === 'openai-responses')!,
+        credentials: { mode: 'api_key', apiKey: 'sk-test' },
+        items: [],
+        signal: new AbortController().signal,
+      })
+    ).rejects.toThrow(/compaction/);
+
+    let anthropicBody: Record<string, unknown> = {};
+    const anthropicAdapter = new AnthropicMessagesAdapter(async (_url, init) => {
+      anthropicBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return makeSseResponse([
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"enc_redacted_1"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}\n\n',
+      ]);
+    });
+    const legacyClaudeModel = {
+      ...DEFAULT_MODEL_CATALOG.find((m) => m.protocol === 'anthropic-messages')!,
+      id: 'claude-3-7-sonnet-20250219',
+      capabilities: {
+        vision: true,
+        tools: true,
+        reasoning: true,
+        promptCaching: true,
+        thinkingStyle: 'anthropic_budget_tokens' as const,
+      },
+    };
+    const antEvents: RunEvent[] = [];
+    for await (const ev of anthropicAdapter.stream({
+      runId: 'r_ant_red',
+      conversationId: 'c1',
+      turnId: 't_ant_red',
+      provider: {
+        id: 'anthropic',
+        name: 'Anthropic',
+        protocol: 'anthropic-messages',
+        authMode: 'api_key',
+        enabled: true,
+        hasStoredSecret: true,
+      },
+      model: legacyClaudeModel,
+      credentials: { mode: 'api_key', apiKey: 'sk-ant' },
+      systemPrompt: 'sys',
+      items: [],
+      tools: [],
+      thinkingEffort: 'xhigh',
+      signal: new AbortController().signal,
+    })) {
+      antEvents.push(ev);
+    }
+
+    const thinkingCfg = anthropicBody.thinking as { budget_tokens?: number } | undefined;
+    expect(Number(anthropicBody.max_tokens)).toBeGreaterThan(Number(thinkingCfg?.budget_tokens ?? 0));
+    const redactedItem = antEvents.find(
+      (e) => e.type === 'item.added' && e.item.type === 'reasoning' && e.item.providerOpaque?.protocol === 'anthropic-messages'
+    );
+    expect(redactedItem?.type === 'item.added' && redactedItem.item.providerOpaque?.protocol === 'anthropic-messages' && redactedItem.item.providerOpaque.redactedData).toBe('enc_redacted_1');
+    if (redactedItem?.type === 'item.added') {
+      const roundTrip = buildAnthropicMessages([redactedItem.item]);
+      expect(roundTrip[0]?.content[0]).toEqual({ type: 'redacted_thinking', data: 'enc_redacted_1' });
+    }
+
+    const geminiAdapter = new GoogleGeminiAdapter(async () =>
+      makeSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"part 1"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":5}}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"text":" part 2"}]}}],"usageMetadata":{"promptTokenCount":250,"candidatesTokenCount":12}}\n\n',
+      ])
+    );
+    const gemEvents: RunEvent[] = [];
+    for await (const ev of geminiAdapter.stream({
+      runId: 'r_gem_usage',
+      conversationId: 'c1',
+      turnId: 't_gem_usage',
+      provider: {
+        id: 'google',
+        name: 'Google',
+        protocol: 'google-gemini',
+        authMode: 'api_key',
+        enabled: true,
+        hasStoredSecret: true,
+      },
+      model: DEFAULT_MODEL_CATALOG.find((m) => m.protocol === 'google-gemini')!,
+      credentials: { mode: 'api_key', apiKey: 'AIzaTest' },
+      systemPrompt: 'sys',
+      items: [],
+      tools: [],
+      thinkingEffort: 'low',
+      signal: new AbortController().signal,
+    })) {
+      gemEvents.push(ev);
+    }
+    const usageEvents = gemEvents.filter((e) => e.type === 'usage.updated');
+    expect(usageEvents).toHaveLength(1);
+    expect(usageEvents[0]?.type === 'usage.updated' ? usageEvents[0].usage.historyTokens : 0).toBe(200);
   });
 });

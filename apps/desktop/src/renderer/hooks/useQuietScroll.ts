@@ -86,20 +86,28 @@ export function useSmoothWheelScroll(
     el.addEventListener('scroll', onScrollClass, { passive: true });
     updateSidebarFade();
 
-    const ro = new ResizeObserver(updateSidebarFade);
+    let fadeRafId = 0;
+    const scheduleSidebarFade = () => {
+      if (fadeRafId) return;
+      fadeRafId = requestAnimationFrame(() => {
+        fadeRafId = 0;
+        updateSidebarFade();
+      });
+    };
+
+    const ro = new ResizeObserver(scheduleSidebarFade);
     ro.observe(el);
 
     let mo: MutationObserver | null = null;
     if (options?.isSidebarFade) {
-      mo = new MutationObserver(() => {
-        updateSidebarFade();
-      });
+      mo = new MutationObserver(scheduleSidebarFade);
       mo.observe(el, { childList: true, subtree: true });
     }
 
     if (prefersReduced) {
       return () => {
         if (hideTimer) clearTimeout(hideTimer);
+        if (fadeRafId) cancelAnimationFrame(fadeRafId);
         el.removeEventListener('scroll', onScrollClass);
         ro.disconnect();
         mo?.disconnect();
@@ -175,6 +183,7 @@ export function useSmoothWheelScroll(
     return () => {
       cancel();
       if (hideTimer) clearTimeout(hideTimer);
+      if (fadeRafId) cancelAnimationFrame(fadeRafId);
       el.removeEventListener('scroll', onScrollClass);
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('pointerdown', cancel);

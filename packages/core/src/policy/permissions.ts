@@ -92,7 +92,7 @@ const SENSITIVE_PATH_PATTERNS = [
 ];
 
 /** Shell metacharacters that allow command chaining, subshell execution, or file redirection. */
-const SHELL_CHAIN_OR_REDIRECT_RE = /(&&|\|\||;|\||\$\(|`|\n|\r|>>?|<)/;
+const SHELL_CHAIN_OR_REDIRECT_RE = /(&&|\|\||&|;|\||\$\(|`|\n|\r|>>?|<)/;
 
 const MULTI_WORD_PREFIX_BINARIES = new Set([
   'git',
@@ -191,9 +191,10 @@ export function analyzeCommandRisk(command: string): CommandRiskAnalysis {
     !hasShellChain &&
     !hasSensitivePath &&
     !hasNetwork &&
-    READ_ONLY_COMMAND_PREFIXES.some(
-      (prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix)
-    )
+    READ_ONLY_COMMAND_PREFIXES.some((prefix) => {
+      const p = prefix.trim();
+      return trimmed === p || trimmed.startsWith(`${p} `);
+    })
   ) {
     return {
       riskLevel: 'command_safe',
@@ -220,6 +221,13 @@ export function formatSessionRuleKey(toolName: string, pattern?: string): string
   return cleanPattern ? `${toolName}:${cleanPattern}` : toolName;
 }
 
+function matchesPathPrefix(targetPath: string, pattern: string): boolean {
+  const normTarget = targetPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normPattern = pattern.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normTarget || !normPattern) return false;
+  return normTarget === normPattern || normTarget.startsWith(`${normPattern}/`);
+}
+
 function matchesPattern(
   toolName: string,
   args: Record<string, unknown> | undefined,
@@ -237,7 +245,7 @@ function matchesPattern(
 
   const targetPath = typeof args?.path === 'string' ? args.path.trim() : '';
   if (!targetPath) return false;
-  return targetPath === cleanPattern || targetPath.startsWith(cleanPattern);
+  return matchesPathPrefix(targetPath, cleanPattern);
 }
 
 function findMatchingRule(
@@ -289,7 +297,7 @@ function matchesSessionRule(
   for (const entry of sessionAllowedTools) {
     if (entry.startsWith(`${toolName}:`)) {
       const prefix = entry.slice(toolName.length + 1).trim();
-      if (prefix && targetPath && (targetPath === prefix || targetPath.startsWith(prefix))) {
+      if (prefix && targetPath && matchesPathPrefix(targetPath, prefix)) {
         return entry;
       }
     }

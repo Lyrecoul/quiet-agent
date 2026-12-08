@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -61,5 +61,29 @@ describe('LocalWorkspaceToolExecutor', () => {
     const cmdRes = await executor.execute('run_command', { command: 'echo quiet-ok' }, ctx);
     expect(cmdRes.isError).toBe(false);
     expect(cmdRes.outputText).toContain('quiet-ok');
+  });
+
+  it('rejects dangling symlinks pointing outside workspace, preserves $ tokens in edit_file, and honors pre-aborted run_command signals', async () => {
+    symlinkSync(join(root, '../nonexistent-outside-target'), join(root, 'dangling-out'));
+    expect(() => resolveWorkspacePath(root, 'dangling-out')).toThrow(/越界|符号链接/);
+
+    writeFileSync(join(root, 'dollar.txt'), 'PREFIX Step 1 SUFFIX', 'utf-8');
+    const ctx = { workspaceRoot: root, conversationId: 'c1', signal: new AbortController().signal };
+    const replacement = "Cost $$5 and $& and $' tail";
+    const editRes = await executor.execute(
+      'edit_file',
+      { path: 'dollar.txt', target: 'Step 1', replacement },
+      ctx
+    );
+    expect(editRes.isError).toBe(false);
+    expect(editRes.artifact?.content).toBe(`PREFIX ${replacement} SUFFIX`);
+
+    const ac = new AbortController();
+    ac.abort();
+    const abortedCtx = { workspaceRoot: root, conversationId: 'c1', signal: ac.signal };
+    await expect(
+      executor.execute('run_command', { command: 'touch should-not-exist.txt' }, abortedCtx)
+    ).rejects.toThrow(/Abort/);
+    expect(existsSync(join(root, 'should-not-exist.txt'))).toBe(false);
   });
 });

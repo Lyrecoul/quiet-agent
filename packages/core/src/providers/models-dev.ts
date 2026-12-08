@@ -532,31 +532,52 @@ export function buildPresetModelsFromModelsDev(
     .map((m) => convertModelsDevEntry(m, provider, 'models.dev'));
 }
 
+interface SnapshotModelIndex {
+  byProvider: Map<string, Map<string, ModelsDevNormalizedModel>>;
+  byRawModelId: Map<string, ModelsDevNormalizedModel>;
+}
+
+const snapshotIndexCache = new WeakMap<ModelsDevSnapshot, SnapshotModelIndex>();
+
+function getSnapshotIndex(snapshot: ModelsDevSnapshot): SnapshotModelIndex {
+  let idx = snapshotIndexCache.get(snapshot);
+  if (idx) return idx;
+  const byProvider = new Map<string, Map<string, ModelsDevNormalizedModel>>();
+  const byRawModelId = new Map<string, ModelsDevNormalizedModel>();
+  for (const [providerKey, provider] of Object.entries(snapshot.providers)) {
+    const pMap = new Map<string, ModelsDevNormalizedModel>();
+    for (const m of provider.models) {
+      if (!pMap.has(m.id)) pMap.set(m.id, m);
+      if (!byRawModelId.has(m.id)) byRawModelId.set(m.id, m);
+    }
+    byProvider.set(providerKey, pMap);
+  }
+  idx = { byProvider, byRawModelId };
+  snapshotIndexCache.set(snapshot, idx);
+  return idx;
+}
+
 function findModelInSnapshot(
   modelId: string,
   providerKey: string | null,
   snapshot: ModelsDevSnapshot
 ): ModelsDevNormalizedModel | null {
   const stripped = modelId.includes('/') ? modelId.split('/').pop()! : modelId;
+  const index = getSnapshotIndex(snapshot);
 
-  if (providerKey && snapshot.providers[providerKey]) {
-    const exact = snapshot.providers[providerKey]!.models.find(
-      (m) => m.id === modelId || m.id === stripped
-    );
-    if (exact) return exact;
-  }
-
-  for (const p of Object.values(snapshot.providers)) {
-    const exact = p.models.find((m) => m.id === modelId);
-    if (exact) return exact;
-  }
-  if (stripped !== modelId) {
-    for (const p of Object.values(snapshot.providers)) {
-      const match = p.models.find((m) => m.id === stripped);
-      if (match) return match;
+  if (providerKey) {
+    const pMap = index.byProvider.get(providerKey);
+    if (pMap) {
+      const exact = pMap.get(modelId) ?? (stripped !== modelId ? pMap.get(stripped) : undefined);
+      if (exact) return exact;
     }
   }
-  return null;
+
+  return (
+    index.byRawModelId.get(modelId) ??
+    (stripped !== modelId ? index.byRawModelId.get(stripped) : undefined) ??
+    null
+  );
 }
 
 /**

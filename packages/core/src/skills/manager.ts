@@ -1,9 +1,11 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -12,6 +14,7 @@ import {
   type Dirent,
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { fetchWithTimeout } from '../shared/http.js';
 import {
   parseGitHubSkillUrl,
   parseSkillMarkdown,
@@ -49,7 +52,7 @@ const MAX_REMOTE_COMPANION_FILES = 16;
 
 function atomicWriteJson(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
   renameSync(tmp, filePath);
 }
@@ -138,7 +141,10 @@ function isSafeRelativePath(relPath: string): boolean {
   return !clean.split('/').some((seg) => seg === '..' || seg === '');
 }
 
-function resolveInsideSkillDir(skillDir: string, rawRelPath: string): string {
+function resolveInsideSkillDir(skillDir: string, rawRelPath: string, depth = 0): string {
+  if (depth > 16) {
+    throw new Error(`符号链接层级过深：拒绝访问 "${rawRelPath}"`);
+  }
   const canonicalRoot = existsSync(skillDir) ? realpathSync(skillDir) : resolve(skillDir);
   const candidate = resolve(canonicalRoot, rawRelPath);
   const isInside = (target: string) =>
@@ -147,6 +153,40 @@ function resolveInsideSkillDir(skillDir: string, rawRelPath: string): string {
   if (!isInside(candidate)) {
     throw new Error(`路径越界：拒绝读取 Skill 目录外部文件 "${rawRelPath}"`);
   }
+
+  const rel = relative(canonicalRoot, candidate);
+  if (rel && rel !== '.') {
+    const parts = rel.split(sep).filter(Boolean);
+    let current = canonicalRoot;
+    for (let idx = 0; idx < parts.length; idx++) {
+      current = resolve(current, parts[idx]!);
+      let st;
+      try {
+        st = lstatSync(current);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') break;
+        throw err;
+      }
+      if (st.isSymbolicLink()) {
+        let resolvedLinkTarget: string;
+        try {
+          resolvedLinkTarget = realpathSync(current);
+        } catch {
+          const linkTarget = readlinkSync(current);
+          const parentReal = realpathSync(dirname(current));
+          resolvedLinkTarget = resolve(parentReal, linkTarget);
+        }
+        if (!isInside(resolvedLinkTarget)) {
+          throw new Error(`符号链接越界：拒绝读取 Skill 目录外部文件 "${rawRelPath}"`);
+        }
+        const remaining = parts.slice(idx + 1).join(sep);
+        const nextPath = remaining ? resolve(resolvedLinkTarget, remaining) : resolvedLinkTarget;
+        return resolveInsideSkillDir(canonicalRoot, relative(canonicalRoot, nextPath), depth + 1);
+      }
+    }
+  }
+
   if (existsSync(candidate)) {
     const realTarget = realpathSync(candidate);
     if (!isInside(realTarget)) {
@@ -331,7 +371,7 @@ export class LocalSkillsManager {
       activationMode: patch.activationMode ?? current.activationMode,
     };
     this.saveState();
-    return this.listSkills(workspaceRoot).find((s) => s.id === skillId) ?? null;
+    return this.loadSkillFromDir(existing.installDir, existing.scope, existing.slug) ?? existing;
   }
 
   saveSkillMarkdown(skillId: string, rawMarkdown: string): SkillInstallResult {
@@ -400,38 +440,70 @@ export class LocalSkillsManager {
   }): SkillRecord {
     const slug = sanitizeSkillSlug(params.slug);
     const targetDir = join(this.managedDir, slug);
-    mkdirSync(targetDir, { recursive: true });
+    mkdirSync(this.managedDir, { recursive: true });
 
-    // Clear old companion files before rewriting on update/reinstall so stale files don't linger
-    if (params.companions) {
-      for (const existingEnt of readdirSync(targetDir)) {
-        if (existingEnt === META_FILE_NAME) continue;
-        rmSync(join(targetDir, existingEnt), { recursive: true, force: true });
+    const stageId = randomUUID().slice(0, 8);
+    const stagingDir = join(this.managedDir, `.staging-${slug}-${stageId}`);
+    const backupDir = join(this.managedDir, `.backup-${slug}-${stageId}`);
+
+    try {
+      mkdirSync(stagingDir, { recursive: true });
+
+      if (params.companions) {
+        for (const [relPath, content] of params.companions.entries()) {
+          if (!isSafeRelativePath(relPath)) continue;
+          const abs = resolveInsideSkillDir(stagingDir, relPath);
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, content);
+        }
+      } else if (existsSync(targetDir)) {
+        // Preserve existing companions when updating markdown/meta without explicit companions map
+        for (const relPath of listCompanionFiles(targetDir)) {
+          const src = resolveInsideSkillDir(targetDir, relPath);
+          const dst = resolveInsideSkillDir(stagingDir, relPath);
+          mkdirSync(dirname(dst), { recursive: true });
+          writeFileSync(dst, readFileSync(src));
+        }
       }
-      for (const [relPath, content] of params.companions.entries()) {
-        if (!isSafeRelativePath(relPath)) continue;
-        const abs = resolveInsideSkillDir(targetDir, relPath);
-        mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, content);
+
+      const skillMdPath = join(stagingDir, 'SKILL.md');
+      writeFileSync(skillMdPath, params.rawMarkdown, 'utf-8');
+
+      const now = new Date().toISOString();
+      const companionsList = listCompanionFiles(stagingDir);
+      const contentHash = computeInstalledSkillHash(stagingDir, params.rawMarkdown, companionsList);
+
+      atomicWriteJson(join(stagingDir, META_FILE_NAME), {
+        slug,
+        sourceType: params.sourceType,
+        sourceLocation: params.sourceLocation,
+        templateId: params.templateId,
+        installedAt: params.preserveInstalledAt ?? now,
+        updatedAt: now,
+        contentHash,
+      } satisfies StoredSkillMeta);
+
+      // Swap stagingDir -> targetDir safely
+      let backedUp = false;
+      if (existsSync(targetDir)) {
+        renameSync(targetDir, backupDir);
+        backedUp = true;
       }
+      try {
+        renameSync(stagingDir, targetDir);
+      } catch (swapErr) {
+        if (backedUp && !existsSync(targetDir) && existsSync(backupDir)) {
+          renameSync(backupDir, targetDir);
+        }
+        throw swapErr;
+      }
+      if (backedUp && existsSync(backupDir)) {
+        rmSync(backupDir, { recursive: true, force: true });
+      }
+    } catch (err) {
+      rmSync(stagingDir, { recursive: true, force: true });
+      throw err;
     }
-
-    const skillMdPath = join(targetDir, 'SKILL.md');
-    writeFileSync(skillMdPath, params.rawMarkdown, 'utf-8');
-
-    const now = new Date().toISOString();
-    const companionsList = listCompanionFiles(targetDir);
-    const contentHash = computeInstalledSkillHash(targetDir, params.rawMarkdown, companionsList);
-
-    atomicWriteJson(join(targetDir, META_FILE_NAME), {
-      slug,
-      sourceType: params.sourceType,
-      sourceLocation: params.sourceLocation,
-      templateId: params.templateId,
-      installedAt: params.preserveInstalledAt ?? now,
-      updatedAt: now,
-      contentHash,
-    } satisfies StoredSkillMeta);
 
     const id = `managed:${slug}`;
     if (!this.stateMap[id]) {
@@ -459,9 +531,14 @@ export class LocalSkillsManager {
       return this.fetchFromGitHub(gh);
     }
 
-    const res = await this.fetchImpl(trimmed, {
-      headers: { Accept: 'text/plain, text/markdown, */*' },
-    });
+    const res = await fetchWithTimeout(
+      this.fetchImpl,
+      trimmed,
+      {
+        headers: { Accept: 'text/plain, text/markdown, */*' },
+      },
+      15_000
+    );
     if (!res.ok) {
       throw new Error(`下载失败（HTTP ${res.status}）`);
     }
@@ -499,7 +576,7 @@ export class LocalSkillsManager {
     if (gh.isBlob && gh.subpath) {
       const branch = gh.branch ?? 'main';
       const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${branch}/${gh.subpath}`;
-      const res = await this.fetchImpl(rawUrl);
+      const res = await fetchWithTimeout(this.fetchImpl, rawUrl, undefined, 15_000);
       if (!res.ok) {
         throw new Error(`无法拉取 GitHub 文件（HTTP ${res.status}）`);
       }
@@ -525,12 +602,17 @@ export class LocalSkillsManager {
         ? `https://api.github.com/repos/${gh.owner}/${gh.repo}/contents/${dirSubpath}?ref=${encodeURIComponent(branch)}`
         : `https://api.github.com/repos/${gh.owner}/${gh.repo}/contents?ref=${encodeURIComponent(branch)}`;
       try {
-        const res = await this.fetchImpl(apiPath, {
-          headers: {
-            Accept: 'application/vnd.github+json',
-            'User-Agent': 'Quiet-Agent',
+        const res = await fetchWithTimeout(
+          this.fetchImpl,
+          apiPath,
+          {
+            headers: {
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'Quiet-Agent',
+            },
           },
-        });
+          15_000
+        );
         if (res.ok) {
           const payload = (await res.json()) as GitHubContentEntry | GitHubContentEntry[];
           const entries = Array.isArray(payload) ? payload : [payload];
@@ -538,7 +620,7 @@ export class LocalSkillsManager {
             (e) => e.type === 'file' && e.name.toLowerCase() === 'skill.md' && e.download_url
           );
           if (skillEntry?.download_url) {
-            const mdRes = await this.fetchImpl(skillEntry.download_url);
+            const mdRes = await fetchWithTimeout(this.fetchImpl, skillEntry.download_url, undefined, 15_000);
             if (!mdRes.ok) {
               throw new Error(`下载 SKILL.md 失败（HTTP ${mdRes.status}）`);
             }
@@ -557,7 +639,7 @@ export class LocalSkillsManager {
 
             for (const comp of companionEntries) {
               try {
-                const cRes = await this.fetchImpl(comp.download_url!);
+                const cRes = await fetchWithTimeout(this.fetchImpl, comp.download_url!, undefined, 15_000);
                 if (cRes.ok) {
                   companions.set(comp.name, await cRes.text());
                 }
@@ -585,7 +667,7 @@ export class LocalSkillsManager {
       const rawCandidate = dirSubpath
         ? `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${branch}/${dirSubpath}/SKILL.md`
         : `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${branch}/SKILL.md`;
-      const rawRes = await this.fetchImpl(rawCandidate);
+      const rawRes = await fetchWithTimeout(this.fetchImpl, rawCandidate, undefined, 15_000);
       if (rawRes.ok) {
         const rawMarkdown = await rawRes.text();
         const slugHint = sanitizeSkillSlug(
@@ -750,6 +832,11 @@ export class LocalSkillsManager {
         message: '未找到对应的 Skill',
       };
     }
+    return this.updateSkillRecord(existing);
+  }
+
+  private async updateSkillRecord(existing: SkillRecord): Promise<SkillUpdateResult> {
+    const skillId = existing.id;
 
     if (existing.scope !== 'managed') {
       return {
@@ -887,7 +974,7 @@ export class LocalSkillsManager {
     let updatedCount = 0;
 
     for (const skill of managed) {
-      const res = await this.updateSkill(skill.id);
+      const res = await this.updateSkillRecord(skill);
       results.push(res);
       if (res.status === 'updated') {
         updatedCount += 1;

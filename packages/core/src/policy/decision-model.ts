@@ -8,6 +8,7 @@ import type {
 import type { ProviderAdapter, ResolvedCredentials } from '../providers/adapter.js';
 import type { ToolRiskLevel } from '../tools/types.js';
 import { DEFAULT_DECISION_SYSTEM_PROMPT } from '../prompts/system-prompts.js';
+import { createLinkedAbortController, pickMinimalThinkingEffort } from '../shared/http.js';
 
 export interface DecisionModelTarget {
   provider: ProviderConfig;
@@ -130,20 +131,7 @@ export async function evaluateWithDecisionModel(
   const { target, config, signal } = input;
   const timeoutMs = Math.max(2_000, Math.min(30_000, config.timeoutMs || 10_000));
 
-  const controller = new AbortController();
-  let timedOut = false;
-
-  const onParentAbort = () => controller.abort();
-  if (signal.aborted) {
-    controller.abort();
-  } else {
-    signal.addEventListener('abort', onParentAbort, { once: true });
-  }
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
+  const linked = createLinkedAbortController(signal, timeoutMs);
 
   const userPrompt = [
     `User latest intent: ${truncateString(input.latestUserIntent?.trim() || '(not provided)', 500)}`,
@@ -160,12 +148,9 @@ export async function evaluateWithDecisionModel(
   ].join('\n');
 
   const evalTurnId = `dm_${input.callId}_${Date.now()}`;
-  const thinkingEffort =
-    target.model.supportedEfforts.includes('none')
-      ? 'none'
-      : target.model.supportedEfforts.includes('low')
-        ? 'low'
-        : null;
+  const thinkingEffort = target.model.capabilities.reasoning
+    ? pickMinimalThinkingEffort(target.model)
+    : null;
 
   let collectedText = '';
 
@@ -191,11 +176,14 @@ export async function evaluateWithDecisionModel(
       ],
       tools: [],
       thinkingEffort,
-      signal: controller.signal,
+      signal: linked.signal,
     })) {
       if (ev.type === 'text.delta') {
         collectedText += ev.delta;
-        if (collectedText.length > 2_000) break;
+        if (collectedText.length > 2_000) {
+          linked.controller.abort();
+          break;
+        }
       } else if (ev.type === 'run.error') {
         return {
           verdict: 'ask',
@@ -231,6 +219,7 @@ export async function evaluateWithDecisionModel(
       latencyMs: Date.now() - startedAt,
     };
   } catch (err) {
+    const timedOut = linked.didTimeout();
     if (signal.aborted && !timedOut) {
       throw err;
     }
@@ -247,7 +236,6 @@ export async function evaluateWithDecisionModel(
       fallback: true,
     };
   } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', onParentAbort);
+    linked.cleanup();
   }
 }

@@ -272,7 +272,6 @@ export interface QuietAgentBridge {
   listArtifacts(conversationId: string): Promise<ArtifactDoc[]>;
 
   // Attachments & Context Compaction
-  pickAttachments(): Promise<AttachmentItem[]>;
   parseDocumentAttachment(input: ParseDocumentInput): Promise<ParseDocumentResult>;
   getContextUsage(conversationId: string, modelId?: string): Promise<ContextUsageSnapshot>;
   compactContext(conversationId: string): Promise<CompactContextResult>;

@@ -18,7 +18,7 @@ export function Topbar() {
   const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const toggleArtifactPane = useAppStore((s) => s.toggleArtifactPane);
 
-  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0]!;
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
   const activeConv = conversations.find((c) => c.id === activeConvId) ?? null;
   const displayTitle = activeConv ? activeConv.title : '新对话';
   const isGeneratingTitle = Boolean(activeConv && generatingTitleConvIds[activeConv.id]);
@@ -111,8 +111,8 @@ export function Topbar() {
             >
               <Folder className="bc-folder" size={13.5} strokeWidth={1.6} />
               <span className="bc-morph-slot">
-                <span key={activeProject.id} className="bc-morph-text entering">
-                  {activeProject.shortName}
+                <span key={activeProject?.id ?? 'none'} className="bc-morph-text entering">
+                  {activeProject?.shortName ?? '未选择项目'}
                 </span>
               </span>
               <ChevronDown className="bc-chevron" size={11.5} strokeWidth={1.8} />

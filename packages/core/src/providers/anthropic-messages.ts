@@ -16,6 +16,7 @@ import {
   parseImageDataUrl,
 } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
+import { fetchWithConnectTimeout, fetchWithTimeout } from '../shared/http.js';
 
 const DEFAULT_ANTHROPIC_BASE = 'https://api.anthropic.com';
 const ANTHROPIC_VERSION = '2023-06-01';
@@ -202,13 +203,22 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_ANTHROPIC_BASE);
     const start = Date.now();
     try {
-      const res = await this.fetchImpl(`${base}/v1/models`, {
-        method: 'GET',
-        headers: this.buildHeaders(provider, credentials),
-      });
+      const res = await fetchWithTimeout(
+        this.fetchImpl,
+        `${base}/v1/models`,
+        {
+          method: 'GET',
+          headers: this.buildHeaders(provider, credentials),
+        },
+        15_000
+      );
       const latencyMs = Date.now() - start;
       if (!res.ok) {
-        return { ok: false, latencyMs, message: `HTTP ${res.status}: ${await res.text()}` };
+        return {
+          ok: false,
+          latencyMs,
+          message: formatProviderHttpError('连接测试失败', res.status, await res.text()),
+        };
       }
       const json = (await res.json()) as { data?: unknown[] };
       return {
@@ -231,10 +241,15 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
     credentials: ResolvedCredentials
   ): Promise<ModelDefinition[]> {
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_ANTHROPIC_BASE);
-    const res = await this.fetchImpl(`${base}/v1/models`, {
-      method: 'GET',
-      headers: this.buildHeaders(provider, credentials),
-    });
+    const res = await fetchWithTimeout(
+      this.fetchImpl,
+      `${base}/v1/models`,
+      {
+        method: 'GET',
+        headers: this.buildHeaders(provider, credentials),
+      },
+      15_000
+    );
     if (!res.ok) {
       throw new Error(formatProviderHttpError('拉取模型失败', res.status, await res.text()));
     }
@@ -279,9 +294,10 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
     const { runId, conversationId, turnId, provider, model, credentials, signal } = request;
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_ANTHROPIC_BASE);
 
+    let maxTokens = 16384;
     const body: Record<string, unknown> = {
       model: model.id,
-      max_tokens: 16384,
+      max_tokens: maxTokens,
       system: request.systemPrompt,
       messages: buildAnthropicMessages(request.items, model.capabilities.vision),
       stream: true,
@@ -289,9 +305,13 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
 
     if (model.capabilities.reasoning && request.thinkingEffort && request.thinkingEffort !== 'none') {
       if (model.capabilities.thinkingStyle === 'anthropic_budget_tokens') {
-        const budget = mapEffortToBudgetTokens(request.thinkingEffort);
-        if (budget > 0) {
-          body.thinking = { type: 'enabled', budget_tokens: budget };
+        const rawBudget = mapEffortToBudgetTokens(request.thinkingEffort);
+        if (rawBudget > 0) {
+          const modelLimit = 64_000;
+          maxTokens = Math.min(modelLimit, Math.max(16384, rawBudget + 4096));
+          const clampedBudget = Math.min(rawBudget, Math.max(1024, maxTokens - 1024));
+          body.max_tokens = maxTokens;
+          body.thinking = { type: 'enabled', budget_tokens: clampedBudget };
         }
       } else {
         // Latest Claude spec: adaptive thinking + root-level output_config.effort
@@ -314,12 +334,17 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
       }
     }
 
-    const res = await this.fetchImpl(`${base}/v1/messages`, {
-      method: 'POST',
-      headers: this.buildHeaders(provider, credentials),
-      signal,
-      body: JSON.stringify(body),
-    });
+    const res = await fetchWithConnectTimeout(
+      this.fetchImpl,
+      `${base}/v1/messages`,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(provider, credentials),
+        signal,
+        body: JSON.stringify(body),
+      },
+      30_000
+    );
 
     if (!res.ok) {
       const errText = await res.text();
@@ -400,6 +425,27 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
               type: 'reasoning',
               text: '',
               status: 'streaming',
+            },
+          };
+        } else if (cbType === 'redacted_thinking') {
+          const localId = `${turnId}_redacted_thinking_${index}`;
+          yield {
+            type: 'item.added',
+            runId,
+            item: {
+              id: localId,
+              conversationId,
+              turnId,
+              createdAt: now,
+              type: 'reasoning',
+              text: '',
+              status: 'completed',
+              providerOpaque: {
+                protocol: 'anthropic-messages',
+                kind: 'thinking_signature',
+                signature: '',
+                redactedData: String(cb.data ?? ''),
+              },
             },
           };
         } else if (cbType === 'text') {

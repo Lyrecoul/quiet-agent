@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -99,7 +99,7 @@ function truncateLines(text: string, maxLines: number): { preview: string; trunc
   };
 }
 
-export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
+export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
   const [bypassSandbox, setBypassSandbox] = useState(false);
   const [showRejectNote, setShowRejectNote] = useState(false);
   const [rejectNote, setRejectNote] = useState('');
@@ -556,4 +556,4 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
       </div>
     </div>
   );
-}
+});

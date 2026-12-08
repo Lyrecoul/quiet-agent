@@ -7,7 +7,7 @@ import { ommlToTextAndMathMl, parseDocxArchive, parsePptxArchive, parseXlsxArchi
 import { analyzePageTextComplexity, detectPdfToolCapabilities, groupContiguousPages } from './pdf.js';
 import { LocalDocumentStore } from './service.js';
 import { DocumentValidationError, validateDocumentBuffer } from './validate.js';
-import { parseZipArchive } from './zip.js';
+import { parseZipArchive, readZipEntryBuffer, ZipValidationError } from './zip.js';
 
 /** Minimal valid 1x1 PNG buffer for testing embedded images & spoofed file detection. */
 const TINY_PNG = Buffer.from(
@@ -435,5 +435,31 @@ describe('LocalDocumentStore context budgeting, on-demand reading & PDF renderin
       [5, 5],
       [7, 9],
     ]);
+  });
+
+  it('safely handles out-of-range numeric XML entities without RangeError and caps cumulative ZIP inflated bytes', () => {
+    const docxZip = buildZip({
+      'word/document.xml':
+        '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Before &#9999999; &#x110000; &#x4E2D; After</w:t></w:r></w:p></w:body></w:document>',
+    });
+    const parsedDocx = parseDocxArchive(parseZipArchive(docxZip), 'entities.docx');
+    expect(parsedDocx.pageCount).toBe(1);
+    expect(parsedDocx.pages[0]?.text).toContain('中');
+    expect(parsedDocx.pages[0]?.text).toContain('After');
+
+    // Spoof declared uncompressedSize in Central Directory to bypass header check and hit actualTotalInflatedBytes guard
+    const chunkPayload = Buffer.alloc(21 * 1024 * 1024, 0x41);
+    const spoofedZip = buildZip({ 'blob.bin': chunkPayload }, false);
+    const cdOffset = spoofedZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(cdOffset).toBeGreaterThan(0);
+    // Patch Central Directory uncompressedSize (offset +24) to a small declared value (100 bytes)
+    spoofedZip.writeUInt32LE(100, cdOffset + 24);
+
+    const archive = parseZipArchive(spoofedZip);
+    // 3 reads = 63 MB (< 80 MB) succeed; 4th read = 84 MB (> 80 MB) throws ZipValidationError
+    for (let i = 0; i < 3; i++) {
+      expect(readZipEntryBuffer(archive, 'blob.bin')?.length).toBe(21 * 1024 * 1024);
+    }
+    expect(() => readZipEntryBuffer(archive, 'blob.bin')).toThrow(ZipValidationError);
   });
 });

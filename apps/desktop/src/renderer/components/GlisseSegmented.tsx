@@ -282,9 +282,14 @@ export function GlisseSegmented<T extends string>({
 
     const ro = new ResizeObserver(() => syncToActive(true));
     ro.observe(container);
+    let ioRaf = 0;
     const io = new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) {
-        requestAnimationFrame(() => syncToActive(true));
+        if (ioRaf) cancelAnimationFrame(ioRaf);
+        ioRaf = requestAnimationFrame(() => {
+          ioRaf = 0;
+          syncToActive(true);
+        });
       }
     });
     io.observe(container);
@@ -293,6 +298,7 @@ export function GlisseSegmented<T extends string>({
     return () => {
       syncFnRef.current = null;
       cancelAnimationFrame(initRaf);
+      if (ioRaf) cancelAnimationFrame(ioRaf);
       if (rafId) cancelAnimationFrame(rafId);
       if (settleTimer) clearTimeout(settleTimer);
       ro.disconnect();

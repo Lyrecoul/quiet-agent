@@ -665,4 +665,175 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
     // Final persisted text must still be 100% complete
     expect(lastPersistedText).toBe('a'.repeat(120));
   });
+
+  it('rejects null/malformed tool arguments with error tool_result, stops cleanly on abort, and emits single wrap-up fallback text', async () => {
+    const adapterInvalidArgs = new ConfigurableToolAdapter([
+      { callId: 'c_null', toolName: 'read_file', argsJson: 'null' },
+      { callId: 'c_bad', toolName: 'read_file', argsJson: '{bad' },
+    ]);
+    const persistedInvalid: ConversationItem[] = [];
+    const eventsInvalid: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_bad_args',
+      conversationId: 'c_bad',
+      turnId: 't_bad',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: adapterInvalidArgs,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      workspaceRoot: root,
+      approvalGate: new PendingApprovalRegistry(),
+      signal: new AbortController().signal,
+      onPersistItem: (item) => {
+        persistedInvalid.push(item);
+      },
+    })) {
+      eventsInvalid.push(ev);
+    }
+
+    const failedEvents = eventsInvalid.filter((e) => e.type === 'tool_call.failed');
+    expect(failedEvents).toHaveLength(2);
+    const errResults = persistedInvalid.filter((i) => i.type === 'tool_result');
+    expect(errResults).toHaveLength(2);
+    expect(errResults.every((r) => r.type === 'tool_result' && r.isError)).toBe(true);
+
+    // Abort mid-turn during tool step
+    let abortStepCount = 0;
+    const ac = new AbortController();
+    const abortAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req): AsyncIterable<RunEvent> {
+        abortStepCount++;
+        const now = new Date().toISOString();
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: `tc_abort_${abortStepCount}`,
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: now,
+            type: 'tool_call',
+            callId: `call_abort_${abortStepCount}`,
+            toolName: 'list_dir',
+            argumentsJson: '{"path":"."}',
+            status: 'streaming_args',
+          },
+        };
+        yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+      },
+    };
+    const abortEvents: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_abort',
+      conversationId: 'c_abort',
+      turnId: 't_abort',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: abortAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      workspaceRoot: root,
+      approvalGate: new PendingApprovalRegistry(),
+      signal: ac.signal,
+      onPersistItem: (item) => {
+        if (item.type === 'tool_result') {
+          ac.abort();
+        }
+      },
+    })) {
+      abortEvents.push(ev);
+    }
+    expect(abortStepCount).toBe(1);
+    expect(abortEvents.some((e) => e.type === 'run.cancelled')).toBe(true);
+    expect(abortEvents.some((e) => e.type === 'run.completed' && e.finishReason === 'stop')).toBe(false);
+
+    // Wrap-up fallback emitted once when wrap-up produces no text
+    let wrapCalls = 0;
+    const wrapEmptyAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req): AsyncIterable<RunEvent> {
+        wrapCalls++;
+        const now = new Date().toISOString();
+        if (wrapCalls === 1) {
+          yield {
+            type: 'item.added',
+            runId: req.runId,
+            item: {
+              id: 'tc_wrap_1',
+              conversationId: req.conversationId,
+              turnId: req.turnId,
+              createdAt: now,
+              type: 'tool_call',
+              callId: 'call_wrap_1',
+              toolName: 'list_dir',
+              argumentsJson: '{"path":"."}',
+              status: 'streaming_args',
+            },
+          };
+          yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+          return;
+        }
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: 'msg_wrap_empty',
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: now,
+            type: 'assistant_message',
+            text: '',
+            status: 'streaming',
+            modelId: req.model.id,
+          },
+        };
+        yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+      },
+    };
+    const wrapPersisted = new Map<string, ConversationItem>();
+    const wrapEvents: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_wrap',
+      conversationId: 'c_wrap',
+      turnId: 't_wrap',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: wrapEmptyAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      workspaceRoot: root,
+      maxSteps: 1,
+      approvalGate: new PendingApprovalRegistry(),
+      signal: new AbortController().signal,
+      onPersistItem: (item) => {
+        wrapPersisted.set(item.id, item);
+      },
+    })) {
+      wrapEvents.push(ev);
+    }
+
+    const wrapDeltas = wrapEvents.filter((e) => e.type === 'text.delta');
+    expect(wrapDeltas).toHaveLength(1);
+    const wrapMsg = Array.from(wrapPersisted.values()).find((i) => i.type === 'assistant_message');
+    expect(wrapMsg?.type === 'assistant_message' ? wrapMsg.text : '').toContain('已达到本轮工具调用步数上限（1 步）');
+    expect(wrapMsg?.type === 'assistant_message' ? wrapMsg.text.match(/已达到本轮工具调用步数上限/g)?.length : 0).toBe(1);
+  });
 });

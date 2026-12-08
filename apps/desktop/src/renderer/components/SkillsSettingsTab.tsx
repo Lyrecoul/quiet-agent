@@ -130,10 +130,25 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
   const enabledCount = useMemo(() => skills.filter((s) => s.enabled).length, [skills]);
   const installedSlugs = useMemo(() => new Set(skills.map((s) => s.slug)), [skills]);
 
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
+
   const flashNotice = (ok: boolean, text: string, autoClearMs = 2800) => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
     setNotice({ ok, text });
     if (ok && autoClearMs > 0) {
-      setTimeout(() => {
+      noticeTimerRef.current = setTimeout(() => {
+        noticeTimerRef.current = null;
         setNotice((cur) => (cur?.text === text ? null : cur));
       }, autoClearMs);
     }

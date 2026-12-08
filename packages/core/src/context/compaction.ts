@@ -1,9 +1,10 @@
 import type { ContextUsageSnapshot } from '../protocol/domain.js';
 import type { CompactionItem, ConversationItem } from '../protocol/items.js';
-import type { ModelDefinition, ProviderConfig, ThinkingEffort } from '../protocol/models.js';
+import type { ModelDefinition, ProviderConfig } from '../protocol/models.js';
 import type { ProviderAdapter, ResolvedCredentials } from '../providers/adapter.js';
 import type { LocalToolDefinition } from '../tools/types.js';
 import { DEFAULT_COMPACTION_SYSTEM_PROMPT } from '../prompts/system-prompts.js';
+import { createLinkedAbortController, pickMinimalThinkingEffort } from '../shared/http.js';
 
 export const DEFAULT_AUTO_COMPACT_THRESHOLD = 0.8;
 export const DEFAULT_AUTO_COMPACT_MIN_HISTORY_TOKENS = 4_000;
@@ -118,6 +119,7 @@ export interface BuildContextUsageParams {
   modelContextWindow: number;
   systemPrompt?: string;
   tools?: readonly LocalToolDefinition[];
+  precomputedSystemAndToolsTokens?: number;
   attachmentsTokens?: number;
   cacheHitRatio?: number;
 }
@@ -125,9 +127,13 @@ export interface BuildContextUsageParams {
 export function buildContextUsageSnapshot(params: BuildContextUsageParams): ContextUsageSnapshot {
   const historyTokens = estimateEffectiveHistoryTokens(params.items);
   const systemAndToolsTokens =
-    params.items.length === 0 && !params.systemPrompt && !params.tools?.length
-      ? 0
-      : estimateSystemAndToolsTokens(params.systemPrompt, params.tools);
+    params.precomputedSystemAndToolsTokens !== undefined
+      ? params.items.length === 0 && !params.systemPrompt && !params.tools?.length
+        ? 0
+        : params.precomputedSystemAndToolsTokens
+      : params.items.length === 0 && !params.systemPrompt && !params.tools?.length
+        ? 0
+        : estimateSystemAndToolsTokens(params.systemPrompt, params.tools);
   return {
     modelContextWindow: Math.max(4_096, params.modelContextWindow || 128_000),
     systemAndToolsTokens,
@@ -162,6 +168,8 @@ export interface FindCompactionSplitOptions {
   preserveRecentTurns?: number;
   /** Minimum tokens in the compacted slice required to proceed. */
   minTokensToCompact?: number;
+  /** When true (mid-turn auto-compaction), never drop the active trailing user turn. */
+  automatic?: boolean;
 }
 
 /**
@@ -186,6 +194,11 @@ export function findCompactionSplit(
   const effectiveItems = items.slice(effectiveStart);
   if (effectiveItems.length === 0) return null;
 
+  // Compute per-item token estimates once to avoid repeated scans
+  const effectiveItemTokens = effectiveItems.map((it) => estimateItemTokens(it));
+  let effectiveTokensBefore = 0;
+  for (const t of effectiveItemTokens) effectiveTokensBefore += t;
+
   // Locate user_message turn boundaries within the effective window
   const userOffsets: number[] = [];
   for (let i = effectiveStart; i < items.length; i++) {
@@ -197,7 +210,15 @@ export function findCompactionSplit(
   // Nothing new since last compaction
   if (userOffsets.length === 0) return null;
 
-  const effectiveTokensBefore = effectiveItems.reduce((sum, it) => sum + estimateItemTokens(it), 0);
+  const sumTokenRange = (fromIdx: number, toIdx: number): number => {
+    let total = 0;
+    const startRel = fromIdx - effectiveStart;
+    const endRel = toIdx - effectiveStart;
+    for (let k = startRel; k < endRel; k++) {
+      total += effectiveItemTokens[k] ?? 0;
+    }
+    return total;
+  };
 
   let splitIndex = -1;
   let compactedTurns = 0;
@@ -208,19 +229,17 @@ export function findCompactionSplit(
   } else if (userOffsets.length >= 2) {
     // Only 2 turns (or <= preserveRecentTurns): try preserving just the most recent turn
     const candidateSplit = userOffsets[userOffsets.length - 1]!;
-    const candidateSliceTokens = items
-      .slice(effectiveStart, candidateSplit)
-      .reduce((sum, it) => sum + estimateItemTokens(it), 0);
+    const candidateSliceTokens = sumTokenRange(effectiveStart, candidateSplit);
     if (candidateSliceTokens >= minTokensToCompact) {
       splitIndex = candidateSplit;
       compactedTurns = userOffsets.length - 1;
-    } else if (effectiveTokensBefore >= Math.max(minTokensToCompact * 2, 800)) {
-      // Latest turn itself holds heavy tool output; compact everything up to end
+    } else if (!options.automatic && effectiveTokensBefore >= Math.max(minTokensToCompact * 2, 800)) {
+      // Latest turn itself holds heavy tool output; manual compaction compacts up to end
       splitIndex = items.length;
       compactedTurns = userOffsets.length;
     }
-  } else {
-    // Single turn in effective window: compact if substantial (e.g. multi-tool analysis turn)
+  } else if (!options.automatic) {
+    // Single turn in effective window: only compact manually at idle end-of-turn
     if (effectiveTokensBefore >= Math.max(minTokensToCompact * 2, 700)) {
       splitIndex = items.length;
       compactedTurns = 1;
@@ -228,10 +247,11 @@ export function findCompactionSplit(
   }
 
   if (splitIndex <= effectiveStart) return null;
+  if (options.automatic && splitIndex >= items.length) return null;
 
   const itemsToCompact = items.slice(effectiveStart, splitIndex);
   const preservedRecentItems = items.slice(splitIndex);
-  const compactSliceTokens = itemsToCompact.reduce((sum, it) => sum + estimateItemTokens(it), 0);
+  const compactSliceTokens = sumTokenRange(effectiveStart, splitIndex);
 
   if (compactSliceTokens < minTokensToCompact) {
     return null;
@@ -380,13 +400,6 @@ export type CompactConversationOutcome =
       usage: ContextUsageSnapshot;
     };
 
-function pickCompactionThinkingEffort(model: ModelDefinition): ThinkingEffort | null {
-  if (!model.capabilities.reasoning) return null;
-  if (model.supportedEfforts.includes('none')) return 'none';
-  if (model.supportedEfforts.includes('low')) return 'low';
-  return null;
-}
-
 /**
  * Performs real end-to-end context compaction for ANY provider:
  * 1. Computes a safe turn-aligned compaction boundary preserving recent turns verbatim.
@@ -417,15 +430,21 @@ export async function compactConversationHistory(
     signal,
   } = params;
 
+  const precomputedSystemAndToolsTokens =
+    items.length === 0 && !systemPrompt && !tools?.length
+      ? 0
+      : estimateSystemAndToolsTokens(systemPrompt, tools);
+
   const usageBefore = buildContextUsageSnapshot({
     items,
     modelContextWindow: model.contextWindowTokens,
     systemPrompt,
     tools,
+    precomputedSystemAndToolsTokens,
     attachmentsTokens,
   });
 
-  const plan = findCompactionSplit(items, { preserveRecentTurns, minTokensToCompact });
+  const plan = findCompactionSplit(items, { preserveRecentTurns, minTokensToCompact, automatic });
   if (!plan) {
     return {
       status: 'limit',
@@ -434,16 +453,16 @@ export async function compactConversationHistory(
     };
   }
 
-  const controller = new AbortController();
-  const onParentAbort = () => controller.abort();
-  signal?.addEventListener('abort', onParentAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const linked = createLinkedAbortController(signal, timeoutMs);
 
   let summaryText = '';
   let encryptedContent: string | undefined;
   let strategy: CompactionItem['strategy'] = 'extractive';
 
   try {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const hasAuth =
       provider.protocol === 'fixture' ||
       provider.authMode === 'none' ||
@@ -457,12 +476,15 @@ export async function compactConversationHistory(
           model,
           credentials,
           items: plan.itemsToCompact,
-          signal: controller.signal,
+          signal: linked.signal,
         });
         summaryText = res.summaryText.trim();
         encryptedContent = res.encryptedContent;
         strategy = 'native';
-      } catch {
+      } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError' && linked.signal.aborted)) {
+          throw err;
+        }
         // Fall through to universal model summary (e.g. compatible relays without `/responses/compact`)
       }
     }
@@ -492,8 +514,8 @@ export async function compactConversationHistory(
         systemPrompt: compactionSystemPrompt?.trim() || DEFAULT_COMPACTION_SYSTEM_PROMPT,
         items: [summaryRequestItem],
         tools: [],
-        thinkingEffort: pickCompactionThinkingEffort(model),
-        signal: controller.signal,
+        thinkingEffort: model.capabilities.reasoning ? pickMinimalThinkingEffort(model) : null,
+        signal: linked.signal,
       })) {
         if (ev.type === 'text.delta') {
           collected += ev.delta;
@@ -513,8 +535,7 @@ export async function compactConversationHistory(
       strategy = 'extractive';
     }
   } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onParentAbort);
+    linked.cleanup();
   }
 
   const now = new Date().toISOString();
@@ -568,6 +589,7 @@ export async function compactConversationHistory(
     modelContextWindow: model.contextWindowTokens,
     systemPrompt,
     tools,
+    precomputedSystemAndToolsTokens,
     attachmentsTokens,
     cacheHitRatio: 0.85,
   });

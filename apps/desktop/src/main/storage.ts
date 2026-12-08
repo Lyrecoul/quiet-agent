@@ -1,5 +1,16 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { rename, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
 import { app, safeStorage } from 'electron';
 import {
@@ -68,9 +79,40 @@ const DEFAULT_PROVIDERS: ProviderConfig[] = [
   },
 ];
 
-function atomicWriteJson(filePath: string, data: unknown): void {
-  const tmp = `${filePath}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+export function providerRequiresSecret(
+  provider: Pick<ProviderConfig, 'protocol' | 'authMode'>
+): boolean {
+  return provider.protocol !== 'fixture' && provider.authMode !== 'none';
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isArrayValue<T = unknown>(val: unknown): val is T[] {
+  return Array.isArray(val);
+}
+
+function isWorkspaceSnapshot(val: unknown): val is WorkspaceSnapshot {
+  if (!isPlainRecord(val)) return false;
+  return (
+    Array.isArray(val.projects) &&
+    Array.isArray(val.conversations) &&
+    isPlainRecord(val.itemsByConv) &&
+    isPlainRecord(val.artifactsByConv)
+  );
+}
+
+function atomicWriteJson(
+  filePath: string,
+  data: unknown,
+  options?: { mode?: number }
+): void {
+  const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2), {
+    encoding: 'utf-8',
+    ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+  });
   renameSync(tmp, filePath);
 }
 
@@ -87,11 +129,27 @@ function sanitizeItemForPersistence(item: ConversationItem): ConversationItem {
   return item;
 }
 
-function readJsonSafe<T>(filePath: string, fallback: T): T {
+function readJsonSafe<T>(
+  filePath: string,
+  fallback: T,
+  validate?: (val: unknown) => val is T
+): T {
   try {
     if (!existsSync(filePath)) return fallback;
-    return JSON.parse(readFileSync(filePath, 'utf-8')) as T;
-  } catch {
+    const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf-8'));
+    if (validate && !validate(parsed)) {
+      throw new Error(`Invalid schema shape in ${basename(filePath)}`);
+    }
+    return parsed as T;
+  } catch (err) {
+    console.error(`[storage] Failed to read/parse JSON (${filePath}):`, err);
+    try {
+      if (existsSync(filePath)) {
+        copyFileSync(filePath, `${filePath}.corrupt.${Date.now()}.bak`);
+      }
+    } catch {
+      // Ignore backup copy errors
+    }
     return fallback;
   }
 }
@@ -173,8 +231,13 @@ export class LocalHarnessStorage {
   private mcpServers: McpServerConfig[];
   private workspace: WorkspaceSnapshot;
   private workspaceDirty = false;
+  private workspaceWriteGen = 0;
+  private workspacePersistedGen = 0;
   private workspaceSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private workspaceSaveDueAt = 0;
   private workspaceWriteInFlight: Promise<void> | null = null;
+  private readonly conversationRevisions = new Map<string, number>();
+  private warnedNoKeychain = false;
 
   constructor() {
     this.dir = join(app.getPath('userData'), 'quiet-agent-data');
@@ -191,7 +254,11 @@ export class LocalHarnessStorage {
     this.mcpServersPath = join(this.dir, 'mcp-servers.json');
     this.workspacePath = join(this.dir, 'workspace.json');
 
-    const storedSettings = readJsonSafe<Partial<UserSettings>>(this.settingsPath, {});
+    const storedSettings = readJsonSafe<Partial<UserSettings>>(
+      this.settingsPath,
+      {},
+      isPlainRecord as (val: unknown) => val is Partial<UserSettings>
+    );
     this.settings = {
       ...DEFAULT_USER_SETTINGS,
       ...storedSettings,
@@ -225,18 +292,25 @@ export class LocalHarnessStorage {
       systemPrompts: normalizeSystemPromptSettings(storedSettings.systemPrompts),
       canvasBackground: normalizeCanvasBackgroundSettings(storedSettings.canvasBackground),
     };
-    this.secrets = readJsonSafe<Record<string, SecretEnvelope>>(this.secretsPath, {});
-    const storedProviders = readJsonSafe<ProviderConfig[]>(this.providersPath, DEFAULT_PROVIDERS);
+    this.secrets = readJsonSafe<Record<string, SecretEnvelope>>(
+      this.secretsPath,
+      {},
+      isPlainRecord as (val: unknown) => val is Record<string, SecretEnvelope>
+    );
+    const storedProviders = readJsonSafe<ProviderConfig[]>(
+      this.providersPath,
+      DEFAULT_PROVIDERS,
+      isArrayValue<ProviderConfig>
+    );
     const existingProviderIds = new Set(storedProviders.map((p) => p.id));
     const missingDefaults = DEFAULT_PROVIDERS.filter((p) => !existingProviderIds.has(p.id));
     const mergedProviders = [...storedProviders, ...missingDefaults];
 
     this.providers = mergedProviders.map((p) => ({
       ...p,
-      hasStoredSecret:
-        p.protocol === 'fixture' || p.authMode === 'none'
-          ? true
-          : Boolean(this.secrets[p.id]?.value),
+      hasStoredSecret: !providerRequiresSecret(p)
+        ? true
+        : Boolean(this.secrets[p.id]?.value),
     }));
     if (missingDefaults.length > 0) {
       atomicWriteJson(this.providersPath, this.providers);
@@ -244,7 +318,8 @@ export class LocalHarnessStorage {
 
     const storedSearchProviders = readJsonSafe<SearchProviderConfig[]>(
       this.searchProvidersPath,
-      DEFAULT_BUILTIN_SEARCH_PROVIDERS
+      DEFAULT_BUILTIN_SEARCH_PROVIDERS,
+      isArrayValue<SearchProviderConfig>
     );
     const existingSearchIds = new Set(storedSearchProviders.map((p) => p.id));
     const missingSearchDefaults = DEFAULT_BUILTIN_SEARCH_PROVIDERS.filter(
@@ -261,8 +336,16 @@ export class LocalHarnessStorage {
       atomicWriteJson(this.searchProvidersPath, this.searchProviders);
     }
 
-    this.modelsDev = readJsonSafe<ModelsDevSnapshot | null>(this.modelsDevPath, null);
-    this.mcpServers = readJsonSafe<McpServerConfig[]>(this.mcpServersPath, []).map((srv) => ({
+    this.modelsDev = readJsonSafe<ModelsDevSnapshot | null>(
+      this.modelsDevPath,
+      null,
+      (v): v is ModelsDevSnapshot | null => v === null || isPlainRecord(v)
+    );
+    this.mcpServers = readJsonSafe<McpServerConfig[]>(
+      this.mcpServersPath,
+      [],
+      isArrayValue<McpServerConfig>
+    ).map((srv) => ({
       ...srv,
       slug: sanitizeMcpSlug(srv.slug || srv.name),
       disabledTools: Array.isArray(srv.disabledTools) ? srv.disabledTools : [],
@@ -271,7 +354,8 @@ export class LocalHarnessStorage {
     }));
     this.models = readJsonSafe<ModelDefinition[]>(
       this.modelsPath,
-      DEFAULT_MODEL_CATALOG.map((m) => ({ ...m, enabled: true, source: 'builtin' as const }))
+      DEFAULT_MODEL_CATALOG.map((m) => ({ ...m, enabled: true, source: 'builtin' as const })),
+      isArrayValue<ModelDefinition>
     );
 
     if (missingDefaults.length > 0 && this.modelsDev) {
@@ -306,7 +390,11 @@ export class LocalHarnessStorage {
       itemsByConv: {},
       artifactsByConv: {},
     };
-    const loadedWorkspace = readJsonSafe<WorkspaceSnapshot>(this.workspacePath, emptyWorkspace);
+    const loadedWorkspace = readJsonSafe<WorkspaceSnapshot>(
+      this.workspacePath,
+      emptyWorkspace,
+      isWorkspaceSnapshot
+    );
     // Automatically clear legacy v1 mock seed data (`sinan` / `conv-sinan-spec`) on upgrade
     if ((loadedWorkspace.schemaVersion ?? 1) < 2) {
       this.workspace = emptyWorkspace;
@@ -341,17 +429,26 @@ export class LocalHarnessStorage {
    */
   private scheduleWorkspaceSave(delayMs = 450): void {
     this.workspaceDirty = true;
+    this.workspaceWriteGen += 1;
     if (delayMs <= 0) {
       if (this.workspaceSaveTimer) {
         clearTimeout(this.workspaceSaveTimer);
         this.workspaceSaveTimer = null;
+        this.workspaceSaveDueAt = 0;
       }
       void this.flushWorkspaceAsync();
       return;
     }
+    const nextDue = Date.now() + delayMs;
+    if (this.workspaceSaveTimer && nextDue < this.workspaceSaveDueAt) {
+      clearTimeout(this.workspaceSaveTimer);
+      this.workspaceSaveTimer = null;
+    }
     if (!this.workspaceSaveTimer) {
+      this.workspaceSaveDueAt = nextDue;
       this.workspaceSaveTimer = setTimeout(() => {
         this.workspaceSaveTimer = null;
+        this.workspaceSaveDueAt = 0;
         void this.flushWorkspaceAsync();
       }, delayMs);
     }
@@ -361,27 +458,36 @@ export class LocalHarnessStorage {
     if (this.workspaceSaveTimer) {
       clearTimeout(this.workspaceSaveTimer);
       this.workspaceSaveTimer = null;
+      this.workspaceSaveDueAt = 0;
     }
     if (this.workspaceWriteInFlight) {
       await this.workspaceWriteInFlight;
-      if (this.workspaceDirty) {
+      if (this.workspaceDirty || this.workspacePersistedGen < this.workspaceWriteGen) {
         await this.flushWorkspaceAsync();
       }
       return;
     }
-    if (!this.workspaceDirty) return;
+    if (!this.workspaceDirty && this.workspacePersistedGen >= this.workspaceWriteGen) return;
 
     const task = (async () => {
-      while (this.workspaceDirty) {
+      while (this.workspaceDirty || this.workspacePersistedGen < this.workspaceWriteGen) {
+        const targetGen = this.workspaceWriteGen;
         this.workspaceDirty = false;
         const payload = JSON.stringify(this.workspace);
-        const tmp = `${this.workspacePath}.tmp`;
+        const tmp = `${this.workspacePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
         try {
           await writeFile(tmp, payload, 'utf-8');
+          if (targetGen <= this.workspacePersistedGen) {
+            await unlink(tmp).catch(() => {});
+            break;
+          }
           await rename(tmp, this.workspacePath);
-        } catch {
-          // Best-effort persistence; next mutation or quit flush will retry
+          this.workspacePersistedGen = Math.max(this.workspacePersistedGen, targetGen);
+        } catch (err) {
+          console.error('[storage] flushWorkspaceAsync failed:', err);
+          await unlink(tmp).catch(() => {});
           this.workspaceDirty = true;
+          this.scheduleWorkspaceSave(3_000);
           break;
         }
       }
@@ -397,15 +503,24 @@ export class LocalHarnessStorage {
     if (this.workspaceSaveTimer) {
       clearTimeout(this.workspaceSaveTimer);
       this.workspaceSaveTimer = null;
+      this.workspaceSaveDueAt = 0;
     }
-    if (!this.workspaceDirty) return;
+    if (!this.workspaceDirty && this.workspacePersistedGen >= this.workspaceWriteGen) return;
+    const targetGen = this.workspaceWriteGen;
     this.workspaceDirty = false;
+    const tmp = `${this.workspacePath}.${process.pid}.${randomUUID().slice(0, 8)}.sync.tmp`;
     try {
-      const tmp = `${this.workspacePath}.sync.tmp`;
       writeFileSync(tmp, JSON.stringify(this.workspace), 'utf-8');
       renameSync(tmp, this.workspacePath);
-    } catch {
-      // Ignore shutdown I/O errors
+      this.workspacePersistedGen = Math.max(this.workspacePersistedGen, targetGen);
+    } catch (err) {
+      console.error('[storage] flushWorkspaceSync failed:', err);
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
+      this.workspaceDirty = true;
     }
   }
 
@@ -493,6 +608,13 @@ export class LocalHarnessStorage {
     asset: CanvasBackgroundAsset;
   } {
     const label = basename(sourcePath);
+    const st = statSync(sourcePath);
+    if (st.size === 0) {
+      throw new Error('图片内容为空');
+    }
+    if (st.size > MAX_WALLPAPER_BYTES) {
+      throw new Error('图片过大（请控制在 20 MB 以内）');
+    }
     const bytes = readFileSync(sourcePath);
     return this.saveCanvasBackgroundFromBytes({
       fileName: label,
@@ -518,9 +640,9 @@ export class LocalHarnessStorage {
     }
 
     mkdirSync(this.wallpapersDir, { recursive: true });
-    const managedName = `canvas-bg-${Date.now()}${fmt.ext}`;
+    const managedName = `canvas-bg-${randomUUID().slice(0, 12)}${fmt.ext}`;
     const targetPath = join(this.wallpapersDir, managedName);
-    const tmpPath = `${targetPath}.tmp`;
+    const tmpPath = `${targetPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     writeFileSync(tmpPath, Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength));
     renameSync(tmpPath, targetPath);
     this.cleanupWallpaperFiles(managedName);
@@ -604,8 +726,9 @@ export class LocalHarnessStorage {
       this.setSecret(input.id, input.apiKey.trim());
     }
 
-    const hasStoredSecret =
-      input.protocol === 'fixture' ? true : Boolean(this.secrets[input.id]?.value);
+    const hasStoredSecret = !providerRequiresSecret(input)
+      ? true
+      : Boolean(this.secrets[input.id]?.value);
 
     const nextConfig: ProviderConfig = {
       id: input.id,
@@ -646,11 +769,15 @@ export class LocalHarnessStorage {
   }
 
   deleteProvider(providerId: ProviderId): void {
+    const target = this.providers.find((p) => p.id === providerId);
+    if (!target || target.protocol === 'fixture') {
+      return;
+    }
     this.providers = this.providers.filter((p) => p.id !== providerId);
     delete this.secrets[providerId];
     this.models = this.models.filter((m) => m.providerId !== providerId);
     atomicWriteJson(this.providersPath, this.providers);
-    atomicWriteJson(this.secretsPath, this.secrets);
+    this.persistSecrets();
     atomicWriteJson(this.modelsPath, this.models);
   }
 
@@ -760,6 +887,9 @@ export class LocalHarnessStorage {
     latencyMs: number
   ): ModelDefinition[] {
     const provider = this.providers.find((p) => p.id === providerId);
+    if (!provider) {
+      return this.models;
+    }
     const existingForProvider = this.models.filter((m) => m.providerId === providerId);
     const existingById = new Map(existingForProvider.map((m) => [m.id, m]));
     const manualModels = existingForProvider.filter((m) => m.source === 'manual');
@@ -823,9 +953,9 @@ export class LocalHarnessStorage {
 
   deleteSecret(providerId: ProviderId): void {
     delete this.secrets[providerId];
-    atomicWriteJson(this.secretsPath, this.secrets);
+    this.persistSecrets();
     this.providers = this.providers.map((p) =>
-      p.id === providerId ? { ...p, hasStoredSecret: false } : p
+      p.id === providerId ? { ...p, hasStoredSecret: !providerRequiresSecret(p) } : p
     );
     atomicWriteJson(this.providersPath, this.providers);
   }
@@ -845,7 +975,7 @@ export class LocalHarnessStorage {
         this.setSecret(passwordKey, input.password.trim());
       } else {
         delete this.secrets[passwordKey];
-        atomicWriteJson(this.secretsPath, this.secrets);
+        this.persistSecrets();
       }
     }
 
@@ -882,7 +1012,7 @@ export class LocalHarnessStorage {
   deleteSearchProviderSecret(providerId: string): SearchProviderConfig | null {
     delete this.secrets[`search:${providerId}`];
     delete this.secrets[`search:${providerId}:password`];
-    atomicWriteJson(this.secretsPath, this.secrets);
+    this.persistSecrets();
     let updated: SearchProviderConfig | null = null;
     this.searchProviders = this.searchProviders.map((p) => {
       if (p.id !== providerId) return p;
@@ -913,6 +1043,10 @@ export class LocalHarnessStorage {
     atomicWriteJson(this.searchProvidersPath, this.searchProviders);
   }
 
+  private persistSecrets(): void {
+    atomicWriteJson(this.secretsPath, this.secrets, { mode: 0o600 });
+  }
+
   getDecryptedApiKey(providerId: ProviderId): string | undefined {
     const entry = this.secrets[providerId];
     if (!entry?.value) return undefined;
@@ -921,21 +1055,46 @@ export class LocalHarnessStorage {
       if (safeStorage.isEncryptionAvailable()) {
         return safeStorage.decryptString(Buffer.from(entry.value, 'base64'));
       }
-    } catch {
+      console.warn('[storage] safeStorage decryption unavailable for secret:', providerId);
+    } catch (err) {
+      console.warn('[storage] Failed to decrypt secret for:', providerId, err);
       return undefined;
     }
     return undefined;
   }
 
-  private setSecret(providerId: ProviderId, rawKey: string): void {
+  private setSecret(
+    providerId: ProviderId,
+    rawKey: string,
+    options?: { skipPersist?: boolean }
+  ): void {
     if (safeStorage.isEncryptionAvailable()) {
       const cipher = safeStorage.encryptString(rawKey).toString('base64');
       this.secrets[providerId] = { encrypted: true, value: cipher };
     } else {
+      if (!this.warnedNoKeychain) {
+        this.warnedNoKeychain = true;
+        console.warn(
+          '[storage] OS keychain safeStorage is unavailable; storing secrets with 0600 file permissions fallback.'
+        );
+      }
       // Fallback only when OS keyring is unavailable (e.g. headless CI)
       this.secrets[providerId] = { encrypted: false, value: rawKey };
     }
-    atomicWriteJson(this.secretsPath, this.secrets);
+    if (!options?.skipPersist) {
+      this.persistSecrets();
+    }
+  }
+
+  getProjectById(projectId: string): WorkspaceProject | undefined {
+    return this.workspace.projects.find((p) => p.id === projectId) ?? this.workspace.projects[0];
+  }
+
+  getProjectRootById(projectId?: string): string | undefined {
+    const proj = projectId
+      ? this.workspace.projects.find((p) => p.id === projectId) ?? this.workspace.projects[0]
+      : this.workspace.projects[0];
+    return proj?.rootPath;
   }
 
   listProjects(): WorkspaceProject[] {
@@ -949,7 +1108,7 @@ export class LocalHarnessStorage {
     const now = new Date().toISOString();
     const clean = input.name.trim();
     const project: WorkspaceProject = {
-      id: `proj_${Date.now()}`,
+      id: `proj_${randomUUID().slice(0, 12)}`,
       name: clean,
       shortName: clean.split('·')[0]?.trim() || clean,
       rootPath: input.rootPath,
@@ -1008,7 +1167,7 @@ export class LocalHarnessStorage {
   }): Conversation {
     const now = new Date().toISOString();
     const conv: Conversation = {
-      id: `conv_${Date.now()}`,
+      id: `conv_${randomUUID().slice(0, 12)}`,
       projectId: input.projectId,
       title: input.title?.trim() || '新对话',
       titleSource: input.titleSource ?? 'placeholder',
@@ -1057,15 +1216,27 @@ export class LocalHarnessStorage {
     return updated;
   }
 
+  getConversationRevision(conversationId: string): number {
+    return this.conversationRevisions.get(conversationId) ?? 0;
+  }
+
+  private bumpConversationRevision(conversationId: string): void {
+    this.conversationRevisions.set(
+      conversationId,
+      (this.conversationRevisions.get(conversationId) ?? 0) + 1
+    );
+  }
+
   deleteConversation(conversationId: string): void {
     this.workspace.conversations = this.workspace.conversations.filter((c) => c.id !== conversationId);
     delete this.workspace.itemsByConv[conversationId];
     delete this.workspace.artifactsByConv[conversationId];
+    this.bumpConversationRevision(conversationId);
     this.scheduleWorkspaceSave(50);
   }
 
   getConversationItems(conversationId: string): ConversationItem[] {
-    return this.workspace.itemsByConv[conversationId] ?? [];
+    return [...(this.workspace.itemsByConv[conversationId] ?? [])];
   }
 
   /** Removes the given turn and any subsequent turns from persisted history (for in-place regenerate). */
@@ -1076,6 +1247,7 @@ export class LocalHarnessStorage {
     if (idx === -1) return;
     const remaining = arr.slice(0, idx);
     this.workspace.itemsByConv[conversationId] = remaining;
+    this.bumpConversationRevision(conversationId);
 
     const convIdx = this.workspace.conversations.findIndex((c) => c.id === conversationId);
     if (convIdx >= 0) {
@@ -1103,33 +1275,43 @@ export class LocalHarnessStorage {
   }
 
   appendConversationItem(conversationId: string, item: ConversationItem): void {
+    const convIdx = this.workspace.conversations.findIndex((c) => c.id === conversationId);
+    if (convIdx === -1) return;
     const persistedItem = sanitizeItemForPersistence(item);
-    const arr = this.workspace.itemsByConv[conversationId] ?? [];
-    const existingIdx = arr.findIndex((i) => i.id === persistedItem.id);
-    if (existingIdx >= 0) {
-      arr[existingIdx] = persistedItem;
-    } else {
-      arr.push(persistedItem);
-    }
-    this.workspace.itemsByConv[conversationId] = arr;
+    const prevArr = this.workspace.itemsByConv[conversationId] ?? [];
+    const existingIdx = prevArr.findIndex((i) => i.id === persistedItem.id);
+    const nextArr =
+      existingIdx >= 0
+        ? [...prevArr.slice(0, existingIdx), persistedItem, ...prevArr.slice(existingIdx + 1)]
+        : [...prevArr, persistedItem];
+    this.workspace.itemsByConv[conversationId] = nextArr;
+    const conv = this.workspace.conversations[convIdx]!;
+    this.workspace.conversations[convIdx] = { ...conv, updatedAt: new Date().toISOString() };
+    this.bumpConversationRevision(conversationId);
     this.scheduleWorkspaceSave(500);
   }
 
   replaceConversationItems(conversationId: string, items: ConversationItem[]): void {
+    const convIdx = this.workspace.conversations.findIndex((c) => c.id === conversationId);
+    if (convIdx === -1) return;
     this.workspace.itemsByConv[conversationId] = items.map(sanitizeItemForPersistence);
+    this.bumpConversationRevision(conversationId);
     this.scheduleWorkspaceSave(100);
   }
 
   listArtifacts(conversationId: string): ArtifactDoc[] {
-    return this.workspace.artifactsByConv[conversationId] ?? [];
+    return [...(this.workspace.artifactsByConv[conversationId] ?? [])];
   }
 
   upsertArtifact(conversationId: string, artifact: ArtifactDoc): void {
-    const arr = this.workspace.artifactsByConv[conversationId] ?? [];
-    const idx = arr.findIndex((a) => a.id === artifact.id);
-    if (idx >= 0) arr[idx] = artifact;
-    else arr.push(artifact);
-    this.workspace.artifactsByConv[conversationId] = arr;
+    const convExists = this.workspace.conversations.some((c) => c.id === conversationId);
+    if (!convExists) return;
+    const prevArr = this.workspace.artifactsByConv[conversationId] ?? [];
+    const idx = prevArr.findIndex((a) => a.id === artifact.id);
+    this.workspace.artifactsByConv[conversationId] =
+      idx >= 0
+        ? [...prevArr.slice(0, idx), artifact, ...prevArr.slice(idx + 1)]
+        : [...prevArr, artifact];
     this.scheduleWorkspaceSave(100);
   }
 
@@ -1179,7 +1361,7 @@ export class LocalHarnessStorage {
       existing?.id ??
       `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
-    // Update encrypted secrets for env & headers
+    // Update encrypted secrets for env & headers (batched into a single secrets write)
     let secretsDirty = false;
     if (input.secretEnv) {
       for (const [k, v] of Object.entries(input.secretEnv)) {
@@ -1190,7 +1372,8 @@ export class LocalHarnessStorage {
           delete this.secrets[secretId];
           secretsDirty = true;
         } else if (typeof v === 'string' && v.trim().length > 0) {
-          this.setSecret(secretId, v);
+          this.setSecret(secretId, v, { skipPersist: true });
+          secretsDirty = true;
         }
       }
     }
@@ -1203,12 +1386,13 @@ export class LocalHarnessStorage {
           delete this.secrets[secretId];
           secretsDirty = true;
         } else if (typeof v === 'string' && v.trim().length > 0) {
-          this.setSecret(secretId, v);
+          this.setSecret(secretId, v, { skipPersist: true });
+          secretsDirty = true;
         }
       }
     }
     if (secretsDirty) {
-      atomicWriteJson(this.secretsPath, this.secrets);
+      this.persistSecrets();
     }
 
     const cleanName = input.name.trim() || 'MCP Server';
@@ -1281,7 +1465,7 @@ export class LocalHarnessStorage {
       }
     }
     if (secretsDirty) {
-      atomicWriteJson(this.secretsPath, this.secrets);
+      this.persistSecrets();
     }
     atomicWriteJson(this.mcpServersPath, this.mcpServers);
     return true;

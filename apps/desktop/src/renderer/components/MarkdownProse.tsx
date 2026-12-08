@@ -21,6 +21,7 @@ import 'katex/dist/katex.min.css';
 import { Columns2 } from 'lucide-react';
 import type { OutputMode } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
+import { useTransientFlag } from '../hooks/useTransientFlag';
 import { CopyIconMorph } from './CopyIconMorph';
 import { HighlightedCode } from './HighlightedCode';
 import {
@@ -32,13 +33,46 @@ import {
 } from '../utils/mathMarkdown';
 import { formatMathForCopy } from '../utils/mathSelection';
 
+let lastMermaidIsDark: boolean | null = null;
 function ensureMermaidInit(isDark: boolean) {
+  if (lastMermaidIsDark === isDark) return;
+  lastMermaidIsDark = isDark;
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
     theme: isDark ? 'dark' : 'neutral',
     fontFamily: 'var(--font-sans)',
   });
+}
+
+const MAX_MERMAID_SVG_CACHE = 40;
+const mermaidSvgCache = new Map<string, string>();
+
+function getCachedMermaidSvg(key: string): string | undefined {
+  const hit = mermaidSvgCache.get(key);
+  if (hit !== undefined) {
+    mermaidSvgCache.delete(key);
+    mermaidSvgCache.set(key, hit);
+  }
+  return hit;
+}
+
+function setCachedMermaidSvg(key: string, svg: string): void {
+  if (mermaidSvgCache.has(key)) mermaidSvgCache.delete(key);
+  mermaidSvgCache.set(key, svg);
+  if (mermaidSvgCache.size > MAX_MERMAID_SVG_CACHE) {
+    const oldest = mermaidSvgCache.keys().next().value;
+    if (oldest !== undefined) mermaidSvgCache.delete(oldest);
+  }
+}
+
+function hashStableId(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
 }
 
 /**
@@ -55,12 +89,20 @@ function useSmoothedStream(rawText: string, streaming: boolean, enabled: boolean
   const rawRef = useRef(rawText);
   const shownRef = useRef(shownLen);
   const streamingRef = useRef(streaming);
+  const rafIdRef = useRef(0);
+  const lastTsRef = useRef(0);
+  const carryRef = useRef(0);
 
   rawRef.current = rawText;
   streamingRef.current = streaming;
 
   useEffect(() => {
     if (!enabled) {
+      if (rafIdRef.current) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
+      carryRef.current = 0;
       shownRef.current = rawText.length;
       setShownLen(rawText.length);
       return;
@@ -68,53 +110,61 @@ function useSmoothedStream(rawText: string, streaming: boolean, enabled: boolean
 
     // If text shrank (e.g. reset/regenerate), reset immediately
     if (rawText.length < shownRef.current) {
+      carryRef.current = 0;
       shownRef.current = rawText.length;
       setShownLen(rawText.length);
     }
 
-    if (shownRef.current >= rawText.length) return;
+    if (shownRef.current >= rawText.length || rafIdRef.current !== 0) {
+      return;
+    }
 
-    let rafId = 0;
-    let lastTs = performance.now();
-    let carry = 0;
-
+    lastTsRef.current = performance.now();
     const tick = (now: number) => {
-      const dt = Math.min((now - lastTs) / 1000, 0.05);
-      lastTs = now;
+      const dt = Math.min((now - lastTsRef.current) / 1000, 0.05);
+      lastTsRef.current = now;
 
       const target = rawRef.current.length;
       const backlog = target - shownRef.current;
 
       if (backlog <= 0) {
-        rafId = 0;
+        rafIdRef.current = 0;
+        carryRef.current = 0;
         return;
       }
 
       // Base calligraphic speed ~55 chars/sec; accelerates smoothly with backlog so long replies never lag
       const baseRate = streamingRef.current ? 55 : 140;
       const chaseRate = baseRate + backlog * (streamingRef.current ? 3.2 : 7.5);
-      carry += chaseRate * dt;
+      carryRef.current += chaseRate * dt;
 
-      const step = Math.floor(carry);
+      const step = Math.floor(carryRef.current);
       if (step >= 1) {
-        carry -= step;
+        carryRef.current -= step;
         const nextLen = Math.min(target, shownRef.current + step);
         shownRef.current = nextLen;
         setShownLen(nextLen);
       }
 
       if (shownRef.current < target) {
-        rafId = requestAnimationFrame(tick);
+        rafIdRef.current = requestAnimationFrame(tick);
       } else {
-        rafId = 0;
+        rafIdRef.current = 0;
+        carryRef.current = 0;
       }
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-    };
+    rafIdRef.current = requestAnimationFrame(tick);
   }, [rawText, streaming, enabled]);
+
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
+    };
+  }, []);
 
   const displayedText = enabled ? rawText.slice(0, shownLen) : rawText;
   const isCatchingUp = enabled && shownLen < rawText.length;
@@ -244,17 +294,29 @@ function MermaidCard({
       setRenderError(null);
       return;
     }
+    const trimmed = source.trim();
+    const isDark = theme === 'ink';
+    const cacheKey = `${isDark ? 'dark' : 'light'}\0${trimmed}`;
+    const cachedSvg = getCachedMermaidSvg(cacheKey);
+    if (cachedSvg !== undefined) {
+      setSvgHtml(cachedSvg);
+      setRenderError(null);
+      return;
+    }
+
     let cancelled = false;
-    ensureMermaidInit(theme === 'ink');
+    ensureMermaidInit(isDark);
     void (async () => {
       try {
-        const { svg } = await mermaid.render(`mmd_${uid}_${Date.now()}`, source.trim());
+        const { svg } = await mermaid.render(`mmd_${uid}_${hashStableId(cacheKey)}`, trimmed);
+        setCachedMermaidSvg(cacheKey, svg);
         if (!cancelled) {
           setSvgHtml(svg);
           setRenderError(null);
         }
       } catch (err) {
         if (!cancelled) {
+          setSvgHtml(null);
           setRenderError(err instanceof Error ? err.message : 'Mermaid 语法解析失败');
         }
       }
@@ -265,21 +327,26 @@ function MermaidCard({
   }, [source, drafting, theme, uid]);
 
   const handleOpenInSplit = () => {
-    const id = `mmd_${Date.now()}`;
-    useAppStore.setState((s) => ({
-      artifacts: {
-        ...s.artifacts,
-        [id]: {
-          id,
-          conversationId: s.activeConvId ?? 'scratch',
-          title: 'Mermaid 图表.mmd',
-          kind: 'markdown',
-          updatedAt: new Date().toISOString(),
-          content: `\`\`\`mermaid\n${source.trim()}\n\`\`\``,
+    const trimmed = source.trim();
+    useAppStore.setState((s) => {
+      const convId = s.activeConvId ?? 'scratch';
+      const id = `mmd_${hashStableId(`${convId}:${trimmed}`)}`;
+      return {
+        artifacts: {
+          ...s.artifacts,
+          [id]: {
+            id,
+            conversationId: convId,
+            title: 'Mermaid 图表.mmd',
+            kind: 'markdown',
+            updatedAt: new Date().toISOString(),
+            content: `\`\`\`mermaid\n${trimmed}\n\`\`\``,
+          },
         },
-      },
-    }));
-    openArtifact(id);
+      };
+    });
+    const convId = useAppStore.getState().activeConvId ?? 'scratch';
+    openArtifact(`mmd_${hashStableId(`${convId}:${trimmed}`)}`);
   };
 
   return (
@@ -320,6 +387,18 @@ function MermaidCard({
             <span className="shimmer" style={{ fontSize: 12 }}>
               正在绘制 Mermaid 架构图…
             </span>
+          </div>
+        ) : renderError ? (
+          <div
+            style={{
+              fontSize: 12,
+              color: 'var(--status-danger)',
+              fontFamily: 'var(--font-mono)',
+              padding: '6px 8px',
+              wordBreak: 'break-word',
+            }}
+          >
+            Mermaid 渲染失败：{renderError}
           </div>
         ) : svgHtml ? (
           <div
@@ -374,7 +453,7 @@ function MathInline({ tex }: { tex: string }) {
 }
 
 function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, triggerCopied] = useTransientFlag(1600);
 
   const rendered = useMemo(() => {
     const clean = tex.trim();
@@ -412,8 +491,7 @@ function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(formatMathForCopy(tex, 'block'));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      triggerCopied();
     } catch {
       // ignore
     }
@@ -455,13 +533,12 @@ function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
 }
 
 function CodeCard({ language, code, streaming }: { language: string; code: string; streaming?: boolean }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, triggerCopied] = useTransientFlag(1600);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(code);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      triggerCopied();
     } catch {
       // ignore
     }
@@ -603,16 +680,19 @@ function MdTable({ children }: { children?: ReactNode }) {
   );
 }
 
+const InsidePreContext = createContext(false);
+
 function MdPre({ children }: { children?: ReactNode }) {
-  return <>{children}</>;
+  return <InsidePreContext.Provider value={true}>{children}</InsidePreContext.Provider>;
 }
 
 function MdCode({ className, children }: { className?: string; children?: ReactNode }) {
+  const insidePre = useContext(InsidePreContext);
   const { streaming, hasUnclosedFence, hasUnclosedMermaid, hasUnclosedMath } =
     useContext(StreamBlockContext);
   const match = /language-([\w-]+)/.exec(className || '');
   const rawText = String(children ?? '').replace(/\n$/, '');
-  const isBlock = Boolean(match) || rawText.includes('\n');
+  const isBlock = insidePre || Boolean(match) || rawText.includes('\n');
   if (!isBlock) {
     if (rawText.startsWith(INLINE_MATH_PREFIX) && rawText.endsWith(INLINE_MATH_SUFFIX)) {
       const tex = rawText.slice(INLINE_MATH_PREFIX.length, -INLINE_MATH_SUFFIX.length);
@@ -717,6 +797,68 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
  * - Waterfall mode: buffers during generation, then cascades every top-level block at
  *   115ms intervals with diagonal 172° spotlight mask (`spotlightWaterfall` 660ms).
  */
+const LINE_START_FENCE_RE = /^[ \t]{0,3}```([^\n]*)/gm;
+
+function findStablePrefixBoundaries(text: string, fromOffset: number): number[] {
+  const boundaries: number[] = [];
+  let inFence = false;
+  let inDollarBlock = false;
+  let inBracketBlock = false;
+  let pos = fromOffset;
+  const len = text.length;
+
+  while (pos < len) {
+    const nl = text.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const line = text.slice(pos, lineEnd);
+    const trimmed = line.trim();
+
+    if (/^[ \t]{0,3}```/.test(line)) {
+      inFence = !inFence;
+    } else if (!inFence) {
+      let dPos = 0;
+      while (dPos < line.length) {
+        const idx = line.indexOf('$$', dPos);
+        if (idx === -1) break;
+        if (idx === 0 || line[idx - 1] !== '\\') {
+          inDollarBlock = !inDollarBlock;
+        }
+        dPos = idx + 2;
+      }
+      if (!inDollarBlock) {
+        let bPos = 0;
+        while (bPos < line.length) {
+          const openIdx = line.indexOf('\\[', bPos);
+          const closeIdx = line.indexOf('\\]', bPos);
+          if (openIdx === -1 && closeIdx === -1) break;
+          if (openIdx !== -1 && (closeIdx === -1 || openIdx < closeIdx)) {
+            if (openIdx === 0 || line[openIdx - 1] !== '\\') inBracketBlock = true;
+            bPos = openIdx + 2;
+          } else {
+            if (closeIdx === 0 || line[closeIdx - 1] !== '\\') inBracketBlock = false;
+            bPos = closeIdx + 2;
+          }
+        }
+      }
+      if (
+        trimmed === '' &&
+        nl !== -1 &&
+        nl + 1 < len &&
+        !inFence &&
+        !inDollarBlock &&
+        !inBracketBlock
+      ) {
+        boundaries.push(nl + 1);
+      }
+    }
+
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+
+  return boundaries;
+}
+
 export const MarkdownProse = memo(function MarkdownProse({
   content,
   streaming = false,
@@ -730,6 +872,11 @@ export const MarkdownProse = memo(function MarkdownProse({
 }) {
   const wasStreamingRef = useRef(streaming);
   const [playWaterfall, setPlayWaterfall] = useState(animateWaterfall);
+  const prefixCacheRef = useRef<{ stableEnd: number; prefix: string; blocks: string[] }>({
+    stableEnd: 0,
+    prefix: '',
+    blocks: [],
+  });
 
   useEffect(() => {
     if (wasStreamingRef.current && !streaming && mode === 'waterfall') {
@@ -748,6 +895,7 @@ export const MarkdownProse = memo(function MarkdownProse({
   const { blocks, hasUnclosedFence, hasUnclosedMermaid, hasUnclosedMath } = useMemo(() => {
     const sourceText = mode === 'stream' ? displayedText : content;
     if (!sourceText) {
+      prefixCacheRef.current = { stableEnd: 0, prefix: '', blocks: [] };
       return {
         blocks: [],
         hasUnclosedFence: false,
@@ -756,31 +904,62 @@ export const MarkdownProse = memo(function MarkdownProse({
       };
     }
 
-    let safeText = sourceText;
+    const cache = prefixCacheRef.current;
+    if (cache.stableEnd > 0 && !sourceText.startsWith(cache.prefix)) {
+      cache.stableEnd = 0;
+      cache.prefix = '';
+      cache.blocks = [];
+    }
+
+    if (activeStreaming && sourceText.length - cache.stableEnd > 512) {
+      const boundaries = findStablePrefixBoundaries(sourceText, cache.stableEnd);
+      if (boundaries.length >= 2) {
+        const nextStableEnd = boundaries[boundaries.length - 2]!;
+        if (nextStableEnd > cache.stableEnd) {
+          const settledSlice = sourceText.slice(cache.stableEnd, nextStableEnd);
+          const settledBlocks = splitTopLevelMarkdownBlocks(preprocessMathMarkdown(settledSlice));
+          cache.blocks = [...cache.blocks, ...settledBlocks];
+          cache.stableEnd = nextStableEnd;
+          cache.prefix = sourceText.slice(0, nextStableEnd);
+        }
+      }
+    }
+
+    const tailText = cache.stableEnd > 0 ? sourceText.slice(cache.stableEnd) : sourceText;
+    let safeTail = tailText;
     let unclosedFence = false;
     let unclosedMermaid = false;
     let unclosedMath = false;
 
     if (activeStreaming) {
-      const fenceMatches = sourceText.match(/```/g);
-      unclosedFence = Boolean(fenceMatches && fenceMatches.length % 2 === 1);
-      if (unclosedFence) {
-        const lastFenceIdx = sourceText.lastIndexOf('```');
-        const tailHeader = sourceText.slice(lastFenceIdx + 3, lastFenceIdx + 20).trim().toLowerCase();
-        unclosedMermaid = tailHeader.startsWith('mermaid');
-        unclosedMath = tailHeader.startsWith('math');
-        safeText = `${sourceText}\n\`\`\``;
+      LINE_START_FENCE_RE.lastIndex = 0;
+      let openHeader: string | null = null;
+      let fenceMatch: RegExpExecArray | null;
+      while ((fenceMatch = LINE_START_FENCE_RE.exec(tailText)) !== null) {
+        if (openHeader === null) {
+          openHeader = (fenceMatch[1] ?? '').trim().toLowerCase();
+        } else {
+          openHeader = null;
+        }
+      }
+      if (openHeader !== null) {
+        unclosedFence = true;
+        unclosedMermaid = openHeader.startsWith('mermaid');
+        unclosedMath = openHeader.startsWith('math');
+        safeTail = `${tailText}\n\`\`\``;
       } else {
-        const mathClosed = closeUnclosedStreamingMath(sourceText);
-        safeText = mathClosed.text;
+        const mathClosed = closeUnclosedStreamingMath(tailText);
+        safeTail = mathClosed.text;
         unclosedMath = mathClosed.hasUnclosedMath;
       }
     }
 
-    const withMathSentinels = preprocessMathMarkdown(safeText);
+    const tailBlocks = splitTopLevelMarkdownBlocks(preprocessMathMarkdown(safeTail));
+    const combinedBlocks =
+      cache.blocks.length > 0 ? [...cache.blocks, ...tailBlocks] : tailBlocks;
 
     return {
-      blocks: splitTopLevelMarkdownBlocks(withMathSentinels),
+      blocks: combinedBlocks,
       hasUnclosedFence: unclosedFence,
       hasUnclosedMermaid: unclosedMermaid,
       hasUnclosedMath: unclosedMath,

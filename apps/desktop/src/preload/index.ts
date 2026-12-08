@@ -26,20 +26,22 @@ import type {
   WorkspaceProject,
 } from '@quiet-agent/core';
 
-const bridge: Partial<QuietAgentBridge> = {
+function subscribeIpc<T>(channel: string, listener: (payload: T) => void): () => void {
+  const handler = (_event: Electron.IpcRendererEvent, payload: T) => listener(payload);
+  ipcRenderer.on(channel, handler);
+  return () => {
+    ipcRenderer.off(channel, handler);
+  };
+}
+
+const bridge: QuietAgentBridge = {
   platform: process.platform,
   getWindowState: () => ipcRenderer.invoke('window:getState'),
   minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
   toggleMaximizeWindow: () => ipcRenderer.invoke('window:toggleMaximize'),
   closeWindow: () => ipcRenderer.invoke('window:close'),
-  onWindowStateChange: (listener: (state: WindowStateSnapshot) => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, payload: WindowStateSnapshot) =>
-      listener(payload);
-    ipcRenderer.on('window:stateChanged', handler);
-    return () => {
-      ipcRenderer.off('window:stateChanged', handler);
-    };
-  },
+  onWindowStateChange: (listener: (state: WindowStateSnapshot) => void) =>
+    subscribeIpc('window:stateChanged', listener),
 
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (patch: Partial<UserSettings>) => ipcRenderer.invoke('settings:update', patch),
@@ -98,30 +100,15 @@ const bridge: Partial<QuietAgentBridge> = {
   setMcpToolEnabled: (serverId: string, toolName: string, enabled: boolean) =>
     ipcRenderer.invoke('mcp:setToolEnabled', serverId, toolName, enabled),
   importMcpServersJson: (rawJson: string) => ipcRenderer.invoke('mcp:importJson', rawJson),
-  onMcpStatusUpdated: (listener: (snapshots: McpServerSnapshot[]) => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, payload: McpServerSnapshot[]) =>
-      listener(payload);
-    ipcRenderer.on('mcp:statusUpdated', handler);
-    return () => {
-      ipcRenderer.off('mcp:statusUpdated', handler);
-    };
-  },
+  onMcpStatusUpdated: (listener: (snapshots: McpServerSnapshot[]) => void) =>
+    subscribeIpc('mcp:statusUpdated', listener),
   onModelsCatalogUpdated: (
     listener: (payload: {
       fetchedAt?: string;
       models: ModelDefinition[];
       presets: ModelsDevProviderPreset[];
     }) => void
-  ) => {
-    const handler = (
-      _event: Electron.IpcRendererEvent,
-      payload: { fetchedAt?: string; models: ModelDefinition[]; presets: ModelsDevProviderPreset[] }
-    ) => listener(payload);
-    ipcRenderer.on('models:catalogUpdated', handler);
-    return () => {
-      ipcRenderer.off('models:catalogUpdated', handler);
-    };
-  },
+  ) => subscribeIpc('models:catalogUpdated', listener),
 
   listProjects: () => ipcRenderer.invoke('projects:list'),
   createProject: (input: { name: string; rootPath?: string }) =>
@@ -154,28 +141,11 @@ const bridge: Partial<QuietAgentBridge> = {
     conversationId: string,
     options?: GenerateConversationTitleOptions
   ) => ipcRenderer.invoke('conversations:generateTitle', conversationId, options),
-  onConversationTitleUpdated: (listener: (payload: ConversationTitleUpdatedPayload) => void) => {
-    const handler = (
-      _event: Electron.IpcRendererEvent,
-      payload: ConversationTitleUpdatedPayload
-    ) => listener(payload);
-    ipcRenderer.on('conversations:titleUpdated', handler);
-    return () => {
-      ipcRenderer.off('conversations:titleUpdated', handler);
-    };
-  },
+  onConversationTitleUpdated: (listener: (payload: ConversationTitleUpdatedPayload) => void) =>
+    subscribeIpc('conversations:titleUpdated', listener),
   onConversationTitleGenerating: (
     listener: (payload: ConversationTitleGeneratingPayload) => void
-  ) => {
-    const handler = (
-      _event: Electron.IpcRendererEvent,
-      payload: ConversationTitleGeneratingPayload
-    ) => listener(payload);
-    ipcRenderer.on('conversations:titleGenerating', handler);
-    return () => {
-      ipcRenderer.off('conversations:titleGenerating', handler);
-    };
-  },
+  ) => subscribeIpc('conversations:titleGenerating', listener),
   deleteConversation: (conversationId: string) =>
     ipcRenderer.invoke('conversations:delete', conversationId),
   getConversationItems: (conversationId: string) =>
@@ -204,13 +174,7 @@ const bridge: Partial<QuietAgentBridge> = {
     approvalId: string,
     resolution: ApprovalDecision | ApprovalResolution
   ) => ipcRenderer.invoke('run:resolveApproval', runId, approvalId, resolution),
-  onRunEvent: (listener: (event: RunEvent) => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, payload: RunEvent) => listener(payload);
-    ipcRenderer.on('run:event', handler);
-    return () => {
-      ipcRenderer.off('run:event', handler);
-    };
-  },
+  onRunEvent: (listener: (event: RunEvent) => void) => subscribeIpc('run:event', listener),
 };
 
 contextBridge.exposeInMainWorld('quietAgent', bridge);

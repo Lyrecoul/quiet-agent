@@ -58,6 +58,7 @@ export function CommandPalette() {
   }, [open]);
 
   const entries = useMemo<CommandEntry[]>(() => {
+    if (!open) return [];
     const q = query.trim().toLowerCase();
     const list: CommandEntry[] = [
       ...conversations
@@ -175,7 +176,7 @@ export function CommandPalette() {
         (item.meta && item.meta.toLowerCase().includes(q)) ||
         item.group.includes(q)
     );
-  }, [query, conversations, activeConvId, projects, selectConversation, selectProject, startNewConversation, generateConversationTitle, openSettings, setTheme, setOpen]);
+  }, [open, query, conversations, activeConvId, projects, selectConversation, selectProject, startNewConversation, generateConversationTitle, openSettings, setTheme, setOpen]);
 
   useEffect(() => {
     setSelectedIdx(0);

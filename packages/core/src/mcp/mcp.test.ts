@@ -323,4 +323,103 @@ describe('McpServerManager real stdio & Streamable HTTP integration', () => {
 
     await manager.disconnectAll();
   });
+
+  it('prevents concurrent disconnect from being overwritten by in-flight connect and resolves matching Streamable HTTP SSE early', async () => {
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+
+    const raceFetch: McpFetchImpl = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
+      if (body.method === 'initialize') {
+        await initGate;
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const manager = new McpServerManager({
+      secretResolver: () => ({ env: {}, headers: {} }),
+      fetchImpl: raceFetch,
+    });
+
+    const cfg: McpServerConfig = {
+      id: 'srv_race',
+      name: 'Race Server',
+      slug: 'race_srv',
+      transport: 'streamable-http',
+      enabled: true,
+      autoConnect: true,
+      availableInChat: true,
+      timeoutMs: 5_000,
+      url: 'https://mcp.example.com/race',
+      disabledTools: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const connectPromise = manager.connect(cfg);
+    await new Promise((r) => setTimeout(r, 15));
+    const disconnectedState = await manager.disconnect(cfg.id);
+    expect(disconnectedState.status).toBe('disconnected');
+
+    releaseInit();
+    const afterConnectState = await connectPromise;
+    expect(afterConnectState.status).toBe('disconnected');
+    expect(manager.getRuntimeState(cfg.id).status).toBe('disconnected');
+
+    // Streamable HTTP SSE stream that pushes matching JSON-RPC id and stays open
+    const sseOpenFetch: McpFetchImpl = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
+      if (body.method === 'notifications/initialized') {
+        return new Response('', { status: 202 });
+      }
+      const payload =
+        body.method === 'initialize'
+          ? {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } },
+            }
+          : {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { tools: [{ name: 'fast_ping', description: 'ping', inputSchema: { type: 'object' } }] },
+            };
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(`event: message\ndata: ${JSON.stringify(payload)}\n\n`)
+          );
+          // Intentionally keep SSE stream open
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    const sseManager = new McpServerManager({
+      secretResolver: () => ({ env: {}, headers: {} }),
+      fetchImpl: sseOpenFetch,
+    });
+    const sseRt = await sseManager.connect({
+      ...cfg,
+      id: 'srv_sse_early',
+      slug: 'sse_early',
+      timeoutMs: 2_000,
+    });
+    expect(sseRt.status).toBe('connected');
+    expect(sseRt.tools.map((t) => t.name)).toEqual(['fast_ping']);
+    await sseManager.disconnectAll();
+  });
 });

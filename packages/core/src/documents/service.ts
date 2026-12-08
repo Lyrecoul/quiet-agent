@@ -167,6 +167,11 @@ export class LocalDocumentStore {
       const oldestKey = this.indexCache.keys().next().value;
       if (oldestKey !== undefined) {
         this.indexCache.delete(oldestKey);
+        for (const [nameKey, mappedDocId] of this.nameToDocId.entries()) {
+          if (mappedDocId === oldestKey) {
+            this.nameToDocId.delete(nameKey);
+          }
+        }
       }
     }
     this.indexCache.set(docId, index);
@@ -766,6 +771,21 @@ export class LocalDocumentStore {
    */
   searchDocument(req: SearchDocumentRequest): SearchDocumentOutcome {
     const resolved = this.resolveDocument(req.docIdOrName, req.allowedDocIds);
+    return this.executeSearchOnResolved(resolved, req.query);
+  }
+
+  /**
+   * Non-blocking async variant of `searchDocument` using async file I/O.
+   */
+  async searchDocumentAsync(req: SearchDocumentRequest): Promise<SearchDocumentOutcome> {
+    const resolved = await this.resolveDocumentAsync(req.docIdOrName, req.allowedDocIds);
+    return this.executeSearchOnResolved(resolved, req.query);
+  }
+
+  private executeSearchOnResolved(
+    resolved: { index?: PersistedDocumentIndex; error?: string },
+    rawQuery: string
+  ): SearchDocumentOutcome {
     if (!resolved.index) {
       return {
         outputText: resolved.error ?? '未找到目标文档',
@@ -774,7 +794,7 @@ export class LocalDocumentStore {
       };
     }
 
-    const query = req.query.trim();
+    const query = rawQuery.trim();
     if (!query) {
       return {
         outputText: '请提供非空的检索关键词。',

@@ -153,4 +153,36 @@ describe('OS command sandbox engine', () => {
     expect(isLikelySandboxRestrictionError('curl: (6) Could not resolve host: example.com')).toBe(true);
     expect(isLikelySandboxRestrictionError('SyntaxError: unexpected token')).toBe(false);
   });
+
+  it('orders --bind home before sensitive masks when workspaceRoot equals homeDir and sanitizes seatbelt paths', () => {
+    const args = buildBwrapArgs('pwd', '/home/dev', {
+      allowNetwork: false,
+      supportsNetworkIsolation: true,
+      homeDir: '/home/dev',
+      checkPathExists: () => true,
+    });
+
+    const bindIdx = args.findIndex(
+      (v, i) => v === '--bind' && args[i + 1] === '/home/dev' && args[i + 2] === '/home/dev'
+    );
+    const sshMaskIdx = args.findIndex(
+      (v, i) => v === '--tmpfs' && args[i + 1] === '/home/dev/.ssh'
+    );
+    const netrcMaskIdx = args.findIndex(
+      (v, i) => v === '--ro-bind' && args[i + 1] === '/dev/null' && args[i + 2] === '/home/dev/.netrc'
+    );
+
+    expect(bindIdx).toBeGreaterThanOrEqual(0);
+    expect(sshMaskIdx).toBeGreaterThan(bindIdx);
+    expect(netrcMaskIdx).toBeGreaterThan(bindIdx);
+
+    const sanitizedProfile = buildSeatbeltProfile('/work/repo\n(allow default)', false, '/Users/dev\r\0');
+    expect(sanitizedProfile).toContain('/work/repo(allow default)');
+    expect(sanitizedProfile).not.toContain('\r');
+    expect(sanitizedProfile).not.toContain('\0');
+
+    const homeAsWorkspaceProfile = buildSeatbeltProfile('/Users/dev', false, '/Users/dev');
+    expect(homeAsWorkspaceProfile).toContain('/Users/dev/.netrc');
+    expect(homeAsWorkspaceProfile).toContain('/Users/dev/.git-credentials');
+  });
 });

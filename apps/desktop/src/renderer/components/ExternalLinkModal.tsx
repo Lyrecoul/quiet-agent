@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { CopyIconMorph } from './CopyIconMorph';
+import { useTransientFlag } from '../hooks/useTransientFlag';
 
 export interface AnalyzedExternalLink {
   rawUrl: string;
@@ -80,12 +81,12 @@ export function ExternalLinkModal() {
   const confirmOpenExternalLink = useAppStore((s) => s.confirmOpenExternalLink);
 
   const [trustDomain, setTrustDomain] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copied, triggerCopied, clearCopied] = useTransientFlag(1600);
 
   useEffect(() => {
     setTrustDomain(false);
-    setCopied(false);
-  }, [pending?.url]);
+    clearCopied();
+  }, [pending?.url, clearCopied]);
 
   const info = pending ? analyzeExternalLink(pending.url, pending.label) : null;
   const blocked = Boolean(info && (!info.valid || !info.allowedProtocol));
@@ -104,8 +105,7 @@ export function ExternalLinkModal() {
     if (!pending) return;
     try {
       await navigator.clipboard.writeText(pending.url);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      triggerCopied();
     } catch {
       // ignore
     }

@@ -290,8 +290,17 @@ export async function readFileAsAttachment(
   const mimeType =
     file.type || (IMAGE_EXTENSIONS.has(ext) ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : 'application/octet-stream');
 
+  const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+  const MAX_GIF_BYTES = 10 * 1024 * 1024;
+  const MAX_DOC_BYTES = 50 * 1024 * 1024;
+
   // 0. Rich document attachment (PDF / DOCX / PPTX / XLSX) -> local main-process validation & parsing
   if (isRichDocumentFile(file)) {
+    if (file.size > MAX_DOC_BYTES) {
+      throw new DocumentAttachmentError(
+        `文档「${file.name}」过大（${(file.size / (1024 * 1024)).toFixed(1)} MB），请控制在 50 MB 以内`
+      );
+    }
     if (window.quietAgent?.parseDocumentAttachment) {
       const rawBytes = new Uint8Array(await file.arrayBuffer());
       const res = await window.quietAgent.parseDocumentAttachment({
@@ -325,6 +334,13 @@ export async function readFileAsAttachment(
 
   // 1. Image attachment (multimodal vision)
   if (mimeType.startsWith('image/') && ext !== 'svg') {
+    const isGif = mimeType === 'image/gif' || ext === 'gif';
+    const limit = isGif ? MAX_GIF_BYTES : MAX_IMAGE_BYTES;
+    if (file.size > limit) {
+      throw new DocumentAttachmentError(
+        `图片「${file.name}」过大（请控制在 ${Math.round(limit / (1024 * 1024))} MB 以内）`
+      );
+    }
     const rawDataUrl = await readAsDataUrl(file);
     const imageDataUrl = await maybeDownscaleImageDataUrl(rawDataUrl, mimeType, file.size);
     const outMimeMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,/.exec(imageDataUrl);

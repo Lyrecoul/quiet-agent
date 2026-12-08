@@ -270,10 +270,25 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     setNotice(null);
   };
 
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
+
   const flashNotice = (ok: boolean, text: string) => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
     setNotice({ ok, text });
     if (ok) {
-      setTimeout(() => {
+      noticeTimerRef.current = setTimeout(() => {
+        noticeTimerRef.current = null;
         setNotice((cur) => (cur?.text === text ? null : cur));
       }, 2800);
     }
@@ -1117,7 +1132,7 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                   <div className="pm-model-list">
                     {filteredTools.map((tool) => {
                       const toolEnabled = !disabledToolSet.has(tool.name);
-                      const riskMeta = RISK_LABELS[tool.defaultRisk];
+                      const riskMeta = RISK_LABELS[tool.defaultRisk] ?? RISK_LABELS.command_sensitive;
                       return (
                         <div key={tool.namespacedName} className={`pm-model-row${toolEnabled ? ' enabled' : ''}`}>
                           <div className="pm-model-main">

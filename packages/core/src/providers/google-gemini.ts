@@ -16,6 +16,7 @@ import {
   parseImageDataUrl,
 } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
+import { fetchWithConnectTimeout, fetchWithTimeout } from '../shared/http.js';
 
 const DEFAULT_GEMINI_BASE = 'https://generativelanguage.googleapis.com';
 
@@ -183,13 +184,22 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_GEMINI_BASE);
     const start = Date.now();
     try {
-      const res = await this.fetchImpl(`${base}/v1beta/models`, {
-        method: 'GET',
-        headers: this.buildHeaders(provider, credentials),
-      });
+      const res = await fetchWithTimeout(
+        this.fetchImpl,
+        `${base}/v1beta/models`,
+        {
+          method: 'GET',
+          headers: this.buildHeaders(provider, credentials),
+        },
+        15_000
+      );
       const latencyMs = Date.now() - start;
       if (!res.ok) {
-        return { ok: false, latencyMs, message: `HTTP ${res.status}: ${await res.text()}` };
+        return {
+          ok: false,
+          latencyMs,
+          message: formatProviderHttpError('连接测试失败', res.status, await res.text()),
+        };
       }
       const json = (await res.json()) as { models?: unknown[] };
       return {
@@ -212,10 +222,15 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
     credentials: ResolvedCredentials
   ): Promise<ModelDefinition[]> {
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_GEMINI_BASE);
-    const res = await this.fetchImpl(`${base}/v1beta/models?pageSize=100`, {
-      method: 'GET',
-      headers: this.buildHeaders(provider, credentials),
-    });
+    const res = await fetchWithTimeout(
+      this.fetchImpl,
+      `${base}/v1beta/models?pageSize=100`,
+      {
+        method: 'GET',
+        headers: this.buildHeaders(provider, credentials),
+      },
+      15_000
+    );
     if (!res.ok) {
       throw new Error(formatProviderHttpError('拉取模型失败', res.status, await res.text()));
     }
@@ -311,12 +326,17 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
     }
 
     const url = `${base}/v1beta/models/${encodeURIComponent(model.id)}:streamGenerateContent?alt=sse`;
-    const res = await this.fetchImpl(url, {
-      method: 'POST',
-      headers: this.buildHeaders(provider, credentials),
-      signal,
-      body: JSON.stringify(body),
-    });
+    const res = await fetchWithConnectTimeout(
+      this.fetchImpl,
+      url,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(provider, credentials),
+        signal,
+        body: JSON.stringify(body),
+      },
+      30_000
+    );
 
     if (!res.ok) {
       const errText = await res.text();
@@ -342,8 +362,10 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
 
     let reasoningId: string | null = null;
     let reasoningStartedAt = 0;
+    let reasoningCounter = 0;
     let messageId: string | null = null;
     let toolCounter = 0;
+    let latestUsage: { promptTokenCount?: number; cachedContentTokenCount?: number } | undefined;
 
     for await (const frame of parseSseStream(res.body, signal)) {
       let chunk: Record<string, unknown>;
@@ -368,7 +390,7 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
       for (const part of parts) {
         if (part.thought && part.text) {
           if (!reasoningId) {
-            reasoningId = `${turnId}_gemini_thought`;
+            reasoningId = `${turnId}_gemini_thought_${++reasoningCounter}`;
             reasoningStartedAt = Date.now();
             yield {
               type: 'item.added',
@@ -454,17 +476,7 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
         | { promptTokenCount?: number; cachedContentTokenCount?: number }
         | undefined;
       if (usage?.promptTokenCount) {
-        yield {
-          type: 'usage.updated',
-          runId,
-          usage: {
-            modelContextWindow: model.contextWindowTokens,
-            systemAndToolsTokens: Math.round(usage.promptTokenCount * 0.2),
-            historyTokens: Math.round(usage.promptTokenCount * 0.8),
-            attachmentsTokens: 0,
-            cacheHitRatio: (usage.cachedContentTokenCount ?? 0) / usage.promptTokenCount,
-          },
-        };
+        latestUsage = usage;
       }
     }
 
@@ -474,6 +486,20 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
         runId,
         itemId: reasoningId,
         durationMs: Date.now() - reasoningStartedAt,
+      };
+    }
+
+    if (latestUsage?.promptTokenCount) {
+      yield {
+        type: 'usage.updated',
+        runId,
+        usage: {
+          modelContextWindow: model.contextWindowTokens,
+          systemAndToolsTokens: Math.round(latestUsage.promptTokenCount * 0.2),
+          historyTokens: Math.round(latestUsage.promptTokenCount * 0.8),
+          attachmentsTokens: 0,
+          cacheHitRatio: (latestUsage.cachedContentTokenCount ?? 0) / latestUsage.promptTokenCount,
+        },
       };
     }
 

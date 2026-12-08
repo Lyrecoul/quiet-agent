@@ -1,14 +1,15 @@
 import { spawn } from 'node:child_process';
 import {
   existsSync,
-  mkdirSync,
+  lstatSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
-  statSync,
-  writeFileSync,
 } from 'node:fs';
+import { mkdir, open as openFile, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { LocalDocumentStore } from '../documents/service.js';
 import type { McpServerManager } from '../mcp/manager.js';
 import type { LocalSkillsManager } from '../skills/manager.js';
@@ -90,14 +91,19 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const MAX_READ_CHARS = 32_000;
+const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_EDIT_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_CMD_OUTPUT_CHARS = 16_000;
 const DEFAULT_CMD_TIMEOUT_MS = 30_000;
 
 /**
  * Resolves a relative path strictly inside `workspaceRoot`.
- * Rejects path traversal (`..`) and symlink escapes outside the bound workspace.
+ * Rejects path traversal (`..`) and symlink escapes (including dangling or multi-hop symlinks) outside the bound workspace.
  */
-export function resolveWorkspacePath(workspaceRoot: string, rawPath: string): string {
+export function resolveWorkspacePath(workspaceRoot: string, rawPath: string, depth = 0): string {
+  if (depth > 16) {
+    throw new Error(`符号链接层级过深：拒绝访问 "${rawPath}"`);
+  }
   const canonicalRoot = existsSync(workspaceRoot) ? realpathSync(workspaceRoot) : resolve(workspaceRoot);
   const candidate = resolve(canonicalRoot, rawPath);
 
@@ -106,6 +112,41 @@ export function resolveWorkspacePath(workspaceRoot: string, rawPath: string): st
 
   if (!isInside(candidate)) {
     throw new Error(`路径越界：拒绝访问工作区外部路径 "${rawPath}"`);
+  }
+
+  const rel = relative(canonicalRoot, candidate);
+  if (rel && rel !== '.') {
+    const parts = rel.split(sep).filter(Boolean);
+    let current = canonicalRoot;
+    for (let idx = 0; idx < parts.length; idx++) {
+      current = resolve(current, parts[idx]!);
+      let st;
+      try {
+        st = lstatSync(current);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') {
+          break;
+        }
+        throw err;
+      }
+      if (st.isSymbolicLink()) {
+        let resolvedLinkTarget: string;
+        try {
+          resolvedLinkTarget = realpathSync(current);
+        } catch {
+          const linkTarget = readlinkSync(current);
+          const parentReal = realpathSync(dirname(current));
+          resolvedLinkTarget = resolve(parentReal, linkTarget);
+        }
+        if (!isInside(resolvedLinkTarget)) {
+          throw new Error(`符号链接越界：拒绝访问工作区外部路径 "${rawPath}"`);
+        }
+        const remaining = parts.slice(idx + 1).join(sep);
+        const nextPath = remaining ? resolve(resolvedLinkTarget, remaining) : resolvedLinkTarget;
+        return resolveWorkspacePath(canonicalRoot, relative(canonicalRoot, nextPath), depth + 1);
+      }
+    }
   }
 
   if (existsSync(candidate)) {
@@ -163,6 +204,46 @@ export function listWorkspaceFiles(workspaceRoot: string, query = '', limit = 40
   return results;
 }
 
+export async function listWorkspaceFilesAsync(
+  workspaceRoot: string,
+  query = '',
+  limit = 40,
+  signal?: AbortSignal
+): Promise<string[]> {
+  if (!workspaceRoot || !existsSync(workspaceRoot)) return [];
+  const results: string[] = [];
+  const q = query.trim().toLowerCase();
+
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (depth > 6 || results.length >= limit) return;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (results.length >= limit) return;
+      if (ent.name.startsWith('.') && ent.name !== '.env.example') continue;
+      if (ent.isDirectory()) {
+        if (!IGNORED_DIRS.has(ent.name)) {
+          await walk(resolve(dir, ent.name), depth + 1);
+        }
+      } else if (ent.isFile()) {
+        const rel = relative(workspaceRoot, resolve(dir, ent.name)).replace(/\\/g, '/');
+        if (!q || rel.toLowerCase().includes(q)) {
+          results.push(rel);
+        }
+      }
+    }
+  };
+
+  await walk(workspaceRoot, 0);
+  return results;
+}
+
 function guessLanguage(filePath: string): string {
   const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
   const map: Record<string, string> = {
@@ -203,6 +284,10 @@ function runShellCommand(
   sandboxBackend: SandboxBackend;
 }> {
   const timeoutMs = options?.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+
   const spec = buildCommandSpawnSpec({
     command,
     workspaceRoot: cwd,
@@ -212,52 +297,127 @@ function runShellCommand(
   });
 
   return new Promise((resolvePromise, rejectPromise) => {
+    const isPosix = process.platform !== 'win32';
     const child = spec.shell
       ? spawn(spec.command, {
           cwd: spec.cwd,
           shell: true,
           env: spec.env,
+          detached: isPosix,
         })
       : spawn(spec.command, spec.args, {
           cwd: spec.cwd,
           shell: false,
           env: spec.env,
+          detached: isPosix,
         });
 
     let stdout = '';
     let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const stdoutDecoder = new StringDecoder('utf-8');
+    const stderrDecoder = new StringDecoder('utf-8');
+
+    const killTree = (sig: NodeJS.Signals) => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        if (isPosix && child.pid) {
+          process.kill(-child.pid, sig);
+          return;
+        }
+      } catch {
+        // Fallback to direct child signal
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // Ignore already-exited child
+      }
+    };
+
+    const scheduleForceKill = () => {
+      if (killEscalationTimer) return;
+      killEscalationTimer = setTimeout(() => {
+        killEscalationTimer = null;
+        if (child.exitCode === null && child.signalCode === null) {
+          killTree('SIGKILL');
+        }
+      }, 2_000);
+      killEscalationTimer.unref?.();
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGTERM');
+      killTree('SIGTERM');
+      scheduleForceKill();
     }, timeoutMs);
 
     const onAbort = () => {
-      child.kill('SIGTERM');
+      aborted = true;
+      killTree('SIGTERM');
+      scheduleForceKill();
     };
     signal.addEventListener('abort', onAbort, { once: true });
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdout.length < MAX_CMD_OUTPUT_CHARS) {
-        stdout += chunk.toString('utf-8');
+    const appendBounded = (
+      current: string,
+      truncated: boolean,
+      piece: string
+    ): { next: string; truncated: boolean } => {
+      if (truncated || !piece) return { next: current, truncated };
+      const remaining = MAX_CMD_OUTPUT_CHARS - current.length;
+      if (remaining <= 0) {
+        return { next: `${current}\n[output truncated]`, truncated: true };
       }
+      if (piece.length > remaining) {
+        return { next: `${current}${piece.slice(0, remaining)}\n[output truncated]`, truncated: true };
+      }
+      return { next: current + piece, truncated: false };
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const res = appendBounded(stdout, stdoutTruncated, stdoutDecoder.write(chunk));
+      stdout = res.next;
+      stdoutTruncated = res.truncated;
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderr.length < MAX_CMD_OUTPUT_CHARS) {
-        stderr += chunk.toString('utf-8');
-      }
+      const res = appendBounded(stderr, stderrTruncated, stderrDecoder.write(chunk));
+      stderr = res.next;
+      stderrTruncated = res.truncated;
     });
 
-    child.on('error', (err) => {
+    const cleanup = () => {
       clearTimeout(timer);
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = null;
+      }
       signal.removeEventListener('abort', onAbort);
+    };
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       rejectPromise(err);
     });
 
     child.on('close', (code) => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
+      cleanup();
+      stdout = appendBounded(stdout, stdoutTruncated, stdoutDecoder.end()).next;
+      stderr = appendBounded(stderr, stderrTruncated, stderrDecoder.end()).next;
+      if (aborted || signal.aborted) {
+        rejectPromise(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
       resolvePromise({
         stdout,
         stderr,
@@ -342,7 +502,7 @@ export class LocalWorkspaceToolExecutor {
         }
 
         const query = String(args.query ?? '').trim();
-        const out = ctx.documents.store.searchDocument({
+        const out = await ctx.documents.store.searchDocumentAsync({
           docIdOrName,
           query,
           allowedDocIds: ctx.documents.allowedDocIds,
@@ -433,15 +593,33 @@ export class LocalWorkspaceToolExecutor {
         case 'read_file': {
           const rawPath = String(args.path ?? '');
           const abs = resolveWorkspacePath(ctx.workspaceRoot, rawPath);
-          const content = readFileSync(abs, 'utf-8');
+          const st = await stat(abs);
+          let content: string;
+          let sizeTruncated = false;
+          if (st.size > MAX_READ_FILE_BYTES) {
+            sizeTruncated = true;
+            const fh = await openFile(abs, 'r');
+            try {
+              const buf = Buffer.allocUnsafe(MAX_READ_FILE_BYTES);
+              const { bytesRead } = await fh.read(buf, 0, MAX_READ_FILE_BYTES, 0);
+              content = buf.subarray(0, bytesRead).toString('utf-8');
+            } finally {
+              await fh.close();
+            }
+          } else {
+            content = await readFile(abs, 'utf-8');
+          }
           const lines = content.split('\n');
           const start = typeof args.startLine === 'number' ? Math.max(1, args.startLine) : 1;
           const end = typeof args.endLine === 'number' ? Math.min(lines.length, args.endLine) : lines.length;
           const sliced = lines.slice(start - 1, end).join('\n');
-          const truncated =
+          let truncated =
             sliced.length > MAX_READ_CHARS
               ? `${sliced.slice(0, MAX_READ_CHARS)}\n\n...[truncated ${sliced.length - MAX_READ_CHARS} chars]`
               : sliced;
+          if (sizeTruncated) {
+            truncated += `\n\n...[file exceeds ${Math.round(MAX_READ_FILE_BYTES / (1024 * 1024))}MB; read bounded to head]`;
+          }
           return {
             isError: false,
             summaryLabel: `读取 ${rawPath}`,
@@ -452,7 +630,8 @@ export class LocalWorkspaceToolExecutor {
         case 'list_dir': {
           const rawPath = String(args.path ?? '.');
           const abs = resolveWorkspacePath(ctx.workspaceRoot, rawPath);
-          const entries = readdirSync(abs, { withFileTypes: true })
+          const dirEntries = await readdir(abs, { withFileTypes: true });
+          const entries = dirEntries
             .filter((e) => !IGNORED_DIRS.has(e.name))
             .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
             .sort();
@@ -470,24 +649,28 @@ export class LocalWorkspaceToolExecutor {
             return { isError: true, summaryLabel: '检索参数为空', outputText: 'query 不能为空' };
           }
           const searchRoot = resolveWorkspacePath(ctx.workspaceRoot, sub);
-          const files = listWorkspaceFiles(searchRoot, '', 300);
+          const files = await listWorkspaceFilesAsync(searchRoot, '', 300, ctx.signal);
           const hits: string[] = [];
           const qLower = query.toLowerCase();
 
           for (const rel of files) {
+            if (ctx.signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
             if (hits.length >= 60) break;
             const full = resolve(searchRoot, rel);
             try {
-              const st = statSync(full);
+              const st = await stat(full);
               if (st.size > 512_000) continue;
-              const lines = readFileSync(full, 'utf-8').split('\n');
+              const lines = (await readFile(full, 'utf-8')).split('\n');
               for (let i = 0; i < lines.length; i++) {
                 if (lines[i]!.toLowerCase().includes(qLower)) {
                   hits.push(`${rel}:${i + 1}: ${lines[i]!.trim().slice(0, 140)}`);
                   if (hits.length >= 60) break;
                 }
               }
-            } catch {
+            } catch (err) {
+              if (err instanceof Error && err.name === 'AbortError') throw err;
               // ignore unreadable/binary files
             }
           }
@@ -503,8 +686,8 @@ export class LocalWorkspaceToolExecutor {
           const rawPath = String(args.path ?? '');
           const content = String(args.content ?? '');
           const abs = resolveWorkspacePath(ctx.workspaceRoot, rawPath);
-          mkdirSync(dirname(abs), { recursive: true });
-          writeFileSync(abs, content, 'utf-8');
+          await mkdir(dirname(abs), { recursive: true });
+          await writeFile(abs, content, 'utf-8');
 
           const lang = guessLanguage(rawPath);
           const artifact: ArtifactDoc = {
@@ -530,7 +713,15 @@ export class LocalWorkspaceToolExecutor {
           const target = String(args.target ?? '');
           const replacement = String(args.replacement ?? '');
           const abs = resolveWorkspacePath(ctx.workspaceRoot, rawPath);
-          const before = readFileSync(abs, 'utf-8');
+          const st = await stat(abs);
+          if (st.size > MAX_EDIT_FILE_BYTES) {
+            return {
+              isError: true,
+              summaryLabel: `编辑 ${rawPath} 失败`,
+              outputText: `文件过大（>${Math.round(MAX_EDIT_FILE_BYTES / (1024 * 1024))}MB），拒绝直接整文件编辑`,
+            };
+          }
+          const before = await readFile(abs, 'utf-8');
           if (!target || !before.includes(target)) {
             return {
               isError: true,
@@ -538,8 +729,9 @@ export class LocalWorkspaceToolExecutor {
               outputText: `未在 ${rawPath} 中找到精确匹配的目标片段`,
             };
           }
-          const after = before.replace(target, replacement);
-          writeFileSync(abs, after, 'utf-8');
+          // Use replacer function so `$&`, `$$`, `$'` sequences in `replacement` are never interpreted
+          const after = before.replace(target, () => replacement);
+          await writeFile(abs, after, 'utf-8');
 
           const lang = guessLanguage(rawPath);
           const artifact: ArtifactDoc = {
@@ -566,7 +758,9 @@ export class LocalWorkspaceToolExecutor {
           if (!command) {
             return { isError: true, summaryLabel: '命令为空', outputText: 'command 不能为空' };
           }
+          const timeoutMs = DEFAULT_CMD_TIMEOUT_MS;
           const res = await runShellCommand(command, ctx.workspaceRoot, ctx.signal, {
+            timeoutMs,
             sandboxPolicy: ctx.sandboxPolicy,
             sandboxCapabilities: ctx.sandboxCapabilities,
             bypassSandbox: ctx.bypassSandbox,
@@ -575,7 +769,7 @@ export class LocalWorkspaceToolExecutor {
           const parts = [
             res.stdout.trim() ? `[stdout]\n${res.stdout.trim()}` : '',
             res.stderr.trim() ? `[stderr]\n${res.stderr.trim()}` : '',
-            res.timedOut ? '[timed out after 30s]' : '',
+            res.timedOut ? `[timed out after ${Math.round(timeoutMs / 1000)}s]` : '',
           ].filter(Boolean);
 
           const rawCombined = parts.join('\n\n');
@@ -602,6 +796,9 @@ export class LocalWorkspaceToolExecutor {
           };
       }
     } catch (err) {
+      if (ctx.signal.aborted && err instanceof Error && err.name === 'AbortError') {
+        throw err;
+      }
       return {
         isError: true,
         summaryLabel: `${toolName} 出错`,

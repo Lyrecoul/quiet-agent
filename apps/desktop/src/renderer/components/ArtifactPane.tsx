@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Code2, FileText, X } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
+import { useTransientFlag } from '../hooks/useTransientFlag';
 import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
 import { HighlightedCode } from './HighlightedCode';
+import { ErrorBoundary } from './ErrorBoundary';
 
 export function ArtifactPane() {
   const artifacts = useAppStore((s) => s.artifacts);
@@ -22,11 +24,12 @@ export function ArtifactPane() {
   const [dragging, setDragging] = useState(false);
   const [fadeLeft, setFadeLeft] = useState(false);
   const [fadeRight, setFadeRight] = useState(false);
-  const [copiedDoc, setCopiedDoc] = useState(false);
+  const [copiedDoc, triggerCopiedDoc] = useTransientFlag(1600);
 
   const paneRef = useRef<HTMLElement | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useSmoothWheelScroll(bodyRef);
 
@@ -48,7 +51,30 @@ export function ArtifactPane() {
       el.removeEventListener('scroll', syncFade);
       ro.disconnect();
     };
-  }, [openArtifactIds, artifactPaneOpen, artifactPaneWidthPx]);
+  }, [openArtifactIds, artifactPaneOpen]);
+
+  // Non-passive horizontal wheel scrolling on artifact tabs
+  useEffect(() => {
+    const el = tabsRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+    };
+  }, []);
+
+  // Clean up any active pointer resize listeners & body class if unmounted mid-drag
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
 
   // Draggable split resizer with 280px right / 360px left safety clamping
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -56,39 +82,53 @@ export function ArtifactPane() {
     const sheet = paneRef.current.parentElement;
     if (!sheet) return;
 
+    dragCleanupRef.current?.();
     e.preventDefault();
     setDragging(true);
     document.body.classList.add('is-resizing');
 
+    const paneEl = paneRef.current;
     const startX = e.clientX;
-    const startW = paneRef.current.getBoundingClientRect().width;
+    const startW = paneEl.getBoundingClientRect().width;
     const sheetW = sheet.getBoundingClientRect().width;
+    let latestW = Math.round(startW);
 
     const onMove = (ev: PointerEvent) => {
       const dx = startX - ev.clientX;
       const minRight = 280;
       const maxRight = Math.max(minRight, sheetW - 360);
-      const nextW = Math.round(Math.max(minRight, Math.min(maxRight, startW + dx)));
-      setArtifactPaneWidth(nextW);
+      latestW = Math.round(Math.max(minRight, Math.min(maxRight, startW + dx)));
+      paneEl.style.setProperty('--artifact-open-width', `${latestW}px`);
     };
 
-    const onUp = () => {
+    const cleanup = (commitWidth: boolean) => {
+      dragCleanupRef.current = null;
       setDragging(false);
       document.body.classList.remove('is-resizing');
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
+      if (commitWidth) {
+        setArtifactPaneWidth(latestW);
+      }
     };
 
+    const onUp = () => cleanup(true);
+    const onCancel = () => cleanup(true);
+
+    dragCleanupRef.current = () => cleanup(false);
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   const handleCopyDoc = async () => {
     if (!activeDoc) return;
     try {
       await navigator.clipboard.writeText(activeDoc.content);
-      setCopiedDoc(true);
-      setTimeout(() => setCopiedDoc(false), 1600);
+      triggerCopiedDoc();
     } catch {
       showToast('复制失败');
     }
@@ -121,13 +161,6 @@ export function ArtifactPane() {
               ref={tabsRef}
               className={`artifact-tabs${fadeLeft && fadeRight ? ' fade-both' : fadeLeft ? ' fade-left' : fadeRight ? ' fade-right' : ''}`}
               role="tablist"
-              onWheel={(e) => {
-                if (!tabsRef.current) return;
-                if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                  e.preventDefault();
-                  tabsRef.current.scrollLeft += e.deltaY;
-                }
-              }}
             >
               {openArtifactIds.map((id) => {
                 const doc = artifacts[id];
@@ -206,11 +239,15 @@ export function ArtifactPane() {
                         {activeDoc.language ?? 'text'}
                       </span>
                     </div>
-                    <HighlightedCode code={activeDoc.content} language={activeDoc.language ?? ''} />
+                    <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.content}>
+                      <HighlightedCode code={activeDoc.content} language={activeDoc.language ?? ''} />
+                    </ErrorBoundary>
                   </div>
                 ) : (
                   <div className="agent-prose">
-                    <MarkdownProse content={activeDoc.content} />
+                    <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.content}>
+                      <MarkdownProse content={activeDoc.content} />
+                    </ErrorBoundary>
                   </div>
                 )}
               </div>

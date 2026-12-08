@@ -137,7 +137,15 @@ export class McpServerManager {
 
     try {
       const info = await session.connect();
+      if (this.sessions.get(config.id) !== session) {
+        await session.close();
+        return this.getRuntimeState(config.id);
+      }
       const tools = await session.listTools();
+      if (this.sessions.get(config.id) !== session) {
+        await session.close();
+        return this.getRuntimeState(config.id);
+      }
       const latencyMs = Date.now() - startedAt;
 
       rt.status = 'connected';
@@ -157,9 +165,10 @@ export class McpServerManager {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       await session.close();
-      if (this.sessions.get(config.id) === session) {
-        this.sessions.delete(config.id);
+      if (this.sessions.get(config.id) !== session) {
+        return this.getRuntimeState(config.id);
       }
+      this.sessions.delete(config.id);
       rt.status = 'error';
       rt.lastError = message;
       rt.tools = [];
@@ -178,6 +187,9 @@ export class McpServerManager {
     const rt = this.ensureRuntime(config.id);
     try {
       const tools = await session.listTools();
+      if (this.sessions.get(config.id) !== session) {
+        return this.getRuntimeState(config.id);
+      }
       rt.tools = tools;
       rt.lastError = undefined;
       this.appendLog(config.id, `已刷新工具列表（共 ${tools.length} 个工具）`);
@@ -185,6 +197,9 @@ export class McpServerManager {
       this.emitChange();
       return this.getRuntimeState(config.id);
     } catch (err) {
+      if (this.sessions.get(config.id) !== session) {
+        return this.getRuntimeState(config.id);
+      }
       const message = err instanceof Error ? err.message : String(err);
       rt.lastError = message;
       this.appendLog(config.id, `刷新工具失败：${message}`);

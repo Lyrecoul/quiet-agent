@@ -156,6 +156,14 @@ function tokenizeDiffLine(line: string): SyntaxToken[] {
   return [{ kind: 'plain', text: line }];
 }
 
+function execSticky(re: RegExp, str: string, index: number): RegExpExecArray | null {
+  re.lastIndex = index;
+  return re.exec(str);
+}
+
+const JSON_NUM_RE = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const JSON_KW_RE = /(?:true|false|null)\b/y;
+
 function tokenizeJsonLine(line: string): SyntaxToken[] {
   const out: SyntaxToken[] = [];
   let i = 0;
@@ -167,19 +175,20 @@ function tokenizeJsonLine(line: string): SyntaxToken[] {
     }
     if (ch === '"') {
       const end = readQuotedString(line, i, '"');
-      const rest = line.slice(end).trimStart();
-      const kind: SyntaxTokenKind = rest.startsWith(':') ? 'attr' : 'string';
+      let k = end;
+      while (k < line.length && (line[k] === ' ' || line[k] === '\t')) k++;
+      const kind: SyntaxTokenKind = line[k] === ':' ? 'attr' : 'string';
       pushToken(out, kind, line.slice(i, end));
       i = end;
       continue;
     }
-    const numMatch = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(line.slice(i));
+    const numMatch = execSticky(JSON_NUM_RE, line, i);
     if (numMatch) {
       pushToken(out, 'number', numMatch[0]);
       i += numMatch[0].length;
       continue;
     }
-    const kwMatch = /^(true|false|null)\b/.exec(line.slice(i));
+    const kwMatch = execSticky(JSON_KW_RE, line, i);
     if (kwMatch) {
       pushToken(out, 'keyword', kwMatch[0]);
       i += kwMatch[0].length;
@@ -234,8 +243,17 @@ function tokenizeYamlLine(line: string): SyntaxToken[] {
   return [{ kind: 'plain', text: line }];
 }
 
+const CSS_AT_RULE_RE = /@[a-zA-Z-]+/y;
+const CSS_CUSTOM_PROP_RE = /--[a-zA-Z0-9_-]+/y;
+const CSS_HEX_COLOR_RE = /#[0-9a-fA-F]{3,8}\b/y;
+const CSS_NUM_UNIT_RE = /-?\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|ms|s|deg|fr)?\b/y;
+const CSS_PROP_RE = /([a-zA-Z-]+)(\s*:)/y;
+const CSS_FN_RE = /([a-zA-Z_-]+)(?=\()/y;
+const CSS_SEL_RE = /[.#][a-zA-Z_-][a-zA-Z0-9_-]*/y;
+
 function tokenizeCssLine(line: string, state: { inBlockComment: boolean }): SyntaxToken[] {
   const out: SyntaxToken[] = [];
+  const firstColonIdx = line.indexOf(':');
   let i = 0;
   while (i < line.length) {
     if (state.inBlockComment) {
@@ -271,44 +289,46 @@ function tokenizeCssLine(line: string, state: { inBlockComment: boolean }): Synt
       i = end;
       continue;
     }
-    const atRule = /^@[a-zA-Z-]+/.exec(line.slice(i));
+    const atRule = execSticky(CSS_AT_RULE_RE, line, i);
     if (atRule) {
       pushToken(out, 'keyword', atRule[0]);
       i += atRule[0].length;
       continue;
     }
-    const customProp = /^--[a-zA-Z0-9_-]+/.exec(line.slice(i));
+    const customProp = execSticky(CSS_CUSTOM_PROP_RE, line, i);
     if (customProp) {
       pushToken(out, 'attr', customProp[0]);
       i += customProp[0].length;
       continue;
     }
-    const hexColor = /^#[0-9a-fA-F]{3,8}\b/.exec(line.slice(i));
+    const hexColor = execSticky(CSS_HEX_COLOR_RE, line, i);
     if (hexColor) {
       pushToken(out, 'number', hexColor[0]);
       i += hexColor[0].length;
       continue;
     }
-    const numUnit = /^-?\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|ms|s|deg|fr)?\b/.exec(line.slice(i));
+    const numUnit = execSticky(CSS_NUM_UNIT_RE, line, i);
     if (numUnit) {
       pushToken(out, 'number', numUnit[0]);
       i += numUnit[0].length;
       continue;
     }
-    const propMatch = /^([a-zA-Z-]+)(\s*:)/.exec(line.slice(i));
-    if (propMatch && !line.slice(0, i).includes(':')) {
+    const propMatch = (firstColonIdx === -1 || firstColonIdx >= i)
+      ? execSticky(CSS_PROP_RE, line, i)
+      : null;
+    if (propMatch) {
       pushToken(out, 'attr', propMatch[1]!);
       pushToken(out, 'punct', propMatch[2]!);
       i += propMatch[0].length;
       continue;
     }
-    const fnMatch = /^([a-zA-Z_-]+)(?=\()/.exec(line.slice(i));
+    const fnMatch = execSticky(CSS_FN_RE, line, i);
     if (fnMatch) {
       pushToken(out, 'fn', fnMatch[1]!);
       i += fnMatch[1]!.length;
       continue;
     }
-    const selMatch = /^[.#][a-zA-Z_-][a-zA-Z0-9_-]*/.exec(line.slice(i));
+    const selMatch = execSticky(CSS_SEL_RE, line, i);
     if (selMatch) {
       pushToken(out, 'type', selMatch[0]);
       i += selMatch[0].length;
@@ -324,6 +344,9 @@ function tokenizeCssLine(line: string, state: { inBlockComment: boolean }): Synt
   }
   return out;
 }
+
+const HTML_TAG_RE = /(<\/?)([A-Za-z][A-Za-z0-9:_-]*)/y;
+const HTML_ATTR_RE = /([A-Za-z_:@][A-Za-z0-9_.:-]*)(=)/y;
 
 function tokenizeHtmlLine(line: string, state: { inBlockComment: boolean }): SyntaxToken[] {
   const out: SyntaxToken[] = [];
@@ -351,7 +374,7 @@ function tokenizeHtmlLine(line: string, state: { inBlockComment: boolean }): Syn
       i = end + 3;
       continue;
     }
-    const tagMatch = /^(<\/?)([A-Za-z][A-Za-z0-9:_-]*)/.exec(line.slice(i));
+    const tagMatch = execSticky(HTML_TAG_RE, line, i);
     if (tagMatch) {
       pushToken(out, 'punct', tagMatch[1]!);
       pushToken(out, 'keyword', tagMatch[2]!);
@@ -370,7 +393,7 @@ function tokenizeHtmlLine(line: string, state: { inBlockComment: boolean }): Syn
       i = end;
       continue;
     }
-    const attrMatch = /^([A-Za-z_:@][A-Za-z0-9_.:-]*)(=)/.exec(line.slice(i));
+    const attrMatch = execSticky(HTML_ATTR_RE, line, i);
     if (attrMatch) {
       pushToken(out, 'attr', attrMatch[1]!);
       pushToken(out, 'punct', attrMatch[2]!);
@@ -382,6 +405,11 @@ function tokenizeHtmlLine(line: string, state: { inBlockComment: boolean }): Syn
   }
   return out;
 }
+
+const SH_VAR_RE = /\$(?:\{[^}]+\}|[A-Za-z_][A-Za-z0-9_]*|[0-9?*@#$-])/y;
+const SH_OP_RE = /(&&|\|\||;;|2>&1|>>|<<|\||;|&|>|<|\\$)/y;
+const SH_FLAG_RE = /--?[A-Za-z0-9][A-Za-z0-9_-]*/y;
+const SH_WORD_RE = /[^\s"'`|;&<>\\]+/y;
 
 function tokenizeShellLine(line: string): SyntaxToken[] {
   const out: SyntaxToken[] = [];
@@ -416,7 +444,7 @@ function tokenizeShellLine(line: string): SyntaxToken[] {
     }
 
     // Shell variables: $VAR, ${VAR}, $(...)
-    const varMatch = /^\$(?:\{[^}]+\}|[A-Za-z_][A-Za-z0-9_]*|[0-9?*@#$-])/.exec(line.slice(i));
+    const varMatch = execSticky(SH_VAR_RE, line, i);
     if (varMatch) {
       pushToken(out, 'attr', varMatch[0]);
       expectCommand = false;
@@ -425,7 +453,7 @@ function tokenizeShellLine(line: string): SyntaxToken[] {
     }
 
     // Shell operators / pipes / redirects / line continuation
-    const opMatch = /^(&&|\|\||;;|2>&1|>>|<<|\||;|&|>|<|\\$)/.exec(line.slice(i));
+    const opMatch = execSticky(SH_OP_RE, line, i);
     if (opMatch) {
       pushToken(out, 'operator', opMatch[0]);
       if (['&&', '||', '|', ';'].includes(opMatch[0])) {
@@ -436,15 +464,17 @@ function tokenizeShellLine(line: string): SyntaxToken[] {
     }
 
     // CLI flags (--unshare-all, -rf)
-    const flagMatch = /^--?[A-Za-z0-9][A-Za-z0-9_-]*/.exec(line.slice(i));
-    if (flagMatch && !expectCommand) {
-      pushToken(out, 'attr', flagMatch[0]);
-      i += flagMatch[0].length;
-      continue;
+    if (!expectCommand) {
+      const flagMatch = execSticky(SH_FLAG_RE, line, i);
+      if (flagMatch) {
+        pushToken(out, 'attr', flagMatch[0]);
+        i += flagMatch[0].length;
+        continue;
+      }
     }
 
     // Word / identifier / path
-    const wordMatch = /^[^\s"'`|;&<>\\]+/.exec(line.slice(i));
+    const wordMatch = execSticky(SH_WORD_RE, line, i);
     if (wordMatch) {
       const word = wordMatch[0];
       if (KEYWORDS.shell.has(word)) {
@@ -472,6 +502,12 @@ function tokenizeShellLine(line: string): SyntaxToken[] {
   }
   return out;
 }
+
+const GEN_DEC_RE = /@[A-Za-z_][A-Za-z0-9_.]*/y;
+const GEN_PP_RE = /#[A-Za-z_][A-Za-z0-9_]*/y;
+const GEN_NUM_RE = /(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?)/y;
+const GEN_ID_RE = /[A-Za-z_$][A-Za-z0-9_$]*/y;
+const GEN_OP_RE = /(=>|===|!==|==|!=|<=|>=|&&|\|\||\?\?|\.\.\.|::|->|[+\-*/%=&|^!~<>?])/y;
 
 function tokenizeGeneralCodeLine(
   line: string,
@@ -565,7 +601,7 @@ function tokenizeGeneralCodeLine(
 
     // Decorators / attributes (`@decorator`, `#[derive(...)]`)
     if (ch === '@' && (family === 'js' || family === 'python' || family === 'c')) {
-      const decMatch = /^@[A-Za-z_][A-Za-z0-9_.]*/.exec(line.slice(i));
+      const decMatch = execSticky(GEN_DEC_RE, line, i);
       if (decMatch) {
         pushToken(out, 'attr', decMatch[0]);
         i += decMatch[0].length;
@@ -575,7 +611,7 @@ function tokenizeGeneralCodeLine(
 
     // C/C++ preprocessor directives (`#include`, `#define`)
     if (family === 'c' && ch === '#') {
-      const ppMatch = /^#[A-Za-z_][A-Za-z0-9_]*/.exec(line.slice(i));
+      const ppMatch = execSticky(GEN_PP_RE, line, i);
       if (ppMatch) {
         pushToken(out, 'keyword', ppMatch[0]);
         i += ppMatch[0].length;
@@ -584,17 +620,17 @@ function tokenizeGeneralCodeLine(
     }
 
     // Numeric literals (hex, binary, float, underscores)
-    const numMatch = /^(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?)/.exec(
-      line.slice(i)
-    );
-    if (numMatch && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]!))) {
-      pushToken(out, 'number', numMatch[0]);
-      i += numMatch[0].length;
-      continue;
+    if (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]!)) {
+      const numMatch = execSticky(GEN_NUM_RE, line, i);
+      if (numMatch) {
+        pushToken(out, 'number', numMatch[0]);
+        i += numMatch[0].length;
+        continue;
+      }
     }
 
     // Identifiers, keywords, types, and function calls
-    const idMatch = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(line.slice(i));
+    const idMatch = execSticky(GEN_ID_RE, line, i);
     if (idMatch) {
       const word = idMatch[0];
       const nextChar = line[i + word.length];
@@ -616,9 +652,7 @@ function tokenizeGeneralCodeLine(
     }
 
     // Operators & punctuation
-    const opMatch = /^(=>|===|!==|==|!=|<=|>=|&&|\|\||\?\?|\.\.\.|::|->|[+\-*/%=&|^!~<>?])/.exec(
-      line.slice(i)
-    );
+    const opMatch = execSticky(GEN_OP_RE, line, i);
     if (opMatch) {
       pushToken(out, 'operator', opMatch[0]);
       i += opMatch[0].length;
@@ -637,6 +671,34 @@ function tokenizeGeneralCodeLine(
   return out;
 }
 
+interface CachedLineEntry {
+  tokens: SyntaxToken[];
+  inBlockComment: boolean;
+  tripleQuote: string | null;
+}
+
+const MAX_LINE_TOKEN_CACHE = 2000;
+const lineTokenCache = new Map<string, CachedLineEntry>();
+
+function tokenizeLineWithCache(
+  key: string,
+  compute: () => CachedLineEntry
+): CachedLineEntry {
+  const hit = lineTokenCache.get(key);
+  if (hit !== undefined) {
+    lineTokenCache.delete(key);
+    lineTokenCache.set(key, hit);
+    return hit;
+  }
+  const entry = compute();
+  lineTokenCache.set(key, entry);
+  if (lineTokenCache.size > MAX_LINE_TOKEN_CACHE) {
+    const oldest = lineTokenCache.keys().next().value;
+    if (oldest !== undefined) lineTokenCache.delete(oldest);
+  }
+  return entry;
+}
+
 /**
  * Synchronously tokenizes a code block into per-line syntax tokens with zero async flash.
  * Safe to invoke on partial/streaming code blocks (gracefully handles unclosed strings/comments).
@@ -653,27 +715,45 @@ export function tokenizeCodeLines(code: string, language = ''): SyntaxToken[][] 
     return lines.map((line) => tokenizeDiffLine(line));
   }
 
-  if (family === 'json') {
-    return lines.map((line) => tokenizeJsonLine(line));
-  }
-
-  if (family === 'yaml') {
-    return lines.map((line) => tokenizeYamlLine(line));
-  }
-
-  if (family === 'shell') {
-    return lines.map((line) => tokenizeShellLine(line));
+  if (family === 'json' || family === 'yaml' || family === 'shell') {
+    return lines.map((line) => {
+      const key = `${family}\0${line}`;
+      return tokenizeLineWithCache(key, () => {
+        const tokens =
+          family === 'json'
+            ? tokenizeJsonLine(line)
+            : family === 'yaml'
+              ? tokenizeYamlLine(line)
+              : tokenizeShellLine(line);
+        return { tokens, inBlockComment: false, tripleQuote: null };
+      }).tokens;
+    });
   }
 
   const state = { inBlockComment: false, tripleQuote: null as string | null };
 
-  if (family === 'css') {
-    return lines.map((line) => tokenizeCssLine(line, state));
-  }
-
-  if (family === 'html') {
-    return lines.map((line) => tokenizeHtmlLine(line, state));
-  }
-
-  return lines.map((line) => tokenizeGeneralCodeLine(line, family, state));
+  return lines.map((line) => {
+    const stateTag = state.inBlockComment ? 'C' : (state.tripleQuote ?? '');
+    const key = `${family}\0${stateTag}\0${line}`;
+    const entry = tokenizeLineWithCache(key, () => {
+      const nextState = {
+        inBlockComment: state.inBlockComment,
+        tripleQuote: state.tripleQuote,
+      };
+      const tokens =
+        family === 'css'
+          ? tokenizeCssLine(line, nextState)
+          : family === 'html'
+            ? tokenizeHtmlLine(line, nextState)
+            : tokenizeGeneralCodeLine(line, family, nextState);
+      return {
+        tokens,
+        inBlockComment: nextState.inBlockComment,
+        tripleQuote: nextState.tripleQuote,
+      };
+    });
+    state.inBlockComment = entry.inBlockComment;
+    state.tripleQuote = entry.tripleQuote;
+    return entry.tokens;
+  });
 }

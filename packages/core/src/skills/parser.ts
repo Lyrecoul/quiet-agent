@@ -39,23 +39,67 @@ export function sanitizeSkillSlug(raw: string, fallback = 'custom-skill'): strin
 
 function unquoteYamlValue(raw: string): string {
   const trimmed = raw.trim();
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
-  ) {
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed.trim();
+    } catch {
+      // Fallback to simple unquote
+    }
     return trimmed.slice(1, -1).trim();
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'").trim();
   }
   return trimmed;
 }
 
 function parseInlineYamlList(raw: string): string[] {
-  const inner = raw.trim().replace(/^\[/, '').replace(/\]$/, '');
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item).trim()).filter(Boolean);
+      }
+    } catch {
+      // Fallback to token split for unquoted or single-quoted YAML inline lists
+    }
+  }
+  const inner = trimmed.replace(/^\[/, '').replace(/\]$/, '');
   if (!inner.trim()) return [];
-  return inner
-    .split(',')
-    .map((item) => unquoteYamlValue(item))
-    .filter(Boolean);
+  const items: string[] = [];
+  let current = '';
+  let quoteChar: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quoteChar === '"') {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && (!quoteChar || quoteChar === ch)) {
+      quoteChar = quoteChar === ch ? null : ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ',' && !quoteChar) {
+      const val = unquoteYamlValue(current);
+      if (val) items.push(val);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  const tail = unquoteYamlValue(current);
+  if (tail) items.push(tail);
+  return items;
 }
 
 /**

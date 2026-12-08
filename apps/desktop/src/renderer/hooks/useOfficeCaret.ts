@@ -98,7 +98,9 @@ export function useOfficeCaret(
       if (before) mirror.appendChild(document.createTextNode(before));
 
       const marker = document.createElement('span');
-      marker.textContent = after && after[0] !== '\n' ? after : '\u200b';
+      const firstChar =
+        after && after[0] !== '\n' ? String.fromCodePoint(after.codePointAt(0)!) : '\u200b';
+      marker.textContent = firstChar;
       mirror.appendChild(marker);
 
       const rects = marker.getClientRects();
@@ -130,9 +132,16 @@ export function useOfficeCaret(
       resetBreathe();
     };
 
+    let pendingNoGlide = false;
     const schedule = (noGlide: boolean) => {
-      cancelAnimationFrame(rafSync);
-      rafSync = requestAnimationFrame(() => updateCaret(noGlide));
+      pendingNoGlide = pendingNoGlide || noGlide;
+      if (rafSync) return;
+      rafSync = requestAnimationFrame(() => {
+        rafSync = 0;
+        const ng = pendingNoGlide;
+        pendingNoGlide = false;
+        updateCaret(ng);
+      });
     };
 
     syncCaretRef.current = () => {
@@ -141,27 +150,16 @@ export function useOfficeCaret(
       }
     };
 
-    const onFocus = () => updateCaret(true);
+    const onFocus = () => schedule(true);
     const onBlur = () => {
+      pendingNoGlide = false;
       isComposingRef.current = false;
       hideCaret();
     };
-    const onInput = () => {
-      if (isComposingRef.current) {
-        schedule(false);
-      } else {
-        updateCaret(false);
-      }
-    };
-    const onScroll = () => updateCaret(true);
+    const onInput = () => schedule(false);
+    const onScroll = () => schedule(true);
     const onSchedule = () => schedule(false);
-    const onKeyUp = () => {
-      if (isComposingRef.current) {
-        schedule(false);
-      } else {
-        updateCaret(false);
-      }
-    };
+    const onKeyUp = () => schedule(false);
     const onCompositionStart = () => {
       isComposingRef.current = true;
       schedule(false);
@@ -200,7 +198,7 @@ export function useOfficeCaret(
 
     // If textarea was already focused before effect mounted, show caret right away
     if (document.activeElement === ta) {
-      updateCaret(true);
+      schedule(true);
     }
 
     return () => {

@@ -225,14 +225,29 @@ export function parsePdfFallbackPureNode(buffer: Buffer): ParsedDocumentResult {
   const extractedChunks: string[] = [];
   const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
   let sm: RegExpExecArray | null;
+  let totalInflatedBytes = 0;
+  const MAX_STREAM_INFLATE_BYTES = 16 * 1024 * 1024;
+  const MAX_TOTAL_PDF_INFLATE_BYTES = 48 * 1024 * 1024;
+
   while ((sm = streamRe.exec(latin1)) !== null && extractedChunks.length < 200) {
-    const rawStream = Buffer.from(sm[1]!, 'latin1');
+    // Inspect preceding object dictionary to skip binary image streams and non-Flate streams
+    const dictStart = Math.max(0, sm.index - 512);
+    const precedingDict = latin1.slice(dictStart, sm.index);
+    if (/\/Subtype\s*\/Image\b/.test(precedingDict)) {
+      continue;
+    }
+
     let content = sm[1]!;
-    try {
-      const inflated = inflateSync(rawStream);
-      content = inflated.toString('latin1');
-    } catch {
-      // Not Flate-compressed; treat raw stream directly
+    const isFlate = /\/Filter\s*(?:\[[^\]]*\/FlateDecode|\/FlateDecode)\b/.test(precedingDict) || !/\/Filter\b/.test(precedingDict);
+    if (isFlate && totalInflatedBytes < MAX_TOTAL_PDF_INFLATE_BYTES) {
+      const rawStream = Buffer.from(sm[1]!, 'latin1');
+      try {
+        const inflated = inflateSync(rawStream, { maxOutputLength: MAX_STREAM_INFLATE_BYTES });
+        totalInflatedBytes += inflated.length;
+        content = inflated.toString('latin1');
+      } catch {
+        // Not Flate-compressed or exceeded safety limit; treat raw stream directly if small
+      }
     }
 
     const btRe = /BT\b([\s\S]*?)\bET/g;
@@ -378,11 +393,38 @@ async function fileExistsAsync(filePath: string): Promise<boolean> {
   }
 }
 
-const inFlightRangeRenders = new Map<string, Promise<void>>();
+interface InFlightRenderEntry {
+  promise: Promise<void>;
+  controller: AbortController;
+  waiters: number;
+}
+
+const inFlightRangeRenders = new Map<string, InFlightRenderEntry>();
+
+function awaitWithSignal(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
 
 /**
  * Renders specific 1-based PDF pages into JPEG Data URLs (max 1536px edge, quality 82)
- * with on-disk caching under `cacheDir`, contiguous-range batching, async I/O, and abort support.
+ * with on-disk caching under `cacheDir`, contiguous-range batching, async I/O, and ref-counted abort support.
  */
 export async function renderPdfPagesToImages(params: {
   pdfPath: string;
@@ -418,9 +460,10 @@ export async function renderPdfPagesToImages(params: {
     for (const [startPage, endPage] of ranges) {
       if (signal?.aborted) break;
       const key = `${cacheDir}::${startPage}-${endPage}`;
-      let task = inFlightRangeRenders.get(key);
-      if (!task) {
-        task = (async () => {
+      let entry = inFlightRangeRenders.get(key);
+      if (!entry) {
+        const jobController = new AbortController();
+        const jobPromise = (async () => {
           if (caps.pdftoppm) {
             const batchTag = `tmp-b${randomUUID().slice(0, 8)}`;
             const prefix = join(cacheDir, batchTag);
@@ -440,16 +483,16 @@ export async function renderPdfPagesToImages(params: {
                   pdfPath,
                   prefix,
                 ],
-                { timeout: EXEC_TIMEOUT_MS, signal }
+                { timeout: EXEC_TIMEOUT_MS, signal: jobController.signal }
               );
               // pdftoppm outputs `<prefix>-<zeroPaddedPageNum>.jpg`
               const entries = await readdir(cacheDir);
               const matcher = new RegExp(`^${batchTag}-0*(\\d+)\\.jpg$`);
-              for (const entry of entries) {
-                const m = matcher.exec(entry);
+              for (const dirEntry of entries) {
+                const m = matcher.exec(dirEntry);
                 if (!m) continue;
                 const renderedPage = Number(m[1]);
-                const src = join(cacheDir, entry);
+                const src = join(cacheDir, dirEntry);
                 const dst = join(cacheDir, `page-${renderedPage}.jpg`);
                 try {
                   await rename(src, dst);
@@ -461,17 +504,17 @@ export async function renderPdfPagesToImages(params: {
             } catch (err) {
               // Clean up any partial temp files on error or abort
               const entries = await readdir(cacheDir).catch(() => [] as string[]);
-              for (const entry of entries) {
-                if (entry.startsWith(`${batchTag}-`)) {
-                  await unlink(join(cacheDir, entry)).catch(() => {});
+              for (const dirEntry of entries) {
+                if (dirEntry.startsWith(`${batchTag}-`)) {
+                  await unlink(join(cacheDir, dirEntry)).catch(() => {});
                 }
               }
-              if (signal?.aborted) return;
+              if (jobController.signal.aborted) return;
               throw err;
             }
           } else if (caps.gs) {
             for (let pageNum = startPage; pageNum <= endPage; pageNum++) {
-              if (signal?.aborted) break;
+              if (jobController.signal.aborted) break;
               const cachedJpg = join(cacheDir, `page-${pageNum}.jpg`);
               const tmpJpg = join(cacheDir, `tmp-gs-${randomUUID().slice(0, 8)}-p${pageNum}.jpg`);
               try {
@@ -489,12 +532,12 @@ export async function renderPdfPagesToImages(params: {
                     `-sOutputFile=${tmpJpg}`,
                     pdfPath,
                   ],
-                  { timeout: EXEC_TIMEOUT_MS, signal }
+                  { timeout: EXEC_TIMEOUT_MS, signal: jobController.signal }
                 );
                 await rename(tmpJpg, cachedJpg).catch(() => unlink(tmpJpg).catch(() => {}));
               } catch (err) {
                 await unlink(tmpJpg).catch(() => {});
-                if (signal?.aborted) break;
+                if (jobController.signal.aborted) break;
                 throw err;
               }
             }
@@ -502,9 +545,34 @@ export async function renderPdfPagesToImages(params: {
         })().finally(() => {
           inFlightRangeRenders.delete(key);
         });
-        inFlightRangeRenders.set(key, task);
+        entry = { promise: jobPromise, controller: jobController, waiters: 0 };
+        inFlightRangeRenders.set(key, entry);
       }
-      await task;
+
+      entry.waiters += 1;
+      let released = false;
+      const releaseWaiter = (wasAborted: boolean) => {
+        if (released || !entry) return;
+        released = true;
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        if (wasAborted && entry.waiters === 0) {
+          entry.controller.abort();
+        }
+      };
+      const onCallerAbort = () => releaseWaiter(true);
+      signal?.addEventListener('abort', onCallerAbort, { once: true });
+      try {
+        await awaitWithSignal(entry.promise, signal);
+      } catch (err) {
+        if (signal?.aborted) {
+          releaseWaiter(true);
+          return [];
+        }
+        throw err;
+      } finally {
+        signal?.removeEventListener('abort', onCallerAbort);
+        releaseWaiter(false);
+      }
     }
   }
 

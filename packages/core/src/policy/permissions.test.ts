@@ -144,4 +144,44 @@ describe('permission policy engine', () => {
     expect(allowedByRule.action).toBe('allow');
     expect(allowedByRule.matchedBy).toBe('persistent_rule');
   });
+
+  it('blocks background & chaining, prefix collisions on safe commands, and non-segment path prefix rules', () => {
+    const bgChained = analyzeCommandRisk('ls & python3 -c "print(1)"');
+    expect(bgChained.riskLevel).not.toBe('command_safe');
+    expect(bgChained.flags).toContain('shell_chain');
+    expect(bgChained.suggestedPrefix).toBeUndefined();
+
+    expect(classifyCommandRisk('lsof')).toBe('command_sensitive');
+    expect(classifyCommandRisk('echo hello')).toBe('command_safe');
+
+    const rules: ApprovalRule[] = [
+      {
+        id: 'r_src_allow',
+        action: 'allow',
+        toolName: 'write_file',
+        pattern: 'src',
+        createdAt: new Date().toISOString(),
+      },
+    ];
+
+    expect(
+      evaluateToolPermission({
+        preset: 'default',
+        toolName: 'write_file',
+        riskLevel: 'write',
+        args: { path: 'src/index.ts' },
+        persistentRules: rules,
+      }).action
+    ).toBe('allow');
+
+    expect(
+      evaluateToolPermission({
+        preset: 'default',
+        toolName: 'write_file',
+        riskLevel: 'write',
+        args: { path: 'src-private/secret.ts' },
+        persistentRules: rules,
+      }).action
+    ).toBe('ask');
+  });
 });

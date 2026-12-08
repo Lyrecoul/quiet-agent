@@ -1,8 +1,11 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import type { SandboxBackend, SandboxCapabilities, SandboxPolicyConfig } from '../protocol/models.js';
+
+const execFileAsync = promisify(execFile);
 
 const SENSITIVE_ENV_KEY_RE =
   /(API_KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH_HEADER|BEARER|SSH_AUTH_SOCK|SSH_AGENT_PID|GPG_AGENT_INFO|DBUS_SESSION_BUS_ADDRESS|XAUTHORITY|WAYLAND_DISPLAY|DISPLAY)/i;
@@ -68,6 +71,7 @@ export interface SandboxSpawnSpec {
 }
 
 let cachedCapabilities: SandboxCapabilities | null = null;
+let inFlightCapabilitiesPromise: Promise<SandboxCapabilities> | null = null;
 
 function isSameOrChildPath(candidate: string, parent: string): boolean {
   return candidate === parent || candidate.startsWith(`${parent}/`);
@@ -213,23 +217,25 @@ export function buildBwrapArgs(
     }
   }
 
-  // Read-side isolation for $HOME / /home
-  if (canonicalHome) {
-    if (canonicalWorkspace === canonicalHome) {
-      // User explicitly bound their entire $HOME as workspace: keep it writable, mask known secret paths
-      for (const rel of SENSITIVE_HOME_DIRS) {
-        const target = resolve(canonicalHome, rel);
-        if (pathExists(target)) {
-          args.push('--tmpfs', target);
-        }
+  // Read-side isolation for $HOME / /home & workspace bind mount
+  if (canonicalHome && canonicalWorkspace === canonicalHome) {
+    // User explicitly bound their entire $HOME as workspace: bind $HOME FIRST, then overlay secret masks LAST
+    // so bwrap applies the tmpfs/dev-null masks on top of the bound $HOME directory.
+    args.push('--bind', canonicalWorkspace, canonicalWorkspace);
+    for (const rel of SENSITIVE_HOME_DIRS) {
+      const target = resolve(canonicalHome, rel);
+      if (pathExists(target)) {
+        args.push('--tmpfs', target);
       }
-      for (const rel of SENSITIVE_HOME_FILES) {
-        const target = resolve(canonicalHome, rel);
-        if (pathExists(target)) {
-          args.push('--ro-bind', '/dev/null', target);
-        }
+    }
+    for (const rel of SENSITIVE_HOME_FILES) {
+      const target = resolve(canonicalHome, rel);
+      if (pathExists(target)) {
+        args.push('--ro-bind', '/dev/null', target);
       }
-    } else {
+    }
+  } else {
+    if (canonicalHome) {
       // Replace parent /home (when home is under /home) or $HOME itself with an ephemeral empty tmpfs
       const homeParent = dirname(canonicalHome);
       if (homeParent === '/home' && pathExists('/home')) {
@@ -250,10 +256,10 @@ export function buildBwrapArgs(
         args.push('--ro-bind', mountDir, mountDir);
       }
     }
+    // Re-bind workspaceRoot read-write LAST (works even when workspaceRoot is inside /home or /tmp)
+    args.push('--bind', canonicalWorkspace, canonicalWorkspace);
   }
 
-  // Re-bind workspaceRoot read-write LAST (works even when workspaceRoot is inside /home or /tmp)
-  args.push('--bind', canonicalWorkspace, canonicalWorkspace);
   args.push('--chdir', canonicalWorkspace);
   args.push('--', '/bin/sh', '-c', shellCommand);
 
@@ -271,7 +277,7 @@ export function buildSeatbeltProfile(
   allowNetwork: boolean,
   homeDir = homedir()
 ): string {
-  const esc = (p: string) => p.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const esc = (p: string) => p.replace(/[\r\n\0]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const canonicalWorkspace = existsSync(workspaceRoot)
     ? realpathSync(workspaceRoot)
     : resolve(workspaceRoot);
@@ -301,6 +307,9 @@ export function buildSeatbeltProfile(
   } else if (canonicalHome) {
     for (const rel of SENSITIVE_HOME_DIRS) {
       lines.push(`(deny file-read* (subpath "${esc(join(canonicalHome, rel))}"))`);
+    }
+    for (const rel of SENSITIVE_HOME_FILES) {
+      lines.push(`(deny file-read* (literal "${esc(join(canonicalHome, rel))}"))`);
     }
   }
 
@@ -518,6 +527,264 @@ export function detectSandboxCapabilities(forceRefresh = false): SandboxCapabili
     detail: `当前平台 (${platform}) 暂未配置原生 OS 沙盒，仅启用工作区路径与环境变量约束`,
   };
   return cachedCapabilities;
+}
+
+async function runProbeAsync(
+  bin: string,
+  args: string[],
+  timeout = 3_000
+): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, args, { encoding: 'utf-8', timeout });
+    return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '', timedOut: false };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string; killed?: boolean; signal?: string };
+    const timedOut = Boolean(e?.killed && e?.signal === 'SIGTERM');
+    return {
+      ok: false,
+      stdout: typeof e?.stdout === 'string' ? e.stdout : '',
+      stderr: typeof e?.stderr === 'string' ? e.stderr : e?.message ?? '',
+      timedOut,
+    };
+  }
+}
+
+async function findBinaryAsync(candidates: string[]): Promise<string | undefined> {
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+  const name = candidates[candidates.length - 1] ?? '';
+  if (!name) return undefined;
+  const res = await runProbeAsync(whichCmd, [name], 2_000);
+  if (res.ok && res.stdout.trim()) {
+    return res.stdout.trim().split(/\r?\n/)[0];
+  }
+  return undefined;
+}
+
+/**
+ * Non-blocking async variant of `detectSandboxCapabilities` that runs namespace probes
+ * without stalling the Electron Main event loop and parallelizes PID/network checks.
+ */
+export async function detectSandboxCapabilitiesAsync(options?: {
+  forceRefresh?: boolean;
+}): Promise<SandboxCapabilities> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  if (cachedCapabilities && !forceRefresh) {
+    return cachedCapabilities;
+  }
+  if (inFlightCapabilitiesPromise && !forceRefresh) {
+    return inFlightCapabilitiesPromise;
+  }
+
+  const run = (async (): Promise<SandboxCapabilities> => {
+    const platform = process.platform;
+
+    if (platform === 'linux') {
+      const bwrapPath = await findBinaryAsync(['/usr/bin/bwrap', '/bin/bwrap', 'bwrap']);
+      if (!bwrapPath) {
+        const caps: SandboxCapabilities = {
+          platform,
+          backend: 'none',
+          available: false,
+          supportsNetworkIsolation: false,
+          supportsPidIsolation: false,
+          supportsReadIsolation: false,
+          detail: '未检测到 bubblewrap (bwrap)，仅启用工作区路径与环境变量约束',
+        };
+        cachedCapabilities = caps;
+        return caps;
+      }
+
+      const [verRes, probe] = await Promise.all([
+        runProbeAsync(bwrapPath, ['--version'], 2_000),
+        runProbeAsync(
+          bwrapPath,
+          [
+            '--ro-bind',
+            '/',
+            '/',
+            '--dev',
+            '/dev',
+            '--proc',
+            '/proc',
+            '--tmpfs',
+            '/tmp',
+            '--cap-drop',
+            'ALL',
+            '--',
+            '/bin/sh',
+            '-c',
+            'echo ok',
+          ],
+          3_000
+        ),
+      ]);
+      const version = verRes.stdout.trim() || undefined;
+
+      if (!probe.ok || !probe.stdout.includes('ok')) {
+        const errDetail = probe.stderr.trim().split('\n')[0];
+        const caps: SandboxCapabilities = {
+          platform,
+          backend: 'none',
+          available: false,
+          supportsNetworkIsolation: false,
+          supportsPidIsolation: false,
+          supportsReadIsolation: false,
+          binaryPath: bwrapPath,
+          version,
+          detail: errDetail
+            ? `检测到 ${version ?? 'bwrap'}，但当前环境不支持命名空间隔离（${errDetail}），已降级为工作区路径约束`
+            : '当前 Linux 环境无法创建 User Namespace，已降级为工作区路径约束',
+        };
+        // Avoid permanently caching transient probe timeouts
+        if (!probe.timedOut) {
+          cachedCapabilities = caps;
+        }
+        return caps;
+      }
+
+      const [pidProbe, netProbe] = await Promise.all([
+        runProbeAsync(
+          bwrapPath,
+          [
+            '--ro-bind',
+            '/',
+            '/',
+            '--dev',
+            '/dev',
+            '--proc',
+            '/proc',
+            '--tmpfs',
+            '/tmp',
+            '--unshare-pid',
+            '--unshare-ipc',
+            '--unshare-uts',
+            '--',
+            '/bin/sh',
+            '-c',
+            'echo ok',
+          ],
+          3_000
+        ),
+        runProbeAsync(
+          bwrapPath,
+          [
+            '--ro-bind',
+            '/',
+            '/',
+            '--dev',
+            '/dev',
+            '--proc',
+            '/proc',
+            '--tmpfs',
+            '/tmp',
+            '--unshare-net',
+            '--',
+            '/bin/sh',
+            '-c',
+            'echo ok',
+          ],
+          3_000
+        ),
+      ]);
+
+      const supportsPidIsolation = pidProbe.ok && pidProbe.stdout.includes('ok');
+      const supportsNetworkIsolation = netProbe.ok && netProbe.stdout.includes('ok');
+      const features = [
+        '家目录读隔离',
+        '工作区写隔离',
+        supportsPidIsolation ? 'PID/IPC 隔离' : null,
+        supportsNetworkIsolation ? '断网沙盒' : null,
+      ].filter(Boolean);
+
+      const caps: SandboxCapabilities = {
+        platform,
+        backend: 'bwrap',
+        available: true,
+        supportsNetworkIsolation,
+        supportsPidIsolation,
+        supportsReadIsolation: true,
+        binaryPath: bwrapPath,
+        version,
+        detail: `Linux ${version ?? 'bubblewrap'} 就绪 · 支持 ${features.join(' / ')}`,
+      };
+      cachedCapabilities = caps;
+      return caps;
+    }
+
+    if (platform === 'darwin') {
+      const seatbeltPath = await findBinaryAsync(['/usr/bin/sandbox-exec', 'sandbox-exec']);
+      if (!seatbeltPath) {
+        const caps: SandboxCapabilities = {
+          platform,
+          backend: 'none',
+          available: false,
+          supportsNetworkIsolation: false,
+          supportsPidIsolation: false,
+          supportsReadIsolation: false,
+          detail: '未检测到 macOS sandbox-exec，仅启用工作区路径约束',
+        };
+        cachedCapabilities = caps;
+        return caps;
+      }
+
+      const probe = await runProbeAsync(
+        seatbeltPath,
+        ['-p', '(version 1)(allow default)', '/bin/echo', 'ok'],
+        3_000
+      );
+      if (!probe.ok || !probe.stdout.includes('ok')) {
+        const caps: SandboxCapabilities = {
+          platform,
+          backend: 'none',
+          available: false,
+          supportsNetworkIsolation: false,
+          supportsPidIsolation: false,
+          supportsReadIsolation: false,
+          binaryPath: seatbeltPath,
+          detail: 'macOS Seatbelt 探针未通过，已降级为工作区路径约束',
+        };
+        if (!probe.timedOut) {
+          cachedCapabilities = caps;
+        }
+        return caps;
+      }
+
+      const caps: SandboxCapabilities = {
+        platform,
+        backend: 'seatbelt',
+        available: true,
+        supportsNetworkIsolation: true,
+        supportsPidIsolation: false,
+        supportsReadIsolation: true,
+        binaryPath: seatbeltPath,
+        detail: 'macOS Seatbelt (sandbox-exec) 就绪 · 支持家目录读隔离 / 工作区写隔离 / 断网沙盒',
+      };
+      cachedCapabilities = caps;
+      return caps;
+    }
+
+    const caps: SandboxCapabilities = {
+      platform,
+      backend: 'none',
+      available: false,
+      supportsNetworkIsolation: false,
+      supportsPidIsolation: false,
+      supportsReadIsolation: false,
+      detail: `当前平台 (${platform}) 暂未配置原生 OS 沙盒，仅启用工作区路径与环境变量约束`,
+    };
+    cachedCapabilities = caps;
+    return caps;
+  })().finally(() => {
+    if (inFlightCapabilitiesPromise === run) {
+      inFlightCapabilitiesPromise = null;
+    }
+  });
+
+  inFlightCapabilitiesPromise = run;
+  return run;
 }
 
 /**

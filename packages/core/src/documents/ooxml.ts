@@ -53,11 +53,11 @@ export function decodeXmlEntities(raw: string): string {
   return raw
     .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
       const cp = Number.parseInt(hex, 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
     })
     .replace(/&#(\d+);/g, (_m, dec: string) => {
       const cp = Number.parseInt(dec, 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
     })
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -81,59 +81,73 @@ export function makePagePreview(text: string, maxLen = 110): string {
 }
 
 /**
+ * Extracts a single balanced XML element starting at `startIdx` without slicing the remaining string.
+ */
+function extractBalancedElementAt(
+  xml: string,
+  startIdx: number,
+  tagName: string
+): { element: string; end: number } | null {
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  if (!xml.startsWith(openToken, startIdx)) return null;
+  const afterName = xml[startIdx + openToken.length];
+  if (afterName && !/[\s/>]/.test(afterName)) return null;
+
+  const firstGt = xml.indexOf('>', startIdx);
+  if (firstGt < 0) return null;
+  if (xml[firstGt - 1] === '/') {
+    const end = firstGt + 1;
+    return { element: xml.slice(startIdx, end), end };
+  }
+
+  let depth = 1;
+  let pos = firstGt + 1;
+  while (pos < xml.length && depth > 0) {
+    const nextOpen = xml.indexOf(openToken, pos);
+    const nextClose = xml.indexOf(closeToken, pos);
+    if (nextClose < 0) {
+      pos = xml.length;
+      break;
+    }
+    if (nextOpen >= 0 && nextOpen < nextClose) {
+      const ch = xml[nextOpen + openToken.length];
+      if (!ch || /[\s/>]/.test(ch)) {
+        const gt = xml.indexOf('>', nextOpen);
+        if (gt > 0 && xml[gt - 1] !== '/') {
+          depth++;
+        }
+        pos = gt >= 0 ? gt + 1 : nextOpen + openToken.length;
+      } else {
+        pos = nextOpen + openToken.length;
+      }
+    } else {
+      depth--;
+      pos = nextClose + closeToken.length;
+    }
+  }
+
+  return { element: xml.slice(startIdx, pos), end: pos };
+}
+
+/**
  * Extracts balanced XML elements matching `tagName` (exact tag name, e.g. `w:p`, `w:tbl`, `m:oMath`).
  */
 function extractBalancedElements(xml: string, tagName: string): string[] {
   const results: string[] = [];
   const openToken = `<${tagName}`;
-  const closeToken = `</${tagName}>`;
   let cursor = 0;
 
   while (cursor < xml.length) {
     const start = xml.indexOf(openToken, cursor);
     if (start < 0) break;
-    const afterName = xml[start + openToken.length];
-    if (afterName && !/[\s/>]/.test(afterName)) {
+    const found = extractBalancedElementAt(xml, start, tagName);
+    if (!found) {
       cursor = start + openToken.length;
       continue;
     }
-
-    const firstGt = xml.indexOf('>', start);
-    if (firstGt < 0) break;
-    if (xml[firstGt - 1] === '/') {
-      results.push(xml.slice(start, firstGt + 1));
-      cursor = firstGt + 1;
-      continue;
-    }
-
-    let depth = 1;
-    let pos = firstGt + 1;
-    while (pos < xml.length && depth > 0) {
-      const nextOpen = xml.indexOf(openToken, pos);
-      const nextClose = xml.indexOf(closeToken, pos);
-      if (nextClose < 0) {
-        pos = xml.length;
-        break;
-      }
-      if (nextOpen >= 0 && nextOpen < nextClose) {
-        const ch = xml[nextOpen + openToken.length];
-        if (!ch || /[\s/>]/.test(ch)) {
-          const gt = xml.indexOf('>', nextOpen);
-          if (gt > 0 && xml[gt - 1] !== '/') {
-            depth++;
-          }
-          pos = gt >= 0 ? gt + 1 : nextOpen + openToken.length;
-        } else {
-          pos = nextOpen + openToken.length;
-        }
-      } else {
-        depth--;
-        pos = nextClose + closeToken.length;
-      }
-    }
-
-    results.push(xml.slice(start, pos));
-    cursor = pos;
+    results.push(found.element);
+    cursor = found.end;
   }
 
   return results;
@@ -148,21 +162,40 @@ function getInnerXml(element: string, tagName: string): string {
   return element.slice(firstGt + 1, lastClose);
 }
 
+const textTagRegexCache = new Map<string, RegExp>();
+
 function extractFirstChildInner(xml: string, tagName: string): string {
-  const els = extractBalancedElements(xml, tagName);
-  if (els.length === 0) return '';
-  return getInnerXml(els[0]!, tagName);
+  const openToken = `<${tagName}`;
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const start = xml.indexOf(openToken, cursor);
+    if (start < 0) return '';
+    const found = extractBalancedElementAt(xml, start, tagName);
+    if (found) return getInnerXml(found.element, tagName);
+    cursor = start + openToken.length;
+  }
+  return '';
 }
 
 function extractAllTextTags(xml: string, tagName: string): string {
+  let re = textTagRegexCache.get(tagName);
+  if (!re) {
+    const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, 'g');
+    textTagRegexCache.set(tagName, re);
+  }
+  re.lastIndex = 0;
   const parts: string[] = [];
-  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(xml)) !== null) {
     parts.push(decodeXmlEntities(m[1] ?? ''));
   }
   return parts.join('');
 }
+
+const STICKY_M_TAG_RE = /<(m:[a-zA-Z0-9]+)/y;
+const STICKY_P_CHILD_RE = /<(w:r|w:hyperlink|m:oMathPara|m:oMath)\b/y;
+const STICKY_BODY_CHILD_RE = /<(w:p|w:tbl|w:sdt)\b/y;
 
 /**
  * Converts an Office Math Markup Language (OMML) fragment into readable inline text
@@ -180,19 +213,20 @@ export function ommlToTextAndMathMl(ommlXml: string): { text: string; mathml: st
       const nextM = frag.indexOf('<m:', idx);
       if (nextM < 0) break;
 
-      const nameMatch = /^<(m:[a-zA-Z0-9]+)/.exec(frag.slice(nextM));
+      STICKY_M_TAG_RE.lastIndex = nextM;
+      const nameMatch = STICKY_M_TAG_RE.exec(frag);
       if (!nameMatch) {
         idx = nextM + 3;
         continue;
       }
       const tag = nameMatch[1]!;
-      const els = extractBalancedElements(frag.slice(nextM), tag);
-      const rawEl = els[0];
-      if (!rawEl) {
+      const found = extractBalancedElementAt(frag, nextM, tag);
+      if (!found) {
         idx = nextM + tag.length + 1;
         continue;
       }
-      idx = nextM + rawEl.length;
+      const rawEl = found.element;
+      idx = found.end;
 
       if (tag === 'm:r') {
         const t = extractAllTextTags(rawEl, 'm:t');
@@ -456,18 +490,20 @@ function parseDocxParagraph(
   while (cursor < pInner.length) {
     const nextLt = pInner.indexOf('<', cursor);
     if (nextLt < 0) break;
-    const tagMatch = /^<(w:r|w:hyperlink|m:oMathPara|m:oMath)\b/.exec(pInner.slice(nextLt));
+    STICKY_P_CHILD_RE.lastIndex = nextLt;
+    const tagMatch = STICKY_P_CHILD_RE.exec(pInner);
     if (!tagMatch) {
       cursor = nextLt + 1;
       continue;
     }
     const tag = tagMatch[1]!;
-    const el = extractBalancedElements(pInner.slice(nextLt), tag)[0];
-    if (!el) {
+    const found = extractBalancedElementAt(pInner, nextLt, tag);
+    if (!found) {
       cursor = nextLt + tag.length + 1;
       continue;
     }
-    cursor = nextLt + el.length;
+    const el = found.element;
+    cursor = found.end;
 
     if (tag === 'm:oMathPara' || tag === 'm:oMath') {
       const { text, mathml } = ommlToTextAndMathMl(el);
@@ -627,18 +663,20 @@ export function parseDocxArchive(archive: ZipArchive, fileName: string): ParsedD
   while (cursor < bodyInner.length) {
     const nextLt = bodyInner.indexOf('<', cursor);
     if (nextLt < 0) break;
-    const tagMatch = /^<(w:p|w:tbl|w:sdt)\b/.exec(bodyInner.slice(nextLt));
+    STICKY_BODY_CHILD_RE.lastIndex = nextLt;
+    const tagMatch = STICKY_BODY_CHILD_RE.exec(bodyInner);
     if (!tagMatch) {
       cursor = nextLt + 1;
       continue;
     }
     const tag = tagMatch[1]!;
-    const el = extractBalancedElements(bodyInner.slice(nextLt), tag)[0];
-    if (!el) {
+    const found = extractBalancedElementAt(bodyInner, nextLt, tag);
+    if (!found) {
       cursor = nextLt + tag.length + 1;
       continue;
     }
-    cursor = nextLt + el.length;
+    const el = found.element;
+    cursor = found.end;
 
     if (tag === 'w:p') {
       const b = parseDocxParagraph(el, archive, rels);
