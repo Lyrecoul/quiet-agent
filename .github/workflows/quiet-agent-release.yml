@@ -1,0 +1,123 @@
+name: Quiet Agent Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: quiet-agent
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: quiet-agent/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run core tests
+        run: pnpm test
+
+      - name: Production bundle build
+        run: pnpm build
+
+  package:
+    name: Package (${{ matrix.os-label }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            os-label: macOS (arm64 + x64)
+            platform-script: dist:mac
+          - os: windows-latest
+            os-label: Windows (x64 + arm64)
+            platform-script: dist:win
+          - os: ubuntu-latest
+            os-label: Linux (x64 + arm64)
+            platform-script: dist:linux
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: quiet-agent
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: quiet-agent/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package Quiet Agent
+        env:
+          # Optional code signing / notarization secrets (unsigned builds succeed when omitted)
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm ${{ matrix.platform-script }}
+
+      - name: Upload packaged artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quiet-agent-${{ matrix.os }}
+          path: |
+            quiet-agent/apps/desktop/release/*/*.dmg
+            quiet-agent/apps/desktop/release/*/*.zip
+            quiet-agent/apps/desktop/release/*/*.exe
+            quiet-agent/apps/desktop/release/*/*.AppImage
+            quiet-agent/apps/desktop/release/*/*.deb
+            quiet-agent/apps/desktop/release/*/*.tar.gz
+            quiet-agent/apps/desktop/release/*/*.blockmap
+          if-no-files-found: error
+
+  release:
+    name: Create Draft GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish Draft Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: artifacts/*

@@ -1,0 +1,103 @@
+appId: dev.quietagent.desktop
+productName: Quiet Agent
+copyright: Copyright © 2026 Quiet Agent Contributors
+
+directories:
+  buildResources: build
+  output: release/${version}
+
+asar: true
+npmRebuild: false
+
+# All runtime code (core + main + preload + renderer) is bundled by electron-vite into out/.
+# Excluding node_modules keeps the bundle lean and avoids pnpm workspace symlink issues.
+files:
+  - out/**/*
+  - '!node_modules/**/*'
+
+extraResources:
+  - from: build/icon.png
+    to: icon.png
+
+mac:
+  category: public.app-category.productivity
+  icon: build/icon.icns
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  artifactName: Quiet-Agent-${version}-mac-${arch}.${ext}
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+
+dmg:
+  artifactName: Quiet-Agent-${version}-mac-${arch}.${ext}
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
+
+win:
+  icon: build/icon.ico
+  artifactName: Quiet-Agent-${version}-win-${arch}.${ext}
+  target:
+    - target: nsis
+      arch:
+        - x64
+        - arm64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Quiet Agent
+  artifactName: Quiet-Agent-${version}-win-${arch}-setup.${ext}
+
+portable:
+  artifactName: Quiet-Agent-${version}-win-${arch}-portable.${ext}
+
+linux:
+  icon: build/icons
+  category: Utility;Development;Office;
+  executableName: quiet-agent
+  syncDesktopName: true
+  executableArgs:
+    - --ozone-platform-hint=auto
+    - --enable-wayland-ime
+  artifactName: Quiet-Agent-${version}-linux-${arch}.${ext}
+  desktop:
+    entry:
+      Name: Quiet Agent
+      Comment: Local-first Paper-Editorial Desktop Agent Harness
+      Comment[zh_CN]: 一本会自己干活的静谧笔记本 — 纯本地桌面端 Agent 工作台
+      Keywords: ai;agent;notebook;llm;markdown;workspace;
+      StartupWMClass: quiet-agent
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+    - target: deb
+      arch:
+        - x64
+        - arm64
+    - target: tar.gz
+      arch:
+        - x64
+        - arm64

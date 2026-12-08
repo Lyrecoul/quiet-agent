@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -384,6 +385,10 @@ function configureLinuxWaylandIme(): void {
 
 configureLinuxWaylandIme();
 
+if (process.platform === 'win32') {
+  app.setAppUserModelId('dev.quietagent.desktop');
+}
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
@@ -437,12 +442,21 @@ function getWindowStateSnapshot(win: BrowserWindow): WindowStateSnapshot {
   };
 }
 
+function resolveLinuxWindowIconPath(): string | undefined {
+  if (process.platform !== 'linux') return undefined;
+  const candidate = app.isPackaged
+    ? join(process.resourcesPath, 'icon.png')
+    : join(__dirname, '../../build/icon.png');
+  return existsSync(candidate) ? candidate : undefined;
+}
+
 function createWindow(): BrowserWindow {
   const initialTheme = storage.getSettings().theme;
   syncNativeThemeChrome(initialTheme);
 
   const isMac = process.platform === 'darwin';
   const isLinux = process.platform === 'linux';
+  const linuxIconPath = resolveLinuxWindowIconPath();
   const win = new BrowserWindow({
     width: 1360,
     height: 880,
@@ -453,7 +467,9 @@ function createWindow(): BrowserWindow {
     ...(isMac
       ? { trafficLightPosition: { x: 16, y: 16 } }
       : { autoHideMenuBar: true }),
-    ...(isLinux ? { transparent: true, hasShadow: true } : {}),
+    ...(isLinux
+      ? { transparent: true, hasShadow: true, ...(linuxIconPath ? { icon: linuxIconPath } : {}) }
+      : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.cjs'),
       contextIsolation: true,

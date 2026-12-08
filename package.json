@@ -11,6 +11,12 @@
     "dev": "pnpm --filter @quiet-agent/desktop dev",
     "dev:web": "pnpm --filter @quiet-agent/desktop dev:web",
     "build": "pnpm -r build",
+    "dist": "pnpm --filter @quiet-agent/desktop dist",
+    "dist:dir": "pnpm --filter @quiet-agent/desktop dist:dir",
+    "dist:mac": "pnpm --filter @quiet-agent/desktop dist:mac",
+    "dist:win": "pnpm --filter @quiet-agent/desktop dist:win",
+    "dist:linux": "pnpm --filter @quiet-agent/desktop dist:linux",
+    "icons:generate": "pnpm --filter @quiet-agent/desktop icons:generate",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "clean": "pnpm -r clean"

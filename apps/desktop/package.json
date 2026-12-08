@@ -1,6 +1,13 @@
 {
   "name": "@quiet-agent/desktop",
   "version": "0.1.0",
+  "desktopName": "quiet-agent.desktop",
+  "description": "Quiet Agent — Local-first Paper-Editorial Desktop Agent Harness",
+  "author": {
+    "name": "Quiet Agent Contributors",
+    "email": "maintainers@quietagent.dev"
+  },
+  "homepage": "https://github.com/quiet-agent/quiet-agent",
   "private": true,
   "type": "module",
   "main": "./out/main/index.js",
@@ -9,8 +16,17 @@
     "dev:web": "vite --config vite.web.config.ts",
     "build": "electron-vite build",
     "preview": "node ./scripts/launch-electron-vite.mjs preview",
+    "icons:generate": "node ./scripts/generate-icons.mjs",
+    "dist": "pnpm build && electron-builder --config electron-builder.yml --publish never",
+    "dist:dir": "pnpm build && electron-builder --config electron-builder.yml --dir --publish never",
+    "dist:mac": "pnpm build && electron-builder --config electron-builder.yml --mac --publish never",
+    "dist:win": "pnpm build && electron-builder --config electron-builder.yml --win --publish never",
+    "dist:linux": "pnpm build && electron-builder --config electron-builder.yml --linux --publish never",
+    "dist:linux:appimage": "pnpm build && electron-builder --config electron-builder.yml --linux AppImage --publish never",
+    "dist:linux:deb": "pnpm build && electron-builder --config electron-builder.yml --linux deb --publish never",
+    "dist:linux:tar": "pnpm build && electron-builder --config electron-builder.yml --linux tar.gz --publish never",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
-    "clean": "rm -rf out dist *.tsbuildinfo"
+    "clean": "rm -rf out dist release *.tsbuildinfo"
   },
   "dependencies": {
     "@quiet-agent/core": "workspace:*",
@@ -31,6 +47,7 @@
     "@types/react-dom": "^19.1.4",
     "@vitejs/plugin-react": "^4.5.0",
     "electron": "^36.2.0",
+    "electron-builder": "^26.18.0",
     "electron-vite": "^3.1.0",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.8.0",

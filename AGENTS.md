@@ -90,6 +90,8 @@ pnpm --dir quiet-agent dev        # 启动 Electron 桌面端开发模式
 pnpm --dir quiet-agent typecheck  # 全量 TypeScript 类型检查（core + main + preload + renderer）
 pnpm --dir quiet-agent test       # 运行 packages/core 单元测试（Vitest）
 pnpm --dir quiet-agent build      # 全量生产构建（Main + Preload + Renderer）
+pnpm --dir quiet-agent dist:dir   # 本地快速打包解包验证（不生成安装包）
+pnpm --dir quiet-agent dist       # 打包当前宿主机平台安装包（输出至 apps/desktop/release/<version>/）
 ```
 
 每次代码改动后，至少应运行 `typecheck`（涉及 `core` 或状态逻辑时同时运行 `test`；涉及 `main`/`preload`/静态资源时额外运行 `build`）。
