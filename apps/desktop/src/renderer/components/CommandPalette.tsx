@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Folder, MessageSquare, Palette, Plus, Search, Settings, Sparkles } from 'lucide-react';
 import type { ThemeId } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
@@ -35,12 +35,24 @@ export function CommandPalette() {
 
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [isKeyboardNav, setIsKeyboardNav] = useState(false);
+  const [kbScrollTick, setKbScrollTick] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const pendingKeyboardScrollRef = useRef(false);
+  const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     if (open) {
       setQuery('');
       setSelectedIdx(0);
+      setIsKeyboardNav(false);
+      pendingKeyboardScrollRef.current = false;
+      lastPointerPosRef.current = null;
+      if (listRef.current) {
+        listRef.current.scrollTop = 0;
+      }
       requestAnimationFrame(() => inputRef.current?.focus());
     }
   }, [open]);
@@ -167,7 +179,51 @@ export function CommandPalette() {
 
   useEffect(() => {
     setSelectedIdx(0);
+    pendingKeyboardScrollRef.current = false;
+    if (listRef.current) {
+      listRef.current.scrollTop = 0;
+    }
   }, [query]);
+
+  useEffect(() => {
+    if (entries.length === 0) return;
+    setSelectedIdx((i) => Math.min(i, entries.length - 1));
+  }, [entries.length]);
+
+  itemRefs.current.length = entries.length;
+
+  useLayoutEffect(() => {
+    if (!open || !pendingKeyboardScrollRef.current) return;
+    pendingKeyboardScrollRef.current = false;
+    const list = listRef.current;
+    const item = itemRefs.current[selectedIdx];
+    if (!list || !item) return;
+
+    const pad = 8; // matches .cmd-list padding
+    const itemTop = item.offsetTop;
+    const itemBottom = itemTop + item.offsetHeight;
+    const viewTop = list.scrollTop;
+    const viewBottom = viewTop + list.clientHeight;
+
+    if (selectedIdx === 0) {
+      list.scrollTop = 0;
+    } else if (itemTop - pad < viewTop) {
+      list.scrollTop = Math.max(0, itemTop - pad);
+    } else if (itemBottom + pad > viewBottom) {
+      list.scrollTop = itemBottom + pad - list.clientHeight;
+    }
+  }, [open, selectedIdx, kbScrollTick, entries.length]);
+
+  const moveSelectionByKeyboard = (updater: (cur: number) => number) => {
+    if (entries.length === 0) return;
+    pendingKeyboardScrollRef.current = true;
+    setIsKeyboardNav(true);
+    setKbScrollTick((t) => t + 1);
+    setSelectedIdx((cur) => {
+      const next = Math.max(0, Math.min(entries.length - 1, updater(cur)));
+      return next;
+    });
+  };
 
   return (
     <div
@@ -189,10 +245,16 @@ export function CommandPalette() {
             onKeyDown={(e) => {
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
-                setSelectedIdx((i) => Math.min(entries.length - 1, i + 1));
+                moveSelectionByKeyboard((i) => i + 1);
               } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
-                setSelectedIdx((i) => Math.max(0, i - 1));
+                moveSelectionByKeyboard((i) => i - 1);
+              } else if (e.key === 'PageDown') {
+                e.preventDefault();
+                moveSelectionByKeyboard((i) => i + 8);
+              } else if (e.key === 'PageUp') {
+                e.preventDefault();
+                moveSelectionByKeyboard((i) => i - 8);
               } else if (e.key === 'Enter' && entries[selectedIdx]) {
                 e.preventDefault();
                 entries[selectedIdx]!.onSelect();
@@ -205,7 +267,7 @@ export function CommandPalette() {
           <span className="ctx-kbd">Esc</span>
         </div>
 
-        <div className="cmd-list">
+        <div ref={listRef} className={`cmd-list${isKeyboardNav ? ' kb-nav' : ''}`}>
           {entries.length === 0 ? (
             <div style={{ padding: '18px 12px', textAlign: 'center', fontSize: 13, color: 'var(--text-muted)' }}>
               没有找到匹配项
@@ -214,9 +276,21 @@ export function CommandPalette() {
             entries.map((entry, idx) => (
               <button
                 key={entry.id}
+                ref={(el) => {
+                  itemRefs.current[idx] = el;
+                }}
                 type="button"
                 className={`cmd-item${idx === selectedIdx ? ' selected' : ''}`}
-                onMouseEnter={() => setSelectedIdx(idx)}
+                onMouseMove={(e) => {
+                  const prev = lastPointerPosRef.current;
+                  if (prev && prev.x === e.clientX && prev.y === e.clientY) return;
+                  lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
+                  if (isKeyboardNav) setIsKeyboardNav(false);
+                  if (selectedIdx !== idx) {
+                    pendingKeyboardScrollRef.current = false;
+                    setSelectedIdx(idx);
+                  }
+                }}
                 onClick={entry.onSelect}
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, minWidth: 0 }}>

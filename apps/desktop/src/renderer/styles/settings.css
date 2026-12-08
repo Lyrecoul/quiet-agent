@@ -950,6 +950,7 @@
 }
 
 .cmd-list {
+  position: relative;
   padding: 8px;
   overflow-y: auto;
   display: flex;
@@ -977,7 +978,7 @@
   transition: background var(--duration-fast);
 }
 
-.cmd-item:hover,
+.cmd-list:not(.kb-nav) .cmd-item:hover,
 .cmd-item.selected {
   background: var(--bg-surface);
 }
