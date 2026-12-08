@@ -331,6 +331,7 @@ export class LocalWorkspaceToolExecutor {
             mode,
             supportsVision: ctx.documents.supportsVision,
             allowedDocIds: ctx.documents.allowedDocIds,
+            signal: ctx.signal,
           });
           return {
             isError: out.isError,

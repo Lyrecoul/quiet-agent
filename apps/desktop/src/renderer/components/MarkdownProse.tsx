@@ -715,7 +715,7 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
  * - Waterfall mode: buffers during generation, then cascades every top-level block at
  *   115ms intervals with diagonal 172° spotlight mask (`spotlightWaterfall` 660ms).
  */
-export function MarkdownProse({
+export const MarkdownProse = memo(function MarkdownProse({
   content,
   streaming = false,
   mode = 'stream',
@@ -825,4 +825,4 @@ export function MarkdownProse({
       })}
     </>
   );
-}
+});

@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { app, safeStorage } from 'electron';
 import {
@@ -69,6 +70,19 @@ function atomicWriteJson(filePath: string, data: unknown): void {
   renameSync(tmp, filePath);
 }
 
+/**
+ * Strips bulky inline base64 images from persisted `tool_result` items (e.g. on-demand rendered
+ * PDF pages that are already cached on disk under `documents/<docId>/pages/`).
+ * Prevents `workspace.json` from bloating to tens of megabytes and stalling IPC / serialization.
+ */
+function sanitizeItemForPersistence(item: ConversationItem): ConversationItem {
+  if (item.type === 'tool_result' && item.images && item.images.length > 0) {
+    const { images: _dropped, ...rest } = item;
+    return rest;
+  }
+  return item;
+}
+
 function readJsonSafe<T>(filePath: string, fallback: T): T {
   try {
     if (!existsSync(filePath)) return fallback;
@@ -117,6 +131,9 @@ export class LocalHarnessStorage {
   private modelsDev: ModelsDevSnapshot | null;
   private mcpServers: McpServerConfig[];
   private workspace: WorkspaceSnapshot;
+  private workspaceDirty = false;
+  private workspaceSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private workspaceWriteInFlight: Promise<void> | null = null;
 
   constructor() {
     this.dir = join(app.getPath('userData'), 'quiet-agent-data');
@@ -249,9 +266,102 @@ export class LocalHarnessStorage {
     // Automatically clear legacy v1 mock seed data (`sinan` / `conv-sinan-spec`) on upgrade
     if ((loadedWorkspace.schemaVersion ?? 1) < 2) {
       this.workspace = emptyWorkspace;
-      atomicWriteJson(this.workspacePath, this.workspace);
+      this.scheduleWorkspaceSave(0);
     } else {
+      // Strip any legacy persisted base64 images inside `tool_result` items so existing
+      // bloated `workspace.json` files are automatically slimmed down on startup.
+      let strippedLegacyImages = false;
+      for (const [convId, items] of Object.entries(loadedWorkspace.itemsByConv ?? {})) {
+        if (!Array.isArray(items)) continue;
+        let convChanged = false;
+        const cleaned = items.map((it) => {
+          const next = sanitizeItemForPersistence(it);
+          if (next !== it) convChanged = true;
+          return next;
+        });
+        if (convChanged) {
+          loadedWorkspace.itemsByConv[convId] = cleaned;
+          strippedLegacyImages = true;
+        }
+      }
       this.workspace = loadedWorkspace;
+      if (strippedLegacyImages) {
+        this.scheduleWorkspaceSave(50);
+      }
+    }
+  }
+
+  /**
+   * Schedules an asynchronous, serialized, compact JSON write of `workspace.json`
+   * so high-frequency streaming updates never block the Electron Main event loop.
+   */
+  private scheduleWorkspaceSave(delayMs = 450): void {
+    this.workspaceDirty = true;
+    if (delayMs <= 0) {
+      if (this.workspaceSaveTimer) {
+        clearTimeout(this.workspaceSaveTimer);
+        this.workspaceSaveTimer = null;
+      }
+      void this.flushWorkspaceAsync();
+      return;
+    }
+    if (!this.workspaceSaveTimer) {
+      this.workspaceSaveTimer = setTimeout(() => {
+        this.workspaceSaveTimer = null;
+        void this.flushWorkspaceAsync();
+      }, delayMs);
+    }
+  }
+
+  async flushWorkspaceAsync(): Promise<void> {
+    if (this.workspaceSaveTimer) {
+      clearTimeout(this.workspaceSaveTimer);
+      this.workspaceSaveTimer = null;
+    }
+    if (this.workspaceWriteInFlight) {
+      await this.workspaceWriteInFlight;
+      if (this.workspaceDirty) {
+        await this.flushWorkspaceAsync();
+      }
+      return;
+    }
+    if (!this.workspaceDirty) return;
+
+    const task = (async () => {
+      while (this.workspaceDirty) {
+        this.workspaceDirty = false;
+        const payload = JSON.stringify(this.workspace);
+        const tmp = `${this.workspacePath}.tmp`;
+        try {
+          await writeFile(tmp, payload, 'utf-8');
+          await rename(tmp, this.workspacePath);
+        } catch {
+          // Best-effort persistence; next mutation or quit flush will retry
+          this.workspaceDirty = true;
+          break;
+        }
+      }
+    })().finally(() => {
+      this.workspaceWriteInFlight = null;
+    });
+
+    this.workspaceWriteInFlight = task;
+    await task;
+  }
+
+  flushWorkspaceSync(): void {
+    if (this.workspaceSaveTimer) {
+      clearTimeout(this.workspaceSaveTimer);
+      this.workspaceSaveTimer = null;
+    }
+    if (!this.workspaceDirty) return;
+    this.workspaceDirty = false;
+    try {
+      const tmp = `${this.workspacePath}.sync.tmp`;
+      writeFileSync(tmp, JSON.stringify(this.workspace), 'utf-8');
+      renameSync(tmp, this.workspacePath);
+    } catch {
+      // Ignore shutdown I/O errors
     }
   }
 
@@ -688,7 +798,7 @@ export class LocalHarnessStorage {
       updatedAt: now,
     };
     this.workspace.projects.push(project);
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.scheduleWorkspaceSave(50);
     return project;
   }
 
@@ -710,7 +820,7 @@ export class LocalHarnessStorage {
       updatedAt: new Date().toISOString(),
     };
     this.workspace.projects[idx] = next;
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.scheduleWorkspaceSave(50);
     return next;
   }
 
@@ -723,7 +833,7 @@ export class LocalHarnessStorage {
     this.workspace.conversations = this.workspace.conversations.map((c) =>
       c.projectId === projectId ? { ...c, projectId: fallbackProjectId } : c
     );
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.scheduleWorkspaceSave(50);
   }
 
   listConversations(projectId?: string): Conversation[] {
@@ -750,7 +860,7 @@ export class LocalHarnessStorage {
       updatedAt: now,
     };
     this.workspace.conversations.unshift(conv);
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.scheduleWorkspaceSave(50);
     return conv;
   }
 
@@ -783,7 +893,7 @@ export class LocalHarnessStorage {
       updatedAt: options?.preserveUpdatedAt ? cur.updatedAt : new Date().toISOString(),
     };
     this.workspace.conversations[idx] = updated;
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.scheduleWorkspaceSave(50);
     return updated;
   }
 
@@ -791,7 +901,7 @@ export class LocalHarnessStorage {
     this.workspace.conversations = this.workspace.conversations.filter((c) => c.id !== conversationId);
     delete this.workspace.itemsByConv[conversationId];
     delete this.workspace.artifactsByConv[conversationId];
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.scheduleWorkspaceSave(50);
   }
 
   getConversationItems(conversationId: string): ConversationItem[] {
@@ -829,24 +939,25 @@ export class LocalHarnessStorage {
       }
     }
 
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.scheduleWorkspaceSave(50);
   }
 
   appendConversationItem(conversationId: string, item: ConversationItem): void {
+    const persistedItem = sanitizeItemForPersistence(item);
     const arr = this.workspace.itemsByConv[conversationId] ?? [];
-    const existingIdx = arr.findIndex((i) => i.id === item.id);
+    const existingIdx = arr.findIndex((i) => i.id === persistedItem.id);
     if (existingIdx >= 0) {
-      arr[existingIdx] = item;
+      arr[existingIdx] = persistedItem;
     } else {
-      arr.push(item);
+      arr.push(persistedItem);
     }
     this.workspace.itemsByConv[conversationId] = arr;
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.scheduleWorkspaceSave(500);
   }
 
   replaceConversationItems(conversationId: string, items: ConversationItem[]): void {
-    this.workspace.itemsByConv[conversationId] = [...items];
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.workspace.itemsByConv[conversationId] = items.map(sanitizeItemForPersistence);
+    this.scheduleWorkspaceSave(100);
   }
 
   listArtifacts(conversationId: string): ArtifactDoc[] {
@@ -859,7 +970,7 @@ export class LocalHarnessStorage {
     if (idx >= 0) arr[idx] = artifact;
     else arr.push(artifact);
     this.workspace.artifactsByConv[conversationId] = arr;
-    atomicWriteJson(this.workspacePath, this.workspace);
+    this.scheduleWorkspaceSave(100);
   }
 
   // ---- MCP Servers & Encrypted Secrets ----

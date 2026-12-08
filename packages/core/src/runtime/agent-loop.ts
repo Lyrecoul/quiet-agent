@@ -188,6 +188,61 @@ function computeSafeStreamFlushEnd(raw: string): { end: number; hitLeakedMarkup:
   return { end: raw.length, hitLeakedMarkup: false };
 }
 
+export const MAX_ACTIVE_TOOL_RESULT_IMAGES = 6;
+const DELTA_PERSIST_INTERVAL_MS = 800;
+
+/**
+ * Keeps at most `maxImages` most-recent multimodal images across `tool_result` items in outbound
+ * context so multi-step on-demand PDF reading loops never accumulate unbounded multi-megabyte
+ * base64 payloads on every subsequent LLM API request.
+ * All `outputText` and `user_message` attachments remain intact.
+ */
+export function pruneOldToolResultImages(
+  items: readonly ConversationItem[],
+  maxImages = MAX_ACTIVE_TOOL_RESULT_IMAGES
+): ConversationItem[] {
+  let totalToolImages = 0;
+  for (const item of items) {
+    if (item.type === 'tool_result' && item.images && item.images.length > 0) {
+      totalToolImages += item.images.length;
+    }
+  }
+  if (totalToolImages <= maxImages) {
+    return items as ConversationItem[];
+  }
+
+  let remaining = Math.max(0, maxImages);
+  const result = new Array<ConversationItem>(items.length);
+
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.type !== 'tool_result' || !item.images || item.images.length === 0) {
+      result[i] = item;
+      continue;
+    }
+    if (remaining >= item.images.length) {
+      remaining -= item.images.length;
+      result[i] = item;
+    } else if (remaining > 0) {
+      const kept = item.images.slice(-remaining);
+      remaining = 0;
+      result[i] = {
+        ...item,
+        images: kept,
+        outputText: `${item.outputText}\n[提示：本工具结果中较早的页面图像已自动释放以控制上下文开销，纯文本内容完整保留]`,
+      };
+    } else {
+      result[i] = {
+        ...item,
+        images: undefined,
+        outputText: `${item.outputText}\n[提示：较早步骤渲染的页面图像已自动释放以控制内存与带宽，纯文本内容完整保留；如需再次视觉核对，可重新调用 read_attachment_pages]`,
+      };
+    }
+  }
+
+  return result;
+}
+
 /**
  * Multi-turn Agent Runtime Loop:
  * Streams model output -> enforces 4-tier permission policy & persistent/session rules ->
@@ -234,15 +289,59 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   const sandboxCaps = params.sandboxCapabilities ?? detectSandboxCapabilities();
   const maxSteps = params.maxSteps ?? 24;
   const history: ConversationItem[] = [...params.initialHistory];
+  const historyIndexById = new Map<string, number>();
+  const rebuildHistoryIndex = () => {
+    historyIndexById.clear();
+    for (let i = 0; i < history.length; i++) {
+      historyIndexById.set(history[i]!.id, i);
+    }
+  };
+  rebuildHistoryIndex();
+
   let autoCompactionsThisRun = 0;
+  const dirtyItemIds = new Set<string>();
+  let lastDeltaPersistAt = 0;
+
+  const upsertHistory = (item: ConversationItem) => {
+    const idx = historyIndexById.get(item.id);
+    if (idx !== undefined) {
+      history[idx] = item;
+    } else {
+      historyIndexById.set(item.id, history.length);
+      history.push(item);
+    }
+  };
+
+  const flushDirtyItems = () => {
+    if (dirtyItemIds.size === 0) return;
+    if (onPersistItem) {
+      for (const id of dirtyItemIds) {
+        const idx = historyIndexById.get(id);
+        if (idx !== undefined) {
+          onPersistItem(history[idx]!);
+        }
+      }
+    }
+    dirtyItemIds.clear();
+    lastDeltaPersistAt = Date.now();
+  };
 
   const persist = (item: ConversationItem) => {
-    const idx = history.findIndex((i) => i.id === item.id);
-    if (idx >= 0) history[idx] = item;
-    else history.push(item);
+    upsertHistory(item);
+    dirtyItemIds.delete(item.id);
     onPersistItem?.(item);
   };
 
+  const persistDelta = (item: ConversationItem) => {
+    upsertHistory(item);
+    dirtyItemIds.add(item.id);
+    const now = Date.now();
+    if (now - lastDeltaPersistAt >= DELTA_PERSIST_INTERVAL_MS) {
+      flushDirtyItems();
+    }
+  };
+
+  try {
   for (let step = 0; step < maxSteps; step++) {
     const stepTurnId = step === 0 ? turnId : `${turnId}_s${step}`;
     const stepToolCalls = new Map<string, ToolCallItem>();
@@ -253,7 +352,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     // Auto-compact older history when approaching the active model's context window
     if (autoCompact && autoCompactionsThisRun < 2) {
       const preUsage = buildContextUsageSnapshot({
-        items: history,
+        items: pruneOldToolResultImages(history),
         modelContextWindow: model.contextWindowTokens,
         systemPrompt,
         tools,
@@ -278,6 +377,8 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           if (outcome.status === 'ok') {
             autoCompactionsThisRun++;
             history.splice(0, history.length, ...outcome.nextItems);
+            rebuildHistoryIndex();
+            dirtyItemIds.clear();
             onReplaceHistory?.([...history]);
             yield {
               type: 'context.compacted',
@@ -296,7 +397,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       }
     }
 
-    const effectiveItems = sliceEffectiveContextItems(history);
+    const effectiveItems = pruneOldToolResultImages(sliceEffectiveContextItems(history));
 
     for await (const ev of adapter.stream({
       runId,
@@ -317,6 +418,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       }
 
       if (ev.type === 'item.added') {
+        flushDirtyItems();
         stepItemsById.set(ev.item.id, ev.item);
         if (ev.item.type === 'tool_call') {
           stepToolCalls.set(ev.item.callId, ev.item);
@@ -331,8 +433,14 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         if (cur?.type === 'reasoning') {
           const updated = { ...cur, text: cur.text + ev.delta };
           stepItemsById.set(ev.itemId, updated);
-          persist(updated);
+          persistDelta(updated);
         }
+        yield ev;
+        continue;
+      }
+
+      if (ev.type === 'reasoning.completed') {
+        flushDirtyItems();
         yield ev;
         continue;
       }
@@ -342,7 +450,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         if (cur?.type === 'assistant_message') {
           const updated = { ...cur, text: cur.text + ev.delta };
           stepItemsById.set(ev.itemId, updated);
-          persist(updated);
+          persistDelta(updated);
         }
         yield ev;
         continue;
@@ -353,7 +461,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         if (tc) {
           const updated: ToolCallItem = { ...tc, argumentsJson: tc.argumentsJson + ev.delta };
           stepToolCalls.set(ev.callId, updated);
-          persist(updated);
+          persistDelta(updated);
         }
         yield ev;
         continue;
@@ -366,12 +474,14 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       }
 
       if (ev.type === 'run.completed') {
+        flushDirtyItems();
         emittedCompleted = true;
         // Delay emitting final run.completed until we know whether tool calls need another turn
         continue;
       }
 
       if (ev.type === 'run.error' || ev.type === 'run.cancelled') {
+        flushDirtyItems();
         yield ev;
         return;
       }
@@ -379,12 +489,14 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       yield ev;
     }
 
+    flushDirtyItems();
+
     if (!providerEmittedUsage) {
       yield {
         type: 'usage.updated',
         runId,
         usage: buildContextUsageSnapshot({
-          items: history,
+          items: pruneOldToolResultImages(history),
           modelContextWindow: model.contextWindowTokens,
           systemPrompt,
           tools,
@@ -795,7 +907,10 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     text: `[系统提示] 本轮已达到单轮工具调用步数上限（${maxSteps} 步），当前已禁止继续调用任何工具。请直接用清晰的 Markdown 向用户总结：1）已完成的工作与关键结果；2）尚未完成的部分与建议的下一步。不要输出任何工具调用指令或 DSML/XML 标签。`,
     attachmentIds: [],
   };
-  const wrapUpItems = [...sliceEffectiveContextItems(history), wrapUpDirective];
+  const wrapUpItems = [
+    ...pruneOldToolResultImages(sliceEffectiveContextItems(history)),
+    wrapUpDirective,
+  ];
 
   let wrapRawText = '';
   let wrapEmittedLen = 0;
@@ -827,6 +942,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       if (ev.item.type === 'tool_call') {
         continue;
       }
+      flushDirtyItems();
       wrapItemsById.set(ev.item.id, ev.item);
       if (ev.item.type === 'assistant_message') {
         wrapAssistantItemId = ev.item.id;
@@ -840,8 +956,13 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       if (cur?.type === 'reasoning') {
         const updated = { ...cur, text: cur.text + ev.delta };
         wrapItemsById.set(ev.itemId, updated);
-        persist(updated);
+        persistDelta(updated);
       }
+      yield ev;
+      continue;
+    }
+    if (ev.type === 'reasoning.completed') {
+      flushDirtyItems();
       yield ev;
       continue;
     }
@@ -863,13 +984,14 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         if (cur?.type === 'assistant_message') {
           const updated = { ...cur, text: cur.text + cleanDelta };
           wrapItemsById.set(ev.itemId, updated);
-          persist(updated);
+          persistDelta(updated);
         }
         yield { ...ev, delta: cleanDelta };
       }
       continue;
     }
     if (ev.type === 'run.error' || ev.type === 'run.cancelled') {
+      flushDirtyItems();
       yield ev;
       return;
     }
@@ -888,6 +1010,8 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     }
     yield { type: 'text.delta', runId, itemId: wrapAssistantItemId, delta: tailDelta };
   }
+
+  flushDirtyItems();
 
   // If the model still produced no usable summary (e.g. relay emitted only leaked DSML),
   // emit a clean human-readable wrap-up notice so the user never sees blank/broken output.
@@ -917,4 +1041,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   }
 
   yield { type: 'run.completed', runId, conversationId, finishReason: 'tool_limit' };
+  } finally {
+    flushDirtyItems();
+  }
 }

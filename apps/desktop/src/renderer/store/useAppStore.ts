@@ -2264,18 +2264,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     switch (ev.type) {
       case 'reasoning.delta':
         patchTurn((t) => {
-          const steps = t.traceSteps ? [...t.traceSteps] : [];
-          const existing = steps.find((st) => st.id === ev.itemId);
-          if (existing) {
-            existing.detail = (existing.detail ?? '') + ev.delta;
+          const prevSteps = t.traceSteps ?? [];
+          const existingIdx = prevSteps.findIndex((st) => st.id === ev.itemId);
+          let steps: typeof prevSteps;
+          if (existingIdx >= 0) {
+            const existing = prevSteps[existingIdx]!;
+            steps = prevSteps.slice();
+            steps[existingIdx] = {
+              ...existing,
+              detail: (existing.detail ?? '') + ev.delta,
+            };
           } else {
-            steps.push({
-              id: ev.itemId,
-              kind: 'reasoning',
-              label: '思考过程',
-              detail: ev.delta,
-              status: 'running',
-            });
+            steps = [
+              ...prevSteps,
+              {
+                id: ev.itemId,
+                kind: 'reasoning',
+                label: '思考过程',
+                detail: ev.delta,
+                status: 'running',
+              },
+            ];
           }
           return { ...t, traceRunning: true, traceOpen: true, traceSummary: '正在思考…', traceSteps: steps };
         });
@@ -2438,7 +2447,11 @@ export const useAppStore = create<AppState>((set, get) => ({
                         ? '正在联网搜索…'
                         : ev.toolName === 'scrape_web'
                           ? '正在抓取网页…'
-                          : ev.summaryLabel;
+                          : ev.toolName === 'read_attachment_pages'
+                            ? '正在阅读文档页面…'
+                            : ev.toolName === 'search_attachment_document'
+                              ? '正在检索文档内容…'
+                              : ev.summaryLabel;
         patchTurn((t) => ({
           ...t,
           traceRunning: true,

@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import type { RunEvent } from '@quiet-agent/core';
 import { useAppStore } from './store/useAppStore';
 import { SharedSvgDefs } from './components/icons/BrandAndProviderIcons';
 import { Sidebar } from './components/Sidebar';
@@ -86,10 +87,54 @@ export function App() {
     document.body.classList.toggle('sticky-prompt-mode', settings.stickyPromptMode);
   }, [settings.stickyPromptMode]);
 
-  // Wire Electron IPC streaming events when running inside Electron
+  // Wire Electron IPC streaming events when running inside Electron, coalescing
+  // high-frequency delta tokens per animation frame so rapid streaming never starves UI rendering.
   useEffect(() => {
     if (!window.quietAgent?.onRunEvent) return;
-    return window.quietAgent.onRunEvent(handleRunEvent);
+    let pendingDelta: Extract<RunEvent, { type: 'reasoning.delta' | 'text.delta' }> | null = null;
+    let rafId = 0;
+
+    const flushPending = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (pendingDelta) {
+        const ev = pendingDelta;
+        pendingDelta = null;
+        handleRunEvent(ev);
+      }
+    };
+
+    const unsubscribe = window.quietAgent.onRunEvent((ev) => {
+      if (ev.type === 'reasoning.delta' || ev.type === 'text.delta') {
+        if (
+          pendingDelta &&
+          pendingDelta.type === ev.type &&
+          pendingDelta.itemId === ev.itemId &&
+          pendingDelta.runId === ev.runId
+        ) {
+          pendingDelta = { ...pendingDelta, delta: pendingDelta.delta + ev.delta };
+        } else {
+          flushPending();
+          pendingDelta = ev;
+        }
+        if (!rafId) {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            flushPending();
+          });
+        }
+        return;
+      }
+      flushPending();
+      handleRunEvent(ev);
+    });
+
+    return () => {
+      flushPending();
+      unsubscribe();
+    };
   }, [handleRunEvent]);
 
   // Global keyboard shortcuts (⌘K command palette, ⌘. Zen mode, Esc dismiss)

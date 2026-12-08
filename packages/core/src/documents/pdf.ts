@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { access, mkdir, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { inflateSync } from 'node:zlib';
@@ -346,16 +347,53 @@ export async function parsePdfFile(pdfPath: string, buffer: Buffer): Promise<Par
 }
 
 /**
- * Renders specific 1-based PDF pages into JPEG Data URLs (144 DPI, max 1536px edge)
- * with on-disk caching under `cacheDir`.
+ * Groups sorted 1-based page numbers into contiguous inclusive `[start, end]` ranges
+ * so `pdftoppm` can parse the PDF document structure once per range instead of once per page.
+ */
+export function groupContiguousPages(sortedPages: readonly number[]): Array<[number, number]> {
+  if (sortedPages.length === 0) return [];
+  const ranges: Array<[number, number]> = [];
+  let start = sortedPages[0]!;
+  let prev = start;
+  for (let i = 1; i < sortedPages.length; i++) {
+    const cur = sortedPages[i]!;
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      ranges.push([start, prev]);
+      start = cur;
+      prev = cur;
+    }
+  }
+  ranges.push([start, prev]);
+  return ranges;
+}
+
+async function fileExistsAsync(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const inFlightRangeRenders = new Map<string, Promise<void>>();
+
+/**
+ * Renders specific 1-based PDF pages into JPEG Data URLs (max 1536px edge, quality 82)
+ * with on-disk caching under `cacheDir`, contiguous-range batching, async I/O, and abort support.
  */
 export async function renderPdfPagesToImages(params: {
   pdfPath: string;
   cacheDir: string;
   pageNumbers: number[];
   docName: string;
+  signal?: AbortSignal;
 }): Promise<RenderedPageImage[]> {
-  const { pdfPath, cacheDir, docName } = params;
+  const { pdfPath, cacheDir, docName, signal } = params;
+  if (signal?.aborted) return [];
+
   const uniquePages = Array.from(new Set(params.pageNumbers.filter((n) => Number.isInteger(n) && n >= 1))).sort(
     (a, b) => a - b
   );
@@ -364,82 +402,127 @@ export async function renderPdfPagesToImages(params: {
   const caps = await detectPdfToolCapabilities();
   if (!caps.pdftoppm && !caps.gs) return [];
 
-  mkdirSync(cacheDir, { recursive: true });
-  const results: RenderedPageImage[] = [];
+  await mkdir(cacheDir, { recursive: true });
 
+  // Identify which pages are missing from on-disk cache
+  const cacheChecks = await Promise.all(
+    uniquePages.map(async (pageNum) => ({
+      pageNum,
+      cached: await fileExistsAsync(join(cacheDir, `page-${pageNum}.jpg`)),
+    }))
+  );
+  const missingPages = cacheChecks.filter((c) => !c.cached).map((c) => c.pageNum);
+
+  if (missingPages.length > 0 && !signal?.aborted) {
+    const ranges = groupContiguousPages(missingPages);
+    for (const [startPage, endPage] of ranges) {
+      if (signal?.aborted) break;
+      const key = `${cacheDir}::${startPage}-${endPage}`;
+      let task = inFlightRangeRenders.get(key);
+      if (!task) {
+        task = (async () => {
+          if (caps.pdftoppm) {
+            const batchTag = `tmp-b${randomUUID().slice(0, 8)}`;
+            const prefix = join(cacheDir, batchTag);
+            try {
+              await execFileAsync(
+                'pdftoppm',
+                [
+                  '-jpeg',
+                  '-jpegopt',
+                  'quality=82',
+                  '-scale-to',
+                  '1536',
+                  '-f',
+                  String(startPage),
+                  '-l',
+                  String(endPage),
+                  pdfPath,
+                  prefix,
+                ],
+                { timeout: EXEC_TIMEOUT_MS, signal }
+              );
+              // pdftoppm outputs `<prefix>-<zeroPaddedPageNum>.jpg`
+              const entries = await readdir(cacheDir);
+              const matcher = new RegExp(`^${batchTag}-0*(\\d+)\\.jpg$`);
+              for (const entry of entries) {
+                const m = matcher.exec(entry);
+                if (!m) continue;
+                const renderedPage = Number(m[1]);
+                const src = join(cacheDir, entry);
+                const dst = join(cacheDir, `page-${renderedPage}.jpg`);
+                try {
+                  await rename(src, dst);
+                } catch {
+                  // Ignore concurrent rename race; remove stray temp file if dst already exists
+                  await unlink(src).catch(() => {});
+                }
+              }
+            } catch (err) {
+              // Clean up any partial temp files on error or abort
+              const entries = await readdir(cacheDir).catch(() => [] as string[]);
+              for (const entry of entries) {
+                if (entry.startsWith(`${batchTag}-`)) {
+                  await unlink(join(cacheDir, entry)).catch(() => {});
+                }
+              }
+              if (signal?.aborted) return;
+              throw err;
+            }
+          } else if (caps.gs) {
+            for (let pageNum = startPage; pageNum <= endPage; pageNum++) {
+              if (signal?.aborted) break;
+              const cachedJpg = join(cacheDir, `page-${pageNum}.jpg`);
+              const tmpJpg = join(cacheDir, `tmp-gs-${randomUUID().slice(0, 8)}-p${pageNum}.jpg`);
+              try {
+                await execFileAsync(
+                  'gs',
+                  [
+                    '-q',
+                    '-dNOPAUSE',
+                    '-dBATCH',
+                    '-sDEVICE=jpeg',
+                    '-dJPEGQ=82',
+                    '-r144',
+                    `-dFirstPage=${pageNum}`,
+                    `-dLastPage=${pageNum}`,
+                    `-sOutputFile=${tmpJpg}`,
+                    pdfPath,
+                  ],
+                  { timeout: EXEC_TIMEOUT_MS, signal }
+                );
+                await rename(tmpJpg, cachedJpg).catch(() => unlink(tmpJpg).catch(() => {}));
+              } catch (err) {
+                await unlink(tmpJpg).catch(() => {});
+                if (signal?.aborted) break;
+                throw err;
+              }
+            }
+          }
+        })().finally(() => {
+          inFlightRangeRenders.delete(key);
+        });
+        inFlightRangeRenders.set(key, task);
+      }
+      await task;
+    }
+  }
+
+  if (signal?.aborted) return [];
+
+  const results: RenderedPageImage[] = [];
   for (const pageNum of uniquePages) {
     const cachedJpg = join(cacheDir, `page-${pageNum}.jpg`);
-    if (!existsSync(cachedJpg)) {
-      if (caps.pdftoppm) {
-        const prefix = join(cacheDir, `tmp-p${pageNum}`);
-        await execFileAsync(
-          'pdftoppm',
-          [
-            '-jpeg',
-            '-jpegopt',
-            'quality=85',
-            '-r',
-            '144',
-            '-scale-to',
-            '1536',
-            '-f',
-            String(pageNum),
-            '-l',
-            String(pageNum),
-            pdfPath,
-            prefix,
-          ],
-          { timeout: EXEC_TIMEOUT_MS }
-        );
-        // pdftoppm outputs `<prefix>-<zeroPaddedPageNum>.jpg`
-        const generated = readdirSync(cacheDir).find(
-          (f) => f.startsWith(`tmp-p${pageNum}-`) && f.endsWith('.jpg')
-        );
-        if (generated) {
-          const buf = readFileSync(join(cacheDir, generated));
-          results.push({
-            pageNumber: pageNum,
-            mimeType: 'image/jpeg',
-            dataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`,
-            label: `${docName} 第 ${pageNum} 页`,
-          });
-          // Also save normalized cache file for future hits
-          try {
-            const { renameSync } = await import('node:fs');
-            renameSync(join(cacheDir, generated), cachedJpg);
-          } catch {
-            // ignore rename race
-          }
-          continue;
-        }
-      } else if (caps.gs) {
-        await execFileAsync(
-          'gs',
-          [
-            '-q',
-            '-dNOPAUSE',
-            '-dBATCH',
-            '-sDEVICE=jpeg',
-            '-dJPEGQ=85',
-            '-r144',
-            `-dFirstPage=${pageNum}`,
-            `-dLastPage=${pageNum}`,
-            `-sOutputFile=${cachedJpg}`,
-            pdfPath,
-          ],
-          { timeout: EXEC_TIMEOUT_MS }
-        );
-      }
-    }
-
-    if (existsSync(cachedJpg)) {
-      const buf = readFileSync(cachedJpg);
+    try {
+      const buf = await readFile(cachedJpg);
       results.push({
         pageNumber: pageNum,
         mimeType: 'image/jpeg',
         dataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`,
         label: `${docName} 第 ${pageNum} 页`,
       });
+    } catch {
+      // Skip missing page render
     }
   }
 

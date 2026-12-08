@@ -6,7 +6,7 @@ import { DEFAULT_MODEL_CATALOG, type ApprovalRule } from '../protocol/models.js'
 import type { RunEvent } from '../protocol/events.js';
 import type { ConversationItem } from '../protocol/items.js';
 import type { ProviderAdapter, ProviderStreamRequest } from '../providers/adapter.js';
-import { PendingApprovalRegistry, runAgentLoop } from './agent-loop.js';
+import { PendingApprovalRegistry, pruneOldToolResultImages, runAgentLoop } from './agent-loop.js';
 import { buildWebSearchTools } from '../search/providers.js';
 import { DEFAULT_BUILTIN_SEARCH_PROVIDERS, DEFAULT_SEARCH_COMMON_OPTIONS } from '../search/types.js';
 
@@ -530,5 +530,139 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
       .map((e) => e.delta)
       .join('');
     expect(finalText).toContain('Quiet Agent is a local-first desktop harness.');
+  });
+
+  it('prunes older tool_result images beyond active budget while keeping newest pages and full text', () => {
+    const mkImg = (page: number) => ({
+      mimeType: 'image/jpeg',
+      dataUrl: `data:image/jpeg;base64,PAGE_${page}`,
+      label: `doc.pdf 第 ${page} 页`,
+    });
+    const items: ConversationItem[] = [
+      {
+        id: 'u1',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: '2026-01-01T00:00:00Z',
+        type: 'user_message',
+        text: 'Read this PDF',
+        attachmentIds: [],
+      },
+      {
+        id: 'r1',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: '2026-01-01T00:00:01Z',
+        type: 'tool_result',
+        callId: 'c1',
+        toolName: 'read_attachment_pages',
+        outputText: 'Pages 1-3 text',
+        isError: false,
+        images: [mkImg(1), mkImg(2), mkImg(3)],
+      },
+      {
+        id: 'r2',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: '2026-01-01T00:00:02Z',
+        type: 'tool_result',
+        callId: 'c2',
+        toolName: 'read_attachment_pages',
+        outputText: 'Pages 4-6 text',
+        isError: false,
+        images: [mkImg(4), mkImg(5), mkImg(6)],
+      },
+      {
+        id: 'r3',
+        conversationId: 'c1',
+        turnId: 't1',
+        createdAt: '2026-01-01T00:00:03Z',
+        type: 'tool_result',
+        callId: 'c3',
+        toolName: 'read_attachment_pages',
+        outputText: 'Pages 7-9 text',
+        isError: false,
+        images: [mkImg(7), mkImg(8), mkImg(9)],
+      },
+    ];
+
+    const pruned = pruneOldToolResultImages(items, 6);
+    const r1 = pruned[1]!;
+    const r2 = pruned[2]!;
+    const r3 = pruned[3]!;
+    expect(r1.type === 'tool_result' && r1.images).toBeUndefined();
+    expect(r1.type === 'tool_result' && r1.outputText).toContain('Pages 1-3 text');
+    expect(r1.type === 'tool_result' && r1.outputText).toContain('自动释放');
+    expect(r2.type === 'tool_result' && r2.images?.length).toBe(3);
+    expect(r3.type === 'tool_result' && r3.images?.length).toBe(3);
+  });
+
+  it('throttles onPersistItem during rapid token deltas while persisting complete final text', async () => {
+    const burstAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req) {
+        yield {
+          type: 'run.started',
+          runId: req.runId,
+          conversationId: req.conversationId,
+          turnId: req.turnId,
+          modelId: req.model.id,
+          timestamp: new Date().toISOString(),
+        };
+        const msgId = `${req.turnId}_msg`;
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: msgId,
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: new Date().toISOString(),
+            type: 'assistant_message',
+            text: '',
+            status: 'streaming',
+            modelId: req.model.id,
+          },
+        };
+        for (let i = 0; i < 120; i++) {
+          yield { type: 'text.delta', runId: req.runId, itemId: msgId, delta: 'a' };
+        }
+        yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+      },
+    };
+
+    let persistCalls = 0;
+    let lastPersistedText = '';
+    for await (const _ev of runAgentLoop({
+      runId: 'run_burst',
+      conversationId: 'c_burst',
+      turnId: 't_burst',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: burstAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      approvalGate: new PendingApprovalRegistry(),
+      signal: new AbortController().signal,
+      onPersistItem: (item) => {
+        persistCalls++;
+        if (item.type === 'assistant_message') {
+          lastPersistedText = item.text;
+        }
+      },
+    })) {
+      // consume stream
+    }
+
+    // 120 rapid deltas must NOT trigger 120 separate persistence writes
+    expect(persistCalls).toBeLessThan(10);
+    // Final persisted text must still be 100% complete
+    expect(lastPersistedText).toBe('a'.repeat(120));
   });
 });

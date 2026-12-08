@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ommlToTextAndMathMl, parseDocxArchive, parsePptxArchive, parseXlsxArchive } from './ooxml.js';
-import { analyzePageTextComplexity, detectPdfToolCapabilities } from './pdf.js';
+import { analyzePageTextComplexity, detectPdfToolCapabilities, groupContiguousPages } from './pdf.js';
 import { LocalDocumentStore } from './service.js';
 import { DocumentValidationError, validateDocumentBuffer } from './validate.js';
 import { parseZipArchive } from './zip.js';
@@ -396,6 +396,44 @@ describe('LocalDocumentStore context budgeting, on-demand reading & PDF renderin
       expect(visionRes.isError).toBe(false);
       expect(visionRes.images?.length).toBe(3);
       expect(visionRes.images?.[0]?.dataUrl.startsWith('data:image/jpeg;base64,')).toBe(true);
+
+      // Second read of overlapping pages should hit on-disk cache cleanly
+      const cachedRes = await store.readPages({
+        docIdOrName: attachment.documentMeta!.docId,
+        startPage: 2,
+        endPage: 3,
+        mode: 'vision',
+        supportsVision: true,
+        allowedDocIds: [attachment.documentMeta!.docId],
+      });
+      expect(cachedRes.isError).toBe(false);
+      expect(cachedRes.images?.length).toBe(2);
+
+      // Aborted signal short-circuits rendering cleanly without throwing
+      const aborted = new AbortController();
+      aborted.abort();
+      const abortedRes = await store.readPages({
+        docIdOrName: attachment.documentMeta!.docId,
+        startPage: 1,
+        endPage: 2,
+        mode: 'vision',
+        supportsVision: true,
+        allowedDocIds: [attachment.documentMeta!.docId],
+        signal: aborted.signal,
+      });
+      expect(abortedRes.isError).toBe(false);
+      expect(abortedRes.images).toBeUndefined();
     }
+  });
+
+  it('groups contiguous page numbers into minimal batch ranges for pdftoppm', () => {
+    expect(groupContiguousPages([])).toEqual([]);
+    expect(groupContiguousPages([4])).toEqual([[4, 4]]);
+    expect(groupContiguousPages([1, 2, 3])).toEqual([[1, 3]]);
+    expect(groupContiguousPages([1, 2, 5, 7, 8, 9])).toEqual([
+      [1, 2],
+      [5, 5],
+      [7, 9],
+    ]);
   });
 });

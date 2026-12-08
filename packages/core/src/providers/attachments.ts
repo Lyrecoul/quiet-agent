@@ -13,13 +13,21 @@ export interface OutboundAttachmentImage {
   label?: string;
 }
 
+const IMAGE_MIME_RE = /^image\/[a-z0-9.+-]+$/;
+
 export function parseImageDataUrl(dataUrl: string): ParsedImageDataUrl | null {
-  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl.trim());
-  if (!match) return null;
-  return {
-    mimeType: match[1]!.toLowerCase(),
-    base64: match[2]!.replace(/\s+/g, ''),
-  };
+  const trimmed = dataUrl.trim();
+  if (!trimmed.startsWith('data:')) return null;
+  const marker = ';base64,';
+  const markerIdx = trimmed.indexOf(marker);
+  if (markerIdx === -1) return null;
+  const mimeType = trimmed.slice(5, markerIdx).toLowerCase();
+  if (!IMAGE_MIME_RE.test(mimeType)) return null;
+  const rawBase64 = trimmed.slice(markerIdx + marker.length);
+  if (!rawBase64) return null;
+  const base64 = /\s/.test(rawBase64) ? rawBase64.replace(/\s+/g, '') : rawBase64;
+  if (!base64) return null;
+  return { mimeType, base64 };
 }
 
 function formatByteSize(bytes: number): string {

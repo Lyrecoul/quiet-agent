@@ -1308,6 +1308,7 @@ function registerIpcHandlers(): void {
         }
       } finally {
         activeRuns.delete(runId);
+        void storage.flushWorkspaceAsync();
       }
     })();
 
@@ -1363,6 +1364,9 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  if (storage) {
+    storage.flushWorkspaceSync();
+  }
   if (mcpManager) {
     void mcpManager.disconnectAll();
   }

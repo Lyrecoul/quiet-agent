@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { estimateTextTokens } from '../context/compaction.js';
@@ -74,6 +75,7 @@ export interface ReadPagesRequest {
   mode?: 'auto' | 'text' | 'vision';
   supportsVision: boolean;
   allowedDocIds?: readonly string[];
+  signal?: AbortSignal;
 }
 
 export interface ReadPagesOutcome {
@@ -102,10 +104,21 @@ const MIME_BY_FORMAT: Record<DocumentFormat, string> = {
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 };
 
-function atomicWriteJson(filePath: string, value: unknown): void {
-  const tmp = `${filePath}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value), 'utf-8');
-  renameSync(tmp, filePath);
+const MAX_CACHED_INDEXES = 16;
+
+async function atomicWriteJsonAsync(filePath: string, value: unknown): Promise<void> {
+  const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
+  await writeFile(tmp, JSON.stringify(value), 'utf-8');
+  await rename(tmp, filePath);
+}
+
+async function fileExistsAsync(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 let cachedSofficeBin: string | null | undefined;
@@ -134,6 +147,7 @@ export class LocalDocumentStore {
   private readonly rootDir: string;
   private readonly htmlRenderer?: HtmlToImageRenderer;
   private readonly nameToDocId = new Map<string, string>();
+  private readonly indexCache = new Map<string, PersistedDocumentIndex>();
 
   constructor(rootDir: string, options?: { htmlRenderer?: HtmlToImageRenderer }) {
     this.rootDir = rootDir;
@@ -146,11 +160,51 @@ export class LocalDocumentStore {
     return join(this.rootDir, safeId);
   }
 
+  private cacheIndex(docId: string, index: PersistedDocumentIndex): void {
+    if (this.indexCache.has(docId)) {
+      this.indexCache.delete(docId);
+    } else if (this.indexCache.size >= MAX_CACHED_INDEXES) {
+      const oldestKey = this.indexCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.indexCache.delete(oldestKey);
+      }
+    }
+    this.indexCache.set(docId, index);
+    this.nameToDocId.set(index.fileName.toLowerCase(), docId);
+  }
+
+  private getCachedIndex(docId: string): PersistedDocumentIndex | undefined {
+    const hit = this.indexCache.get(docId);
+    if (!hit) return undefined;
+    // Refresh LRU order
+    this.indexCache.delete(docId);
+    this.indexCache.set(docId, hit);
+    return hit;
+  }
+
   private loadIndex(docId: string): PersistedDocumentIndex | null {
+    const cached = this.getCachedIndex(docId);
+    if (cached) return cached;
     const indexPath = join(this.getDocDir(docId), 'index.json');
     if (!existsSync(indexPath)) return null;
     try {
-      return JSON.parse(readFileSync(indexPath, 'utf-8')) as PersistedDocumentIndex;
+      const parsed = JSON.parse(readFileSync(indexPath, 'utf-8')) as PersistedDocumentIndex;
+      this.cacheIndex(docId, parsed);
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private async loadIndexAsync(docId: string): Promise<PersistedDocumentIndex | null> {
+    const cached = this.getCachedIndex(docId);
+    if (cached) return cached;
+    const indexPath = join(this.getDocDir(docId), 'index.json');
+    try {
+      const raw = await readFile(indexPath, 'utf-8');
+      const parsed = JSON.parse(raw) as PersistedDocumentIndex;
+      this.cacheIndex(docId, parsed);
+      return parsed;
     } catch {
       return null;
     }
@@ -165,33 +219,69 @@ export class LocalDocumentStore {
       return { error: '请提供有效的 doc_id 或文档文件名。' };
     }
 
-    const candidates: string[] = [];
     if (allowedDocIds && allowedDocIds.length > 0) {
       // Exact docId match inside allowed list
       if (allowedDocIds.includes(raw)) {
-        candidates.push(raw);
-      } else {
-        // Match by fileName or suffix among conversation's attached documents
-        for (const id of allowedDocIds) {
-          const idx = this.loadIndex(id);
-          if (!idx) continue;
-          if (idx.fileName === raw || idx.fileName.toLowerCase() === raw.toLowerCase()) {
-            candidates.push(id);
-            break;
-          }
+        const index = this.loadIndex(raw);
+        if (!index) {
+          return { error: `本地文档缓存中未找到文档「${raw}」，请重新上传该文件。` };
+        }
+        return { index };
+      }
+      // Match by fileName among conversation's attached documents
+      const lowerRaw = raw.toLowerCase();
+      for (const id of allowedDocIds) {
+        const idx = this.loadIndex(id);
+        if (!idx) continue;
+        if (idx.fileName === raw || idx.fileName.toLowerCase() === lowerRaw) {
+          return { index: idx };
         }
       }
-      if (candidates.length === 0) {
-        return {
-          error: `当前会话未找到文档「${raw}」。可用文档 ID：${allowedDocIds.join(', ')}`,
-        };
-      }
-    } else {
-      const mapped = this.nameToDocId.get(raw.toLowerCase());
-      candidates.push(mapped ?? raw);
+      return {
+        error: `当前会话未找到文档「${raw}」。可用文档 ID：${allowedDocIds.join(', ')}`,
+      };
     }
 
-    const index = this.loadIndex(candidates[0]!);
+    const mapped = this.nameToDocId.get(raw.toLowerCase());
+    const index = this.loadIndex(mapped ?? raw);
+    if (!index) {
+      return { error: `本地文档缓存中未找到文档「${raw}」，请重新上传该文件。` };
+    }
+    return { index };
+  }
+
+  private async resolveDocumentAsync(
+    docIdOrName: string,
+    allowedDocIds?: readonly string[]
+  ): Promise<{ index?: PersistedDocumentIndex; error?: string }> {
+    const raw = docIdOrName.trim();
+    if (!raw) {
+      return { error: '请提供有效的 doc_id 或文档文件名。' };
+    }
+
+    if (allowedDocIds && allowedDocIds.length > 0) {
+      if (allowedDocIds.includes(raw)) {
+        const index = await this.loadIndexAsync(raw);
+        if (!index) {
+          return { error: `本地文档缓存中未找到文档「${raw}」，请重新上传该文件。` };
+        }
+        return { index };
+      }
+      const lowerRaw = raw.toLowerCase();
+      for (const id of allowedDocIds) {
+        const idx = await this.loadIndexAsync(id);
+        if (!idx) continue;
+        if (idx.fileName === raw || idx.fileName.toLowerCase() === lowerRaw) {
+          return { index: idx };
+        }
+      }
+      return {
+        error: `当前会话未找到文档「${raw}」。可用文档 ID：${allowedDocIds.join(', ')}`,
+      };
+    }
+
+    const mapped = this.nameToDocId.get(raw.toLowerCase());
+    const index = await this.loadIndexAsync(mapped ?? raw);
     if (!index) {
       return { error: `本地文档缓存中未找到文档「${raw}」，请重新上传该文件。` };
     }
@@ -206,11 +296,11 @@ export class LocalDocumentStore {
     const validated = validateDocumentBuffer(opts.bytes, opts.fileName, opts.mimeType);
     const docId = `doc_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
     const docDir = this.getDocDir(docId);
-    mkdirSync(docDir, { recursive: true });
+    await mkdir(docDir, { recursive: true });
 
     const originalFile = `source.${validated.format}`;
     const originalPath = join(docDir, originalFile);
-    writeFileSync(originalPath, validated.buffer);
+    await writeFile(originalPath, validated.buffer);
 
     let parsed: ParsedDocumentResult;
     if (validated.format === 'pdf') {
@@ -251,8 +341,8 @@ export class LocalDocumentStore {
       pages: parsed.pages,
     };
 
-    atomicWriteJson(join(docDir, 'index.json'), index);
-    this.nameToDocId.set(opts.fileName.toLowerCase(), docId);
+    await atomicWriteJsonAsync(join(docDir, 'index.json'), index);
+    this.cacheIndex(docId, index);
 
     const complexPages = parsed.pages.filter((p) => p.hasComplexLayout).map((p) => p.pageNumber);
     const complexitySummary = Array.from(
@@ -303,14 +393,16 @@ export class LocalDocumentStore {
       }
     }
 
-    const compactPages: DocumentPageSummary[] = parsed.pages.map((p) => ({
-      pageNumber: p.pageNumber,
-      title: p.title,
-      charCount: p.charCount,
-      hasComplexLayout: p.hasComplexLayout,
-      complexityReasons: p.complexityReasons,
-      preview: p.preview,
-    }));
+    const compactPages: DocumentPageSummary[] = parsed.pages
+      .slice(0, INDEX_SUMMARY_MAX_PAGES)
+      .map((p) => ({
+        pageNumber: p.pageNumber,
+        title: p.title,
+        charCount: p.charCount,
+        hasComplexLayout: p.hasComplexLayout,
+        complexityReasons: p.complexityReasons,
+        preview: p.preview,
+      }));
 
     const documentMeta: DocumentAttachmentMeta = {
       docId,
@@ -407,26 +499,29 @@ export class LocalDocumentStore {
     return lines.join('\n');
   }
 
-  private async ensureOfficeConvertedPdf(index: PersistedDocumentIndex): Promise<string | null> {
+  private async ensureOfficeConvertedPdf(
+    index: PersistedDocumentIndex,
+    signal?: AbortSignal
+  ): Promise<string | null> {
     const docDir = this.getDocDir(index.docId);
     if (index.convertedPdfFile) {
       const p = join(docDir, index.convertedPdfFile);
-      if (existsSync(p)) return p;
+      if (await fileExistsAsync(p)) return p;
     }
     const soffice = await findSofficeBinary();
-    if (!soffice) return null;
+    if (!soffice || signal?.aborted) return null;
 
     const srcPath = join(docDir, index.originalFile);
     try {
       await execFileAsync(
         soffice,
         ['--headless', '--convert-to', 'pdf', '--outdir', docDir, srcPath],
-        { timeout: 45_000 }
+        { timeout: 45_000, signal }
       );
       const expected = join(docDir, 'source.pdf');
-      if (existsSync(expected)) {
+      if (await fileExistsAsync(expected)) {
         index.convertedPdfFile = 'source.pdf';
-        atomicWriteJson(join(docDir, 'index.json'), index);
+        await atomicWriteJsonAsync(join(docDir, 'index.json'), index);
         return expected;
       }
     } catch {
@@ -437,8 +532,10 @@ export class LocalDocumentStore {
 
   private async renderPagesInternal(
     index: PersistedDocumentIndex,
-    pageNumbers: number[]
+    pageNumbers: number[],
+    signal?: AbortSignal
   ): Promise<RenderedPageImage[]> {
+    if (signal?.aborted) return [];
     const docDir = this.getDocDir(index.docId);
     const cacheDir = join(docDir, 'pages');
     const validPages = pageNumbers.filter((n) => n >= 1 && n <= index.pageCount);
@@ -451,34 +548,39 @@ export class LocalDocumentStore {
         cacheDir,
         pageNumbers: validPages,
         docName: index.fileName,
+        signal,
       });
     }
 
     // 2. Office documents: prefer LibreOffice -> PDF -> Poppler if installed
     if (index.format === 'docx' || index.format === 'pptx') {
-      const convertedPdf = await this.ensureOfficeConvertedPdf(index);
-      if (convertedPdf) {
+      const convertedPdf = await this.ensureOfficeConvertedPdf(index, signal);
+      if (convertedPdf && !signal?.aborted) {
         const rendered = await renderPdfPagesToImages({
           pdfPath: convertedPdf,
           cacheDir,
           pageNumbers: validPages,
           docName: index.fileName,
+          signal,
         });
         if (rendered.length > 0) return rendered;
       }
     }
 
+    if (signal?.aborted) return [];
+
     // 3. Electron offscreen HTML-to-image renderer (renders MathML formulas, tables & embedded figures!)
     const results: RenderedPageImage[] = [];
     if (this.htmlRenderer) {
-      mkdirSync(cacheDir, { recursive: true });
+      await mkdir(cacheDir, { recursive: true });
       for (const pageNum of validPages) {
+        if (signal?.aborted) break;
         const page = index.pages[pageNum - 1];
         if (!page?.renderHtml) continue;
         const cacheFile = join(cacheDir, `html-page-${pageNum}.json`);
-        if (existsSync(cacheFile)) {
+        if (await fileExistsAsync(cacheFile)) {
           try {
-            const cached = JSON.parse(readFileSync(cacheFile, 'utf-8')) as RenderedPageImage;
+            const cached = JSON.parse(await readFile(cacheFile, 'utf-8')) as RenderedPageImage;
             if (cached.dataUrl) {
               results.push(cached);
               continue;
@@ -496,7 +598,7 @@ export class LocalDocumentStore {
               dataUrl: shot.dataUrl,
               label: `${index.fileName} 第 ${pageNum} 页`,
             };
-            atomicWriteJson(cacheFile, entry);
+            await atomicWriteJsonAsync(cacheFile, entry);
             results.push(entry);
           }
         } catch {
@@ -529,7 +631,7 @@ export class LocalDocumentStore {
    * Executes on-demand paged reading (`read_attachment_pages`) with strict context-budget caps.
    */
   async readPages(req: ReadPagesRequest): Promise<ReadPagesOutcome> {
-    const resolved = this.resolveDocument(req.docIdOrName, req.allowedDocIds);
+    const resolved = await this.resolveDocumentAsync(req.docIdOrName, req.allowedDocIds);
     if (!resolved.index) {
       return {
         outputText: resolved.error ?? '未找到目标文档',
@@ -582,7 +684,7 @@ export class LocalDocumentStore {
       } else if (!index.canRenderPageImages) {
         visionNote = `\n[提示] 第 ${pagesToRender.join('、')} 页包含复杂排版，但当前环境缺少页面图像渲染器，已返回纯文本提取结果。`;
       } else {
-        renderedImages = await this.renderPagesInternal(index, pagesToRender);
+        renderedImages = await this.renderPagesInternal(index, pagesToRender, req.signal);
         if (renderedImages.length > 0) {
           visionNote = `\n[视觉渲染] 已将第 ${renderedImages.map((i) => i.pageNumber).join('、')} 页渲染为图像随本工具结果一并附带，请结合图像与文本准确识别其中的公式、图表或版面细节。`;
         }

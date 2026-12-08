@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   ChevronDown,
@@ -213,6 +213,246 @@ function describeTraceStep(step: TraceStepItem): {
       return { isReasoning: false, icon: Terminal, verb: step.label, target: undefined, targetAsPill: false, exitNote };
   }
 }
+
+const TraceStepRow = memo(function TraceStepRow({
+  step,
+  isExpanded,
+  onToggle,
+  onOpenArtifact,
+  onRequestOpenExternalLink,
+}: {
+  step: TraceStepItem;
+  isExpanded: boolean;
+  onToggle: (stepId: string) => void;
+  onOpenArtifact: (artifactId: string) => void;
+  onRequestOpenExternalLink: (url: string, label?: string) => void;
+}) {
+  // Keep heavy detail DOM (<pre> tool outputs up to 8KB+, reasoning traces, web cards)
+  // unmounted while collapsed so multi-step PDF reading never bloats layout or paint cost.
+  const [renderBody, setRenderBody] = useState(isExpanded);
+  useEffect(() => {
+    if (isExpanded) {
+      setRenderBody(true);
+      return;
+    }
+    if (!renderBody) return;
+    const timer = setTimeout(() => setRenderBody(false), 260);
+    return () => clearTimeout(timer);
+  }, [isExpanded, renderBody]);
+
+  const desc = describeTraceStep(step);
+  const StepIcon = desc.icon;
+  const hasDetails = Boolean(
+    step.detail ||
+      step.fullCommand ||
+      (step.filePills && step.filePills.length > 0)
+  );
+  const isRunningStep = step.status === 'running';
+
+  return (
+    <div
+      className={`trace-step${isExpanded ? ' is-expanded' : ''}${
+        step.status === 'error' ? ' is-error' : ''
+      }`}
+    >
+      <button
+        type="button"
+        className={`trace-step-row${hasDetails ? ' clickable' : ''}`}
+        aria-expanded={hasDetails ? isExpanded : undefined}
+        disabled={!hasDetails}
+        onClick={() => {
+          if (hasDetails) onToggle(step.id);
+        }}
+      >
+        <StepIcon
+          size={13}
+          strokeWidth={1.6}
+          className={`trace-step-icon${step.status === 'error' ? ' error' : ''}`}
+        />
+        <span className={`trace-step-verb${isRunningStep ? ' shimmer' : ''}`}>
+          {desc.verb}
+        </span>
+        {desc.target &&
+          (desc.targetAsPill ? (
+            <span className="trace-target-pill mono truncate" title={desc.target}>
+              {desc.target}
+            </span>
+          ) : (
+            <span
+              className="trace-target-cmd mono truncate"
+              title={step.fullCommand ?? desc.target}
+            >
+              {desc.target}
+            </span>
+          ))}
+        {step.sandboxed && (
+          <span
+            className="trace-shield-ico"
+            title={`运行于 ${step.sandboxBackend ?? 'OS'} 隔离沙盒`}
+          >
+            <Shield size={11.5} strokeWidth={1.7} />
+          </span>
+        )}
+        {desc.exitNote && <span className="trace-exit-note">· {desc.exitNote}</span>}
+        {!desc.isReasoning && step.durationLabel && !isRunningStep && (
+          <span className="trace-step-dur mono">{step.durationLabel}</span>
+        )}
+        {hasDetails && (
+          <ChevronRight
+            size={12.5}
+            strokeWidth={1.6}
+            className={`trace-step-chevron${isExpanded ? ' open' : ''}`}
+          />
+        )}
+      </button>
+
+      {hasDetails && (
+        <div className="trace-step-body-shell" aria-hidden={!isExpanded}>
+          <div className="trace-step-body-inner">
+            {renderBody && (
+              <div className="trace-step-body-pad">
+                {desc.isReasoning ? (
+                  <div className="trace-reasoning-card">{step.detail}</div>
+                ) : (
+                  <div className="trace-tool-card">
+                    {step.fullCommand && (
+                      <div className="trace-tool-cmd-bar">
+                        <span className="trace-cmd-prompt mono">$</span>
+                        <HighlightedCode
+                          code={step.fullCommand}
+                          language="bash"
+                          className="trace-cmd-code"
+                        />
+                      </div>
+                    )}
+                    {step.detail &&
+                      (() => {
+                        const webPreview =
+                          step.status !== 'error'
+                            ? parseWebToolDetail(step.toolName, step.detail)
+                            : null;
+                        if (webPreview?.kind === 'search') {
+                          return (
+                            <div className="trace-web-preview">
+                              {webPreview.answer && (
+                                <div className="trace-web-answer">{webPreview.answer}</div>
+                              )}
+                              {webPreview.items.length > 0 && (
+                                <div className="trace-web-items">
+                                  {webPreview.items.map((item, idx) => (
+                                    <div key={`${item.url}-${idx}`} className="trace-web-item">
+                                      <div className="trace-web-item-head">
+                                        {item.url ? (
+                                          <button
+                                            type="button"
+                                            className="trace-web-item-title"
+                                            onClick={() =>
+                                              onRequestOpenExternalLink(item.url, item.title)
+                                            }
+                                          >
+                                            <span className="trace-web-item-idx mono">
+                                              {item.index ?? idx + 1}.
+                                            </span>
+                                            <span className="truncate">{item.title}</span>
+                                            <ExternalLink
+                                              size={11}
+                                              strokeWidth={1.6}
+                                              style={{ flexShrink: 0 }}
+                                            />
+                                          </button>
+                                        ) : (
+                                          <span className="trace-web-item-title">
+                                            <span className="trace-web-item-idx mono">
+                                              {item.index ?? idx + 1}.
+                                            </span>
+                                            <span className="truncate">{item.title}</span>
+                                          </span>
+                                        )}
+                                        <span className="trace-web-item-meta mono">
+                                          {item.url ? formatUrlHost(item.url) : ''}
+                                          {item.publishedDate
+                                            ? ` · ${item.publishedDate.slice(0, 10)}`
+                                            : ''}
+                                        </span>
+                                      </div>
+                                      {item.text && (
+                                        <div className="trace-web-item-snippet">{item.text}</div>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+                        if (webPreview?.kind === 'scrape') {
+                          return (
+                            <div className="trace-web-preview">
+                              {webPreview.urls.map((u, idx) => (
+                                <div key={`${u.url}-${idx}`} className="trace-web-scrape-block">
+                                  <div className="trace-web-item-head">
+                                    <button
+                                      type="button"
+                                      className="trace-web-item-title"
+                                      onClick={() =>
+                                        onRequestOpenExternalLink(u.url, u.metadata?.title || u.url)
+                                      }
+                                    >
+                                      <span className="truncate">
+                                        {u.metadata?.title || u.url}
+                                      </span>
+                                      <ExternalLink
+                                        size={11}
+                                        strokeWidth={1.6}
+                                        style={{ flexShrink: 0 }}
+                                      />
+                                    </button>
+                                    <span className="trace-web-item-meta mono">
+                                      {formatUrlHost(u.url)}
+                                    </span>
+                                  </div>
+                                  {u.content && (
+                                    <pre className="trace-web-scrape-content">{u.content}</pre>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        }
+                        return (
+                          <pre
+                            className={`trace-tool-output mono${
+                              step.status === 'error' ? ' error' : ''
+                            }`}
+                          >
+                            {step.detail}
+                          </pre>
+                        );
+                      })()}
+                    {step.filePills && step.filePills.length > 0 && (
+                      <div className="trace-tool-artifacts">
+                        {step.filePills.map((pill) => (
+                          <button
+                            key={pill.artifactId}
+                            type="button"
+                            className="file-pill"
+                            onClick={() => onOpenArtifact(pill.artifactId)}
+                          >
+                            {pill.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
 
 const CHAT_QUICK_PROMPTS = [
   {
@@ -516,21 +756,25 @@ export function ConversationStage() {
     const el = stageScrollRef.current;
     if (!el) return;
 
-    const tick = () => {
-      followWorkingTail(false);
-      updateScrollDownCue();
+    let rafId = 0;
+    const scheduleTick = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        followWorkingTail(false);
+        updateScrollDownCue();
+      });
     };
 
-    const rafId = requestAnimationFrame(tick);
+    scheduleTick();
     const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
     if (!lastTurnEl || typeof ResizeObserver === 'undefined') {
-      return () => cancelAnimationFrame(rafId);
+      return () => {
+        if (rafId) cancelAnimationFrame(rafId);
+      };
     }
 
-    const ro = new ResizeObserver(() => {
-      followWorkingTail(false);
-      updateScrollDownCue();
-    });
+    const ro = new ResizeObserver(scheduleTick);
     ro.observe(lastTurnEl);
     const traceInner = lastTurnEl.querySelector<HTMLElement>('.trace-timeline');
     const approvalStack = lastTurnEl.querySelector<HTMLElement>('.approval-stack');
@@ -538,7 +782,7 @@ export function ConversationStage() {
     if (approvalStack) ro.observe(approvalStack);
 
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
     };
   }, [isWorkingPhase, traceCount, approvalSig, followWorkingTail, updateScrollDownCue]);
@@ -609,6 +853,13 @@ export function ConversationStage() {
 
   const handleClosePreview = useCallback(() => {
     setPreviewAttachment(null);
+  }, []);
+
+  const handleToggleTraceStep = useCallback((stepId: string) => {
+    setExpandedTraceSteps((prev) => ({
+      ...prev,
+      [stepId]: !prev[stepId],
+    }));
   }, []);
 
   useEffect(() => {
@@ -911,246 +1162,16 @@ export function ConversationStage() {
                     <div className="trace-timeline-shell">
                       <div className="trace-timeline-inner">
                         <div className="trace-timeline">
-                          {(turn.traceSteps ?? []).map((step) => {
-                            const desc = describeTraceStep(step);
-                            const StepIcon = desc.icon;
-                            const hasDetails = Boolean(
-                              step.detail ||
-                                step.fullCommand ||
-                                (step.filePills && step.filePills.length > 0)
-                            );
-                            const isExpanded = Boolean(expandedTraceSteps[step.id]);
-                            const isRunningStep = step.status === 'running';
-                            return (
-                              <div
-                                key={step.id}
-                                className={`trace-step${isExpanded ? ' is-expanded' : ''}${
-                                  step.status === 'error' ? ' is-error' : ''
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  className={`trace-step-row${hasDetails ? ' clickable' : ''}`}
-                                  aria-expanded={hasDetails ? isExpanded : undefined}
-                                  disabled={!hasDetails}
-                                  onClick={() => {
-                                    if (!hasDetails) return;
-                                    setExpandedTraceSteps((prev) => ({
-                                      ...prev,
-                                      [step.id]: !prev[step.id],
-                                    }));
-                                  }}
-                                >
-                                  <StepIcon
-                                    size={13}
-                                    strokeWidth={1.6}
-                                    className={`trace-step-icon${step.status === 'error' ? ' error' : ''}`}
-                                  />
-                                  <span className={`trace-step-verb${isRunningStep ? ' shimmer' : ''}`}>
-                                    {desc.verb}
-                                  </span>
-                                  {desc.target && (
-                                    desc.targetAsPill ? (
-                                      <span className="trace-target-pill mono truncate" title={desc.target}>
-                                        {desc.target}
-                                      </span>
-                                    ) : (
-                                      <span className="trace-target-cmd mono truncate" title={step.fullCommand ?? desc.target}>
-                                        {desc.target}
-                                      </span>
-                                    )
-                                  )}
-                                  {step.sandboxed && (
-                                    <span
-                                      className="trace-shield-ico"
-                                      title={`运行于 ${step.sandboxBackend ?? 'OS'} 隔离沙盒`}
-                                    >
-                                      <Shield size={11.5} strokeWidth={1.7} />
-                                    </span>
-                                  )}
-                                  {desc.exitNote && (
-                                    <span className="trace-exit-note">· {desc.exitNote}</span>
-                                  )}
-                                  {!desc.isReasoning && step.durationLabel && !isRunningStep && (
-                                    <span className="trace-step-dur mono">{step.durationLabel}</span>
-                                  )}
-                                  {hasDetails && (
-                                    <ChevronRight
-                                      size={12.5}
-                                      strokeWidth={1.6}
-                                      className={`trace-step-chevron${isExpanded ? ' open' : ''}`}
-                                    />
-                                  )}
-                                </button>
-
-                                {hasDetails && (
-                                  <div className="trace-step-body-shell" aria-hidden={!isExpanded}>
-                                    <div className="trace-step-body-inner">
-                                      <div className="trace-step-body-pad">
-                                        {desc.isReasoning ? (
-                                          <div className="trace-reasoning-card">
-                                            {step.detail}
-                                          </div>
-                                        ) : (
-                                          <div className="trace-tool-card">
-                                            {step.fullCommand && (
-                                              <div className="trace-tool-cmd-bar">
-                                                <span className="trace-cmd-prompt mono">$</span>
-                                                <HighlightedCode
-                                                  code={step.fullCommand}
-                                                  language="bash"
-                                                  className="trace-cmd-code"
-                                                />
-                                              </div>
-                                            )}
-                                            {step.detail && (() => {
-                                              const webPreview =
-                                                step.status !== 'error'
-                                                  ? parseWebToolDetail(step.toolName, step.detail)
-                                                  : null;
-                                              if (webPreview?.kind === 'search') {
-                                                return (
-                                                  <div className="trace-web-preview">
-                                                    {webPreview.answer && (
-                                                      <div className="trace-web-answer">
-                                                        {webPreview.answer}
-                                                      </div>
-                                                    )}
-                                                    {webPreview.items.length > 0 && (
-                                                      <div className="trace-web-items">
-                                                        {webPreview.items.map((item, idx) => (
-                                                          <div
-                                                            key={`${item.url}-${idx}`}
-                                                            className="trace-web-item"
-                                                          >
-                                                            <div className="trace-web-item-head">
-                                                              {item.url ? (
-                                                                <button
-                                                                  type="button"
-                                                                  className="trace-web-item-title"
-                                                                  onClick={() =>
-                                                                    requestOpenExternalLink(
-                                                                      item.url,
-                                                                      item.title
-                                                                    )
-                                                                  }
-                                                                >
-                                                                  <span className="trace-web-item-idx mono">
-                                                                    {item.index ?? idx + 1}.
-                                                                  </span>
-                                                                  <span className="truncate">
-                                                                    {item.title}
-                                                                  </span>
-                                                                  <ExternalLink
-                                                                    size={11}
-                                                                    strokeWidth={1.6}
-                                                                    style={{ flexShrink: 0 }}
-                                                                  />
-                                                                </button>
-                                                              ) : (
-                                                                <span className="trace-web-item-title">
-                                                                  <span className="trace-web-item-idx mono">
-                                                                    {item.index ?? idx + 1}.
-                                                                  </span>
-                                                                  <span className="truncate">
-                                                                    {item.title}
-                                                                  </span>
-                                                                </span>
-                                                              )}
-                                                              <span className="trace-web-item-meta mono">
-                                                                {item.url ? formatUrlHost(item.url) : ''}
-                                                                {item.publishedDate
-                                                                  ? ` · ${item.publishedDate.slice(0, 10)}`
-                                                                  : ''}
-                                                              </span>
-                                                            </div>
-                                                            {item.text && (
-                                                              <div className="trace-web-item-snippet">
-                                                                {item.text}
-                                                              </div>
-                                                            )}
-                                                          </div>
-                                                        ))}
-                                                      </div>
-                                                    )}
-                                                  </div>
-                                                );
-                                              }
-                                              if (webPreview?.kind === 'scrape') {
-                                                return (
-                                                  <div className="trace-web-preview">
-                                                    {webPreview.urls.map((u, idx) => (
-                                                      <div
-                                                        key={`${u.url}-${idx}`}
-                                                        className="trace-web-scrape-block"
-                                                      >
-                                                        <div className="trace-web-item-head">
-                                                          <button
-                                                            type="button"
-                                                            className="trace-web-item-title"
-                                                            onClick={() =>
-                                                              requestOpenExternalLink(
-                                                                u.url,
-                                                                u.metadata?.title || u.url
-                                                              )
-                                                            }
-                                                          >
-                                                            <span className="truncate">
-                                                              {u.metadata?.title || u.url}
-                                                            </span>
-                                                            <ExternalLink
-                                                              size={11}
-                                                              strokeWidth={1.6}
-                                                              style={{ flexShrink: 0 }}
-                                                            />
-                                                          </button>
-                                                          <span className="trace-web-item-meta mono">
-                                                            {formatUrlHost(u.url)}
-                                                          </span>
-                                                        </div>
-                                                        {u.content && (
-                                                          <pre className="trace-web-scrape-content">
-                                                            {u.content}
-                                                          </pre>
-                                                        )}
-                                                      </div>
-                                                    ))}
-                                                  </div>
-                                                );
-                                              }
-                                              return (
-                                                <pre
-                                                  className={`trace-tool-output mono${
-                                                    step.status === 'error' ? ' error' : ''
-                                                  }`}
-                                                >
-                                                  {step.detail}
-                                                </pre>
-                                              );
-                                            })()}
-                                            {step.filePills && step.filePills.length > 0 && (
-                                              <div className="trace-tool-artifacts">
-                                                {step.filePills.map((pill) => (
-                                                  <button
-                                                    key={pill.artifactId}
-                                                    type="button"
-                                                    className="file-pill"
-                                                    onClick={() => openArtifact(pill.artifactId)}
-                                                  >
-                                                    {pill.label}
-                                                  </button>
-                                                ))}
-                                              </div>
-                                            )}
-                                          </div>
-                                        )}
-                                      </div>
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
+                          {(turn.traceSteps ?? []).map((step) => (
+                            <TraceStepRow
+                              key={step.id}
+                              step={step}
+                              isExpanded={Boolean(expandedTraceSteps[step.id])}
+                              onToggle={handleToggleTraceStep}
+                              onOpenArtifact={openArtifact}
+                              onRequestOpenExternalLink={requestOpenExternalLink}
+                            />
+                          ))}
                           {turn.traceRunning &&
                             !(turn.traceSteps ?? []).some((st) => st.status === 'running') && (
                               <div className="trace-working-foot shimmer">正在处理…</div>
