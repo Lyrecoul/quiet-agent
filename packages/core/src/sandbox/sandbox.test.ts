@@ -185,4 +185,34 @@ describe('OS command sandbox engine', () => {
     expect(homeAsWorkspaceProfile).toContain('/Users/dev/.netrc');
     expect(homeAsWorkspaceProfile).toContain('/Users/dev/.git-credentials');
   });
+
+  it('configures UTF-8 codepage and Python UTF-8 env vars on Windows host fallback and detects Windows access errors', () => {
+    const winCaps: SandboxCapabilities = {
+      platform: 'win32',
+      backend: 'none',
+      available: false,
+      supportsNetworkIsolation: false,
+      supportsPidIsolation: false,
+      supportsReadIsolation: false,
+      detail: 'win32 fallback',
+    };
+    const spec = buildCommandSpawnSpec({
+      command: 'dir',
+      workspaceRoot: 'C:\\work\\repo',
+      capabilities: winCaps,
+      platform: 'win32',
+      baseEnv: { Path: 'C:\\Windows\\System32' },
+    });
+
+    expect(spec.sandboxed).toBe(false);
+    expect(spec.backend).toBe('none');
+    expect(spec.shell).toBe(true);
+    expect(spec.command).toBe('chcp 65001 >nul 2>&1 & dir');
+    expect(spec.env.PYTHONUTF8).toBe('1');
+    expect(spec.env.PYTHONIOENCODING).toBe('utf-8');
+
+    expect(isLikelySandboxRestrictionError('Access is denied.')).toBe(true);
+    expect(isLikelySandboxRestrictionError('拒绝访问。')).toBe(true);
+    expect(isLikelySandboxRestrictionError('EPERM: operation not permitted')).toBe(true);
+  });
 });

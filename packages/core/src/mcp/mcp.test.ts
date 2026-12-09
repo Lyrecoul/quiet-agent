@@ -6,6 +6,7 @@ import {
   parseMcpServersJson,
   sanitizeMcpInputSchema,
 } from './helpers.js';
+import { resolveStdioSpawnSpec } from './client.js';
 import { McpServerManager, type McpResolvedSecrets } from './manager.js';
 import type { McpFetchImpl } from './client.js';
 import type { McpServerConfig } from './types.js';
@@ -83,6 +84,33 @@ rl.on('line', (line) => {
 `;
 
 describe('MCP helpers & JSON import parser', () => {
+  it('resolves stdio spawn spec correctly on win32 and posix', () => {
+    // POSIX pass-through
+    const posixRes = resolveStdioSpawnSpec('npx', ['-y', 'server'], { platform: 'linux' });
+    expect(posixRes).toEqual({ command: 'npx', args: ['-y', 'server'] });
+
+    // Windows native exe direct spawn
+    const winExe = resolveStdioSpawnSpec('C:\\tools\\server.exe', ['--port', '8080'], {
+      platform: 'win32',
+      checkFileExists: () => true,
+    });
+    expect(winExe).toEqual({ command: 'C:\\tools\\server.exe', args: ['--port', '8080'] });
+
+    // Windows .cmd shim or well-known node shim wrapping with cmd.exe + safe quoting
+    const winShim = resolveStdioSpawnSpec('npx', ['-y', '@modelcontextprotocol/server-git', 'a&calc', 'v=%PATH%'], {
+      platform: 'win32',
+      env: { ComSpec: 'cmd.exe', PATH: 'C:\\Program Files\\nodejs;C:\\Windows\\System32' },
+      checkFileExists: (p) => p === 'C:\\Program Files\\nodejs\\npx.CMD',
+    });
+    expect(winShim.command).toBe('cmd.exe');
+    expect(winShim.args[0]).toBe('/d');
+    expect(winShim.args[1]).toBe('/s');
+    expect(winShim.args[2]).toBe('/c');
+    expect(winShim.windowsVerbatimArguments).toBe(true);
+    expect(winShim.args[3]).toContain('"C:\\Program Files\\nodejs\\npx.CMD"');
+    expect(winShim.args[3]).toContain('"a&calc"');
+    expect(winShim.args[3]).toContain('"v="^%"PATH"^%""');
+  });
   it('builds safe <=64 char namespaced tool names and sanitizes schemas', () => {
     expect(buildMcpNamespacedToolName('context7', 'resolve-library-id')).toBe(
       'mcp__context7__resolve-library-id'

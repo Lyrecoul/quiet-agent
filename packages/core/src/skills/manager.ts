@@ -50,11 +50,38 @@ const IGNORED_COPY_ENTRIES = new Set(['.git', 'node_modules', '.DS_Store', META_
 const MAX_COMPANION_FILE_BYTES = 512_000;
 const MAX_REMOTE_COMPANION_FILES = 16;
 
+function sleepSyncMs(delayMs: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+  } catch {
+    const end = Date.now() + delayMs;
+    while (Date.now() < end) {
+      // Fallback busy wait when SharedArrayBuffer is unavailable
+    }
+  }
+}
+
+function renameSyncWithRetry(src: string, dst: string, maxAttempts = 5): void {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      renameSync(src, dst);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const retryable = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+      if (!retryable || attempt >= maxAttempts) {
+        throw err;
+      }
+      sleepSyncMs(25 * attempt);
+    }
+  }
+}
+
 function atomicWriteJson(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
-  renameSync(tmp, filePath);
+  renameSyncWithRetry(tmp, filePath);
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -137,7 +164,7 @@ function computeInstalledSkillHash(skillDir: string, rawSkillMd: string, compani
 
 function isSafeRelativePath(relPath: string): boolean {
   const clean = relPath.replace(/\\/g, '/').trim();
-  if (!clean || clean.startsWith('/') || clean.includes('..')) return false;
+  if (!clean || clean.startsWith('/') || /^[a-zA-Z]:/.test(clean) || clean.includes('..')) return false;
   return !clean.split('/').some((seg) => seg === '..' || seg === '');
 }
 
@@ -147,8 +174,13 @@ function resolveInsideSkillDir(skillDir: string, rawRelPath: string, depth = 0):
   }
   const canonicalRoot = existsSync(skillDir) ? realpathSync(skillDir) : resolve(skillDir);
   const candidate = resolve(canonicalRoot, rawRelPath);
-  const isInside = (target: string) =>
-    target === canonicalRoot || target.startsWith(`${canonicalRoot}${sep}`);
+  const normalizeForCompare = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rootCmp = normalizeForCompare(canonicalRoot);
+  const rootPrefix = rootCmp.endsWith(sep) ? rootCmp : `${rootCmp}${sep}`;
+  const isInside = (target: string) => {
+    const t = normalizeForCompare(target);
+    return t === rootCmp || t.startsWith(rootPrefix);
+  };
 
   if (!isInside(candidate)) {
     throw new Error(`路径越界：拒绝读取 Skill 目录外部文件 "${rawRelPath}"`);
@@ -389,7 +421,7 @@ export class LocalSkillsManager {
     const skillMdPath = join(existing.installDir, 'SKILL.md');
     const tmp = `${skillMdPath}.tmp`;
     writeFileSync(tmp, rawMarkdown, 'utf-8');
-    renameSync(tmp, skillMdPath);
+    renameSyncWithRetry(tmp, skillMdPath);
 
     const now = new Date().toISOString();
     const companions = listCompanionFiles(existing.installDir);
@@ -486,14 +518,14 @@ export class LocalSkillsManager {
       // Swap stagingDir -> targetDir safely
       let backedUp = false;
       if (existsSync(targetDir)) {
-        renameSync(targetDir, backupDir);
+        renameSyncWithRetry(targetDir, backupDir);
         backedUp = true;
       }
       try {
-        renameSync(stagingDir, targetDir);
+        renameSyncWithRetry(stagingDir, targetDir);
       } catch (swapErr) {
         if (backedUp && !existsSync(targetDir) && existsSync(backupDir)) {
-          renameSync(backupDir, targetDir);
+          renameSyncWithRetry(backupDir, targetDir);
         }
         throw swapErr;
       }

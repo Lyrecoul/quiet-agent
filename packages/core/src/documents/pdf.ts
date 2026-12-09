@@ -31,10 +31,27 @@ export interface PdfToolCapabilities {
 }
 
 let cachedCaps: PdfToolCapabilities | null = null;
+let resolvedGsBin: string | null = null;
+
+async function renameWithRetryAsync(src: string, dst: string, maxAttempts = 4): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await rename(src, dst);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const retryable = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+      if (!retryable || attempt >= maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 30 * (1 << (attempt - 1))));
+    }
+  }
+}
 
 async function checkBinaryExists(bin: string): Promise<boolean> {
   try {
-    await execFileAsync(bin, ['-v'], { timeout: 3_000 });
+    await execFileAsync(bin, ['-v'], { timeout: 3_000, windowsHide: true });
     return true;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
@@ -44,17 +61,28 @@ async function checkBinaryExists(bin: string): Promise<boolean> {
   }
 }
 
+async function detectGhostscriptBinary(): Promise<string | null> {
+  const candidates = process.platform === 'win32' ? ['gswin64c', 'gswin32c', 'gs'] : ['gs'];
+  for (const bin of candidates) {
+    if (await checkBinaryExists(bin)) {
+      return bin;
+    }
+  }
+  return null;
+}
+
 export async function detectPdfToolCapabilities(): Promise<PdfToolCapabilities> {
   if (cachedCaps) return cachedCaps;
-  const [pdfinfo, pdftotext, pdfimages, pdffonts, pdftoppm, gs] = await Promise.all([
+  const [pdfinfo, pdftotext, pdfimages, pdffonts, pdftoppm, gsBin] = await Promise.all([
     checkBinaryExists('pdfinfo'),
     checkBinaryExists('pdftotext'),
     checkBinaryExists('pdfimages'),
     checkBinaryExists('pdffonts'),
     checkBinaryExists('pdftoppm'),
-    checkBinaryExists('gs'),
+    detectGhostscriptBinary(),
   ]);
-  cachedCaps = { pdfinfo, pdftotext, pdfimages, pdffonts, pdftoppm, gs };
+  resolvedGsBin = gsBin;
+  cachedCaps = { pdfinfo, pdftotext, pdfimages, pdffonts, pdftoppm, gs: Boolean(gsBin) };
   return cachedCaps;
 }
 
@@ -69,6 +97,7 @@ async function runPdfInfo(pdfPath: string): Promise<PdfInfoSummary> {
     const { stdout } = await execFileAsync('pdfinfo', [pdfPath], {
       timeout: EXEC_TIMEOUT_MS,
       maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
     });
     const pagesMatch = /^Pages:\s*(\d+)/m.exec(stdout);
     const encMatch = /^Encrypted:\s*(.+)$/m.exec(stdout);
@@ -95,6 +124,7 @@ async function runPdfToText(pdfPath: string): Promise<string[]> {
   const { stdout } = await execFileAsync('pdftotext', ['-enc', 'UTF-8', pdfPath, '-'], {
     timeout: EXEC_TIMEOUT_MS,
     maxBuffer: MAX_EXEC_BUFFER,
+    windowsHide: true,
   });
   // pdftotext separates pages with ASCII form-feed `\f` and appends a trailing `\f`
   const rawPages = stdout.split('\f');
@@ -113,6 +143,7 @@ async function detectPdfImagesByPage(pdfPath: string): Promise<Map<number, numbe
     const { stdout } = await execFileAsync('pdfimages', ['-list', pdfPath], {
       timeout: EXEC_TIMEOUT_MS,
       maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
     });
     const lines = stdout.split('\n');
     for (const line of lines) {
@@ -139,6 +170,7 @@ async function detectPdfMathFonts(pdfPath: string): Promise<boolean> {
     const { stdout } = await execFileAsync('pdffonts', [pdfPath], {
       timeout: EXEC_TIMEOUT_MS,
       maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
     });
     return MATH_FONT_RE.test(stdout);
   } catch {
@@ -483,7 +515,7 @@ export async function renderPdfPagesToImages(params: {
                   pdfPath,
                   prefix,
                 ],
-                { timeout: EXEC_TIMEOUT_MS, signal: jobController.signal }
+                { timeout: EXEC_TIMEOUT_MS, signal: jobController.signal, windowsHide: true }
               );
               // pdftoppm outputs `<prefix>-<zeroPaddedPageNum>.jpg`
               const entries = await readdir(cacheDir);
@@ -495,7 +527,7 @@ export async function renderPdfPagesToImages(params: {
                 const src = join(cacheDir, dirEntry);
                 const dst = join(cacheDir, `page-${renderedPage}.jpg`);
                 try {
-                  await rename(src, dst);
+                  await renameWithRetryAsync(src, dst);
                 } catch {
                   // Ignore concurrent rename race; remove stray temp file if dst already exists
                   await unlink(src).catch(() => {});
@@ -513,13 +545,14 @@ export async function renderPdfPagesToImages(params: {
               throw err;
             }
           } else if (caps.gs) {
+            const gsBin = resolvedGsBin ?? 'gs';
             for (let pageNum = startPage; pageNum <= endPage; pageNum++) {
               if (jobController.signal.aborted) break;
               const cachedJpg = join(cacheDir, `page-${pageNum}.jpg`);
               const tmpJpg = join(cacheDir, `tmp-gs-${randomUUID().slice(0, 8)}-p${pageNum}.jpg`);
               try {
                 await execFileAsync(
-                  'gs',
+                  gsBin,
                   [
                     '-q',
                     '-dNOPAUSE',
@@ -532,9 +565,9 @@ export async function renderPdfPagesToImages(params: {
                     `-sOutputFile=${tmpJpg}`,
                     pdfPath,
                   ],
-                  { timeout: EXEC_TIMEOUT_MS, signal: jobController.signal }
+                  { timeout: EXEC_TIMEOUT_MS, signal: jobController.signal, windowsHide: true }
                 );
-                await rename(tmpJpg, cachedJpg).catch(() => unlink(tmpJpg).catch(() => {}));
+                await renameWithRetryAsync(tmpJpg, cachedJpg).catch(() => unlink(tmpJpg).catch(() => {}));
               } catch (err) {
                 await unlink(tmpJpg).catch(() => {});
                 if (jobController.signal.aborted) break;

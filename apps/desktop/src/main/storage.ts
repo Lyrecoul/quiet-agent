@@ -104,6 +104,55 @@ function isWorkspaceSnapshot(val: unknown): val is WorkspaceSnapshot {
   );
 }
 
+function renameSyncWithRetry(src: string, dst: string, maxAttempts = 5): void {
+  let attempt = 0;
+  while (true) {
+    try {
+      renameSync(src, dst);
+      return;
+    } catch (err: unknown) {
+      attempt++;
+      const code = (err as NodeJS.ErrnoException).code;
+      if (
+        attempt < maxAttempts &&
+        (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+      ) {
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * attempt);
+        } catch {
+          const start = Date.now();
+          while (Date.now() - start < 25 * attempt) {
+            // busy wait fallback
+          }
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function renameAsyncWithRetry(src: string, dst: string, maxAttempts = 5): Promise<void> {
+  let attempt = 0;
+  while (true) {
+    try {
+      await rename(src, dst);
+      return;
+    } catch (err: unknown) {
+      attempt++;
+      const code = (err as NodeJS.ErrnoException).code;
+      if (
+        attempt < maxAttempts &&
+        (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 30 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 function atomicWriteJson(
   filePath: string,
   data: unknown,
@@ -114,7 +163,7 @@ function atomicWriteJson(
     encoding: 'utf-8',
     ...(options?.mode !== undefined ? { mode: options.mode } : {}),
   });
-  renameSync(tmp, filePath);
+  renameSyncWithRetry(tmp, filePath);
 }
 
 /**
@@ -490,7 +539,7 @@ export class LocalHarnessStorage {
             await unlink(tmp).catch(() => {});
             break;
           }
-          await rename(tmp, this.workspacePath);
+          await renameAsyncWithRetry(tmp, this.workspacePath);
           this.workspacePersistedGen = Math.max(this.workspacePersistedGen, targetGen);
         } catch (err) {
           console.error('[storage] flushWorkspaceAsync failed:', err);
@@ -520,7 +569,7 @@ export class LocalHarnessStorage {
     const tmp = `${this.workspacePath}.${process.pid}.${randomUUID().slice(0, 8)}.sync.tmp`;
     try {
       writeFileSync(tmp, JSON.stringify(this.workspace), 'utf-8');
-      renameSync(tmp, this.workspacePath);
+      renameSyncWithRetry(tmp, this.workspacePath);
       this.workspacePersistedGen = Math.max(this.workspacePersistedGen, targetGen);
     } catch (err) {
       console.error('[storage] flushWorkspaceSync failed:', err);
@@ -653,7 +702,7 @@ export class LocalHarnessStorage {
     const targetPath = join(this.wallpapersDir, managedName);
     const tmpPath = `${targetPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     writeFileSync(tmpPath, Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength));
-    renameSync(tmpPath, targetPath);
+    renameSyncWithRetry(tmpPath, targetPath);
     this.cleanupWallpaperFiles(managedName);
 
     const displayLabel = basename(input.fileName).trim() || managedName;

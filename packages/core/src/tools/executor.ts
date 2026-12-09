@@ -107,8 +107,13 @@ export function resolveWorkspacePath(workspaceRoot: string, rawPath: string, dep
   const canonicalRoot = existsSync(workspaceRoot) ? realpathSync(workspaceRoot) : resolve(workspaceRoot);
   const candidate = resolve(canonicalRoot, rawPath);
 
-  const isInside = (target: string) =>
-    target === canonicalRoot || target.startsWith(`${canonicalRoot}${sep}`);
+  const normalizeForCompare = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rootCmp = normalizeForCompare(canonicalRoot);
+  const rootPrefix = rootCmp.endsWith(sep) ? rootCmp : `${rootCmp}${sep}`;
+  const isInside = (target: string) => {
+    const t = normalizeForCompare(target);
+    return t === rootCmp || t.startsWith(rootPrefix);
+  };
 
   if (!isInside(candidate)) {
     throw new Error(`路径越界：拒绝访问工作区外部路径 "${rawPath}"`);
@@ -304,12 +309,14 @@ function runShellCommand(
           shell: true,
           env: spec.env,
           detached: isPosix,
+          windowsHide: true,
         })
       : spawn(spec.command, spec.args, {
           cwd: spec.cwd,
           shell: false,
           env: spec.env,
           detached: isPosix,
+          windowsHide: true,
         });
 
     let stdout = '';
@@ -330,6 +337,20 @@ function runShellCommand(
       try {
         if (isPosix && child.pid) {
           process.kill(-child.pid, sig);
+          return;
+        }
+        if (!isPosix && child.pid) {
+          const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          killer.on('error', () => {
+            try {
+              child.kill(sig);
+            } catch {
+              // Ignore already-exited child
+            }
+          });
           return;
         }
       } catch {
@@ -663,7 +684,7 @@ export class LocalWorkspaceToolExecutor {
           } else {
             content = await readFile(abs, 'utf-8');
           }
-          const lines = content.split('\n');
+          const lines = content.split(/\r?\n/);
           const start = typeof args.startLine === 'number' ? Math.max(1, args.startLine) : 1;
           const end = typeof args.endLine === 'number' ? Math.min(lines.length, args.endLine) : lines.length;
           const sliced = lines.slice(start - 1, end).join('\n');
@@ -716,7 +737,7 @@ export class LocalWorkspaceToolExecutor {
             try {
               const st = await stat(full);
               if (st.size > 512_000) continue;
-              const lines = (await readFile(full, 'utf-8')).split('\n');
+              const lines = (await readFile(full, 'utf-8')).split(/\r?\n/);
               for (let i = 0; i < lines.length; i++) {
                 if (lines[i]!.toLowerCase().includes(qLower)) {
                   hits.push(`${rel}:${i + 1}: ${lines[i]!.trim().slice(0, 140)}`);
@@ -747,7 +768,7 @@ export class LocalWorkspaceToolExecutor {
           const artifact: ArtifactDoc = {
             id: `file_${rawPath.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
             conversationId: ctx.conversationId,
-            title: rawPath.split('/').pop() || rawPath,
+            title: rawPath.split(/[\\/]/).pop() || rawPath,
             kind: lang === 'markdown' ? 'markdown' : 'code',
             language: lang,
             filePath: rawPath,
@@ -776,22 +797,38 @@ export class LocalWorkspaceToolExecutor {
             };
           }
           const before = await readFile(abs, 'utf-8');
-          if (!target || !before.includes(target)) {
-            return {
-              isError: true,
-              summaryLabel: `编辑 ${rawPath} 失败`,
-              outputText: `未在 ${rawPath} 中找到精确匹配的目标片段`,
-            };
+          let effectiveTarget = target;
+          let effectiveReplacement = replacement;
+          if (!effectiveTarget || !before.includes(effectiveTarget)) {
+            if (effectiveTarget && before.includes('\r\n') && !effectiveTarget.includes('\r\n')) {
+              const crlfTarget = effectiveTarget.replace(/\n/g, '\r\n');
+              if (before.includes(crlfTarget)) {
+                effectiveTarget = crlfTarget;
+                effectiveReplacement = replacement.replace(/\r?\n/g, '\r\n');
+              } else {
+                return {
+                  isError: true,
+                  summaryLabel: `编辑 ${rawPath} 失败`,
+                  outputText: `未在 ${rawPath} 中找到精确匹配的目标片段`,
+                };
+              }
+            } else {
+              return {
+                isError: true,
+                summaryLabel: `编辑 ${rawPath} 失败`,
+                outputText: `未在 ${rawPath} 中找到精确匹配的目标片段`,
+              };
+            }
           }
           // Use replacer function so `$&`, `$$`, `$'` sequences in `replacement` are never interpreted
-          const after = before.replace(target, () => replacement);
+          const after = before.replace(effectiveTarget, () => effectiveReplacement);
           await writeFile(abs, after, 'utf-8');
 
           const lang = guessLanguage(rawPath);
           const artifact: ArtifactDoc = {
             id: `file_${rawPath.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
             conversationId: ctx.conversationId,
-            title: rawPath.split('/').pop() || rawPath,
+            title: rawPath.split(/[\\/]/).pop() || rawPath,
             kind: lang === 'markdown' ? 'markdown' : 'code',
             language: lang,
             filePath: rawPath,

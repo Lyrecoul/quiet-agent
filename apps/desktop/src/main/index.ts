@@ -148,6 +148,15 @@ function resolveAgentModeConfig(
     ? buildMcpPromptSection(options.mcpSnapshots, mode)
     : undefined;
 
+  const runtimeEnvGuidance =
+    mode === 'task'
+      ? process.platform === 'win32'
+        ? 'Runtime environment: Windows (win32), shell: cmd.exe (UTF-8 codepage 65001). Use Windows-compatible commands (e.g., dir, where, type, powershell, git, pnpm, node) and avoid POSIX-only commands/syntax like ls -la, cat, rm -rf, or export VAR=val. Prefer built-in workspace file tools (read_file, list_dir, grep_search, write_file, edit_file) over shell commands whenever possible.'
+        : process.platform === 'darwin'
+          ? 'Runtime environment: macOS (darwin), shell: /bin/sh.'
+          : 'Runtime environment: Linux (linux), shell: /bin/sh.'
+      : undefined;
+
   const extraTools: LocalToolDefinition[] = [
     ...(hasWebSearch ? webSearch!.tools : []),
     ...(hasAttachedDocuments ? DOCUMENT_ATTACHMENT_TOOLS : []),
@@ -158,7 +167,7 @@ function resolveAgentModeConfig(
   const systemPrompt = composeAgentSystemPrompt({
     mode,
     settings: settings.systemPrompts,
-    dynamicSections: [webSearchGuidance, docGuidance, skillsSection, mcpSection],
+    dynamicSections: [webSearchGuidance, docGuidance, skillsSection, mcpSection, runtimeEnvGuidance],
   });
 
   if (mode === 'task') {
@@ -442,12 +451,20 @@ function getWindowStateSnapshot(win: BrowserWindow): WindowStateSnapshot {
   };
 }
 
-function resolveLinuxWindowIconPath(): string | undefined {
-  if (process.platform !== 'linux') return undefined;
-  const candidate = app.isPackaged
-    ? join(process.resourcesPath, 'icon.png')
-    : join(__dirname, '../../build/icon.png');
-  return existsSync(candidate) ? candidate : undefined;
+function resolveDesktopWindowIconPath(): string | undefined {
+  if (process.platform === 'linux') {
+    const candidate = app.isPackaged
+      ? join(process.resourcesPath, 'icon.png')
+      : join(__dirname, '../../build/icon.png');
+    return existsSync(candidate) ? candidate : undefined;
+  }
+  if (process.platform === 'win32' && !app.isPackaged) {
+    const icoCandidate = join(__dirname, '../../build/icon.ico');
+    if (existsSync(icoCandidate)) return icoCandidate;
+    const pngCandidate = join(__dirname, '../../build/icon.png');
+    if (existsSync(pngCandidate)) return pngCandidate;
+  }
+  return undefined;
 }
 
 function createWindow(): BrowserWindow {
@@ -456,7 +473,7 @@ function createWindow(): BrowserWindow {
 
   const isMac = process.platform === 'darwin';
   const isLinux = process.platform === 'linux';
-  const linuxIconPath = resolveLinuxWindowIconPath();
+  const desktopIconPath = resolveDesktopWindowIconPath();
   const win = new BrowserWindow({
     width: 1360,
     height: 880,
@@ -468,8 +485,9 @@ function createWindow(): BrowserWindow {
       ? { trafficLightPosition: { x: 16, y: 16 } }
       : { autoHideMenuBar: true }),
     ...(isLinux
-      ? { transparent: true, hasShadow: true, ...(linuxIconPath ? { icon: linuxIconPath } : {}) }
+      ? { transparent: true, hasShadow: true }
       : {}),
+    ...(desktopIconPath ? { icon: desktopIconPath } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.cjs'),
       contextIsolation: true,
@@ -550,7 +568,12 @@ function createWindow(): BrowserWindow {
       try {
         const parsedTarget = new URL(targetUrl);
         const parsedApp = new URL(rendererIndexUrl);
-        if (parsedTarget.protocol === 'file:' && parsedTarget.pathname === parsedApp.pathname) {
+        if (
+          parsedTarget.protocol === 'file:' &&
+          (process.platform === 'win32'
+            ? parsedTarget.pathname.toLowerCase() === parsedApp.pathname.toLowerCase()
+            : parsedTarget.pathname === parsedApp.pathname)
+        ) {
           return;
         }
       } catch {

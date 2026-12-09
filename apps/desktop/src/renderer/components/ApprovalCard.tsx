@@ -61,6 +61,7 @@ const RISK_FLAG_LABELS: Record<string, string> = {
   shell_chain: '含链式/管道/重定向',
   sensitive_path: '涉及敏感路径',
   network: '涉及外网访问',
+  registry_mutation: '修改注册表',
 };
 
 const HARD_BLOCK_FLAGS = new Set([
@@ -77,6 +78,7 @@ const HARD_BLOCK_FLAGS = new Set([
   'pipe_to_shell',
   'shell_eval',
   'find_exec_or_delete',
+  'registry_mutation',
 ]);
 
 const DECISION_LABELS: Record<ApprovalDecision | 'auto_approved', string> = {

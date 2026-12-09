@@ -106,10 +106,26 @@ const MIME_BY_FORMAT: Record<DocumentFormat, string> = {
 
 const MAX_CACHED_INDEXES = 16;
 
+async function renameWithRetryAsync(src: string, dst: string, maxAttempts = 4): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await rename(src, dst);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const retryable = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+      if (!retryable || attempt >= maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 30 * (1 << (attempt - 1))));
+    }
+  }
+}
+
 async function atomicWriteJsonAsync(filePath: string, value: unknown): Promise<void> {
   const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
   await writeFile(tmp, JSON.stringify(value), 'utf-8');
-  await rename(tmp, filePath);
+  await renameWithRetryAsync(tmp, filePath);
 }
 
 async function fileExistsAsync(filePath: string): Promise<boolean> {
@@ -125,9 +141,22 @@ let cachedSofficeBin: string | null | undefined;
 
 async function findSofficeBinary(): Promise<string | null> {
   if (cachedSofficeBin !== undefined) return cachedSofficeBin;
-  for (const bin of ['soffice', 'libreoffice']) {
+  const candidates: string[] = ['soffice', 'libreoffice'];
+  if (process.platform === 'win32') {
+    const winDirs = [
+      process.env.ProgramFiles || 'C:\\Program Files',
+      process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+    ];
+    for (const dir of winDirs) {
+      const candidate = join(dir, 'LibreOffice', 'program', 'soffice.exe');
+      if (existsSync(candidate) && !candidates.includes(candidate)) {
+        candidates.push(candidate);
+      }
+    }
+  }
+  for (const bin of candidates) {
     try {
-      await execFileAsync(bin, ['--version'], { timeout: 3_000 });
+      await execFileAsync(bin, ['--version'], { timeout: 3_000, windowsHide: true });
       cachedSofficeBin = bin;
       return bin;
     } catch {
@@ -521,7 +550,7 @@ export class LocalDocumentStore {
       await execFileAsync(
         soffice,
         ['--headless', '--convert-to', 'pdf', '--outdir', docDir, srcPath],
-        { timeout: 45_000, signal }
+        { timeout: 45_000, signal, windowsHide: true }
       );
       const expected = join(docDir, 'source.pdf');
       if (await fileExistsAsync(expected)) {

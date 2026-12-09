@@ -1225,7 +1225,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                         <div>
                           <div className="setting-row-title">自动放行置信度阈值</div>
                           <div className="setting-row-desc">
-                            低于阈值、超时或命中破坏性指令（<code className="mono">rm -rf / sudo / curl | sh</code>）时始终安全回退人工审批
+                            低于阈值、超时或命中破坏性指令（<code className="mono">rm -rf / del / reg add / curl | sh</code>）时始终安全回退人工审批
                           </div>
                         </div>
                         <GlisseSegmented<'0.9' | '0.8' | '0.7'>

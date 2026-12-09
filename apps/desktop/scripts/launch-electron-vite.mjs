@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -53,15 +54,29 @@ if (isLinuxWayland && !waylandOptOut) {
   env.ELECTRON_CLI_ARGS = JSON.stringify(cliArgs);
 }
 
-const binName = process.platform === 'win32' ? 'electron-vite.cmd' : 'electron-vite';
-const electronViteBin = resolve(desktopRoot, 'node_modules', '.bin', binName);
 const forwardedArgs = process.argv.slice(2);
+const electronViteJs = resolve(desktopRoot, 'node_modules', 'electron-vite', 'bin', 'electron-vite.js');
 
-const child = spawn(electronViteBin, forwardedArgs, {
+let commandToSpawn;
+let argsToSpawn;
+let useShell = false;
+
+if (existsSync(electronViteJs)) {
+  commandToSpawn = process.execPath;
+  argsToSpawn = [electronViteJs, ...forwardedArgs];
+  useShell = false;
+} else {
+  const binName = process.platform === 'win32' ? 'electron-vite.cmd' : 'electron-vite';
+  commandToSpawn = resolve(desktopRoot, 'node_modules', '.bin', binName);
+  argsToSpawn = forwardedArgs;
+  useShell = process.platform === 'win32';
+}
+
+const child = spawn(commandToSpawn, argsToSpawn, {
   cwd: desktopRoot,
   env,
   stdio: 'inherit',
-  shell: process.platform === 'win32',
+  shell: useShell,
 });
 
 const forwardSignal = (sig) => {

@@ -63,9 +63,19 @@ describe('LocalWorkspaceToolExecutor', () => {
     expect(cmdRes.outputText).toContain('quiet-ok');
   });
 
-  it('rejects dangling symlinks pointing outside workspace, preserves $ tokens in edit_file, and honors pre-aborted run_command signals', async () => {
-    symlinkSync(join(root, '../nonexistent-outside-target'), join(root, 'dangling-out'));
-    expect(() => resolveWorkspacePath(root, 'dangling-out')).toThrow(/越界|符号链接/);
+  it('rejects dangling symlinks pointing outside workspace, preserves $ tokens in edit_file, handles CRLF edits, and honors pre-aborted run_command signals', async () => {
+    let symlinkCreated = false;
+    try {
+      symlinkSync(join(root, '../nonexistent-outside-target'), join(root, 'dangling-out'));
+      symlinkCreated = true;
+    } catch (err) {
+      if (process.platform !== 'win32' || (err as NodeJS.ErrnoException)?.code !== 'EPERM') {
+        throw err;
+      }
+    }
+    if (symlinkCreated) {
+      expect(() => resolveWorkspacePath(root, 'dangling-out')).toThrow(/越界|符号链接/);
+    }
 
     writeFileSync(join(root, 'dollar.txt'), 'PREFIX Step 1 SUFFIX', 'utf-8');
     const ctx = { workspaceRoot: root, conversationId: 'c1', signal: new AbortController().signal };
@@ -77,6 +87,25 @@ describe('LocalWorkspaceToolExecutor', () => {
     );
     expect(editRes.isError).toBe(false);
     expect(editRes.artifact?.content).toBe(`PREFIX ${replacement} SUFFIX`);
+
+    // Windows CRLF file edited with LF target/replacement should match and preserve CRLF
+    writeFileSync(join(root, 'win-crlf.txt'), 'line1\r\nline2\r\nline3\r\n', 'utf-8');
+    const crlfEditRes = await executor.execute(
+      'edit_file',
+      { path: 'win-crlf.txt', target: 'line1\nline2', replacement: 'line1\nupdated2' },
+      ctx
+    );
+    expect(crlfEditRes.isError).toBe(false);
+    expect(crlfEditRes.artifact?.content).toBe('line1\r\nupdated2\r\nline3\r\n');
+
+    // Backslash path produces clean basename artifact title
+    const slashWriteRes = await executor.execute(
+      'write_file',
+      { path: 'sub\\nested\\demo.ts', content: 'export const ok = true;\n' },
+      ctx
+    );
+    expect(slashWriteRes.isError).toBe(false);
+    expect(slashWriteRes.artifact?.title).toBe('demo.ts');
 
     const ac = new AbortController();
     ac.abort();

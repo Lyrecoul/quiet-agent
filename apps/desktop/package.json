@@ -26,7 +26,7 @@
     "dist:linux:deb": "pnpm build && electron-builder --config electron-builder.yml --linux deb --publish never",
     "dist:linux:tar": "pnpm build && electron-builder --config electron-builder.yml --linux tar.gz --publish never",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
-    "clean": "rm -rf out dist release *.tsbuildinfo"
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['out','dist','release'])fs.rmSync(p,{recursive:true,force:true});for(const f of fs.readdirSync('.'))if(f.endsWith('.tsbuildinfo'))fs.rmSync(f,{force:true});\""
   },
   "dependencies": {
     "@quiet-agent/core": "workspace:*",

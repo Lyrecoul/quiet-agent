@@ -262,18 +262,42 @@ describe('LocalSkillsManager lifecycle (install, update, workspace discovery, us
       '---\nname: "Sym Skill"\ndescription: "Symlink test"\n---\nBody',
       'utf-8'
     );
-    symlinkSync(join(wsRoot, '../../nonexistent-secret.txt'), join(skillDir, 'escape-ref.md'));
+    let symlinkCreated = false;
+    try {
+      symlinkSync(join(wsRoot, '../../nonexistent-secret.txt'), join(skillDir, 'escape-ref.md'));
+      symlinkCreated = true;
+    } catch (err) {
+      if (process.platform !== 'win32' || (err as NodeJS.ErrnoException)?.code !== 'EPERM') {
+        throw err;
+      }
+    }
 
     const mgr = new LocalSkillsManager({
       managedDir: join(dataRoot, 'skills'),
       statePath: join(dataRoot, 'skills-state.json'),
     });
-    const res = mgr.readSkillForTool({
+    if (symlinkCreated) {
+      const res = mgr.readSkillForTool({
+        slug: 'sym-skill',
+        file: 'escape-ref.md',
+        workspaceRoot: wsRoot,
+      });
+      expect(res.isError).toBe(true);
+      expect(res.outputText).toMatch(/越界|符号链接/);
+    }
+
+    const winDriveRes1 = mgr.readSkillForTool({
       slug: 'sym-skill',
-      file: 'escape-ref.md',
+      file: 'C:/Windows/win.ini',
       workspaceRoot: wsRoot,
     });
-    expect(res.isError).toBe(true);
-    expect(res.outputText).toMatch(/越界|符号链接/);
+    expect(winDriveRes1.isError).toBe(true);
+
+    const winDriveRes2 = mgr.readSkillForTool({
+      slug: 'sym-skill',
+      file: 'C:\\Windows\\win.ini',
+      workspaceRoot: wsRoot,
+    });
+    expect(winDriveRes2.isError).toBe(true);
   });
 });

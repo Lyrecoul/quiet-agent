@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { ToolResultImage } from '../protocol/items.js';
 import { parseSseStream } from '../providers/sse.js';
@@ -16,6 +18,104 @@ import type {
 } from './types.js';
 
 export type McpFetchImpl = typeof fetch;
+
+/**
+ * Safely quotes a single argument for Windows cmd.exe batch execution (/d /s /c "...").
+ * Neutralizes quotes, spaces, newlines, percent expansion, and cmd metacharacters.
+ */
+function quoteWinCmdArg(arg: string): string {
+  // Strip or replace carriage returns and newlines to prevent newline command injection
+  const clean = String(arg ?? '').replace(/[\r\n]+/g, ' ');
+  if (clean === '') {
+    return '""';
+  }
+  if (!/[\s\t"&|<>^()%!]/.test(clean)) {
+    return clean;
+  }
+  // Escape backslashes before double quotes and double quotes themselves (Win32 CRT rules),
+  // wrap in quotes to neutralize `& | < > ^ ( )` and spaces, then split `%` outside quotes as `"^%"`
+  // so cmd.exe passes literal `%` without expanding `%VAR%`.
+  const escaped = clean.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
+  return `"${escaped}"`.replace(/%/g, '"^%"');
+}
+
+/**
+ * Windows-safe stdio spawn resolver.
+ * Resolves commands on Windows (handling .cmd/.bat shims, PATHEXT, and well-known node shims)
+ * and returns the appropriate command, args, and windowsVerbatimArguments options.
+ */
+export function resolveStdioSpawnSpec(
+  command: string,
+  args: readonly string[],
+  options?: {
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    checkFileExists?: (p: string) => boolean;
+  }
+): { command: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
+  const checkExists = options?.checkFileExists ?? existsSync;
+
+  const trimmedCmd = command.trim();
+  if (platform !== 'win32') {
+    return { command: trimmedCmd, args: [...args] };
+  }
+
+  const wellKnownShims = new Set(['npx', 'npm', 'pnpm', 'yarn', 'corepack', 'pnpx', 'bunx']);
+  const isBatchShim = /\.(cmd|bat)$/i.test(trimmedCmd);
+  const isNativeExe = /\.(exe|com)$/i.test(trimmedCmd);
+  let resolvedCmd = trimmedCmd;
+
+  if (!isBatchShim && !isNativeExe && !/[\\/]/.test(trimmedCmd)) {
+    const pathEnv = env.PATH ?? env.Path ?? '';
+    const pathExtEnv = env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD';
+    const pathDirs = pathEnv.split(';').map((d) => d.trim()).filter(Boolean);
+    const extList = pathExtEnv.split(';').map((e) => e.trim()).filter(Boolean);
+
+    let found: string | undefined;
+    for (const dir of pathDirs) {
+      for (const ext of extList) {
+        const withExt = path.win32.join(dir, `${trimmedCmd}${ext}`);
+        if (checkExists(withExt)) {
+          found = withExt;
+          break;
+        }
+      }
+      if (found) break;
+    }
+
+    if (found) {
+      resolvedCmd = found;
+      if (/\.(exe|com)$/i.test(found)) {
+        return { command: found, args: [...args] };
+      }
+    } else {
+      const lower = path.win32.basename(trimmedCmd, path.win32.extname(trimmedCmd)).toLowerCase();
+      if (wellKnownShims.has(lower)) {
+        resolvedCmd = `${trimmedCmd}.cmd`;
+      }
+    }
+  }
+
+  if (/\.(cmd|bat)$/i.test(resolvedCmd)) {
+    const comSpec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+    const allArgs = [resolvedCmd, ...args];
+    const quotedCmdLine = allArgs.map(quoteWinCmdArg).join(' ');
+    // cmd.exe /d /s /c "..." with /s stripping outer quotes
+    const finalCmdLine = `"${quotedCmdLine}"`;
+    return {
+      command: comSpec,
+      args: ['/d', '/s', '/c', finalCmdLine],
+      windowsVerbatimArguments: true,
+    };
+  }
+
+  return {
+    command: resolvedCmd,
+    args: [...args],
+  };
+}
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -234,13 +334,16 @@ export class McpClientSession {
       ...this.resolvedSecretEnv,
     };
 
+    const spawnSpec = resolveStdioSpawnSpec(command, args, { env: mergedEnv });
     const isPosix = process.platform !== 'win32';
-    const child = spawn(command, args, {
+    const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: this.config.cwd?.trim() || undefined,
       env: mergedEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
       detached: isPosix,
+      windowsHide: true,
+      windowsVerbatimArguments: Boolean(spawnSpec.windowsVerbatimArguments),
     });
     this.child = child;
     this.stdoutBuf = '';
@@ -767,7 +870,22 @@ export class McpClientSession {
         }
       };
 
-      sendSignal('SIGTERM');
+      if (!isPosix && proc.pid) {
+        try {
+          const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          killer.on('error', () => {
+            sendSignal('SIGTERM');
+          });
+        } catch {
+          sendSignal('SIGTERM');
+        }
+      } else {
+        sendSignal('SIGTERM');
+      }
+
       setTimeout(() => {
         if (proc.exitCode === null && proc.signalCode === null) {
           sendSignal('SIGKILL');

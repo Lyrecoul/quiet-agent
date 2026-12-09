@@ -1,7 +1,7 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { posix } from 'node:path';
 import { promisify } from 'node:util';
 import type { SandboxBackend, SandboxCapabilities, SandboxPolicyConfig } from '../protocol/models.js';
 
@@ -104,7 +104,7 @@ function collectSafeToolchainMounts(
   const mountSet = new Set<string>();
 
   for (const rel of SAFE_HOME_TOOLCHAIN_DIRS) {
-    const abs = resolve(canonicalHome, rel);
+    const abs = posix.resolve(canonicalHome, rel);
     if (
       !isSameOrChildPath(canonicalWorkspace, abs) &&
       !isSameOrChildPath(abs, canonicalWorkspace) &&
@@ -119,10 +119,10 @@ function collectSafeToolchainMounts(
     for (const rawEntry of pathEnv.split(':')) {
       const entry = rawEntry.trim();
       if (!entry || !entry.startsWith(`${canonicalHome}/`)) continue;
-      const normalized = resolve(entry);
+      const normalized = posix.resolve(entry);
       if (normalized === canonicalHome) continue;
       const isSensitive = SENSITIVE_HOME_DIRS.some((s) =>
-        isSameOrChildPath(normalized, resolve(canonicalHome, s))
+        isSameOrChildPath(normalized, posix.resolve(canonicalHome, s))
       );
       if (isSensitive) continue;
       if (
@@ -171,14 +171,16 @@ export function buildBwrapArgs(
     checkPathExists?: (p: string) => boolean;
   }
 ): string[] {
-  const canonicalWorkspace = existsSync(workspaceRoot)
-    ? realpathSync(workspaceRoot)
-    : resolve(workspaceRoot);
+  const isWinHost = process.platform === 'win32';
+  const canonicalWorkspace =
+    !isWinHost && existsSync(workspaceRoot)
+      ? realpathSync(workspaceRoot)
+      : posix.resolve(workspaceRoot);
   const rawHome = options.homeDir ?? homedir();
   const canonicalHome = rawHome
-    ? existsSync(rawHome)
+    ? !isWinHost && existsSync(rawHome)
       ? realpathSync(rawHome)
-      : resolve(rawHome)
+      : posix.resolve(rawHome)
     : '';
   const pathExists = options.checkPathExists ?? existsSync;
 
@@ -223,13 +225,13 @@ export function buildBwrapArgs(
     // so bwrap applies the tmpfs/dev-null masks on top of the bound $HOME directory.
     args.push('--bind', canonicalWorkspace, canonicalWorkspace);
     for (const rel of SENSITIVE_HOME_DIRS) {
-      const target = resolve(canonicalHome, rel);
+      const target = posix.resolve(canonicalHome, rel);
       if (pathExists(target)) {
         args.push('--tmpfs', target);
       }
     }
     for (const rel of SENSITIVE_HOME_FILES) {
-      const target = resolve(canonicalHome, rel);
+      const target = posix.resolve(canonicalHome, rel);
       if (pathExists(target)) {
         args.push('--ro-bind', '/dev/null', target);
       }
@@ -237,7 +239,7 @@ export function buildBwrapArgs(
   } else {
     if (canonicalHome) {
       // Replace parent /home (when home is under /home) or $HOME itself with an ephemeral empty tmpfs
-      const homeParent = dirname(canonicalHome);
+      const homeParent = posix.dirname(canonicalHome);
       if (homeParent === '/home' && pathExists('/home')) {
         args.push('--tmpfs', '/home');
         args.push('--dir', canonicalHome);
@@ -277,14 +279,16 @@ export function buildSeatbeltProfile(
   allowNetwork: boolean,
   homeDir = homedir()
 ): string {
+  const isWinHost = process.platform === 'win32';
   const esc = (p: string) => p.replace(/[\r\n\0]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const canonicalWorkspace = existsSync(workspaceRoot)
-    ? realpathSync(workspaceRoot)
-    : resolve(workspaceRoot);
+  const canonicalWorkspace =
+    !isWinHost && existsSync(workspaceRoot)
+      ? realpathSync(workspaceRoot)
+      : posix.resolve(workspaceRoot);
   const canonicalHome = homeDir
-    ? existsSync(homeDir)
+    ? !isWinHost && existsSync(homeDir)
       ? realpathSync(homeDir)
-      : resolve(homeDir)
+      : posix.resolve(homeDir)
     : '';
 
   const lines: string[] = [
@@ -301,15 +305,15 @@ export function buildSeatbeltProfile(
     lines.push(`(allow file-read* (literal "${esc(canonicalHome)}"))`);
     lines.push(`(allow file-read* (subpath "${esc(canonicalWorkspace)}"))`);
     for (const rel of SAFE_HOME_TOOLCHAIN_DIRS) {
-      const target = join(canonicalHome, rel);
+      const target = posix.join(canonicalHome, rel);
       lines.push(`(allow file-read* (subpath "${esc(target)}"))`);
     }
   } else if (canonicalHome) {
     for (const rel of SENSITIVE_HOME_DIRS) {
-      lines.push(`(deny file-read* (subpath "${esc(join(canonicalHome, rel))}"))`);
+      lines.push(`(deny file-read* (subpath "${esc(posix.join(canonicalHome, rel))}"))`);
     }
     for (const rel of SENSITIVE_HOME_FILES) {
-      lines.push(`(deny file-read* (literal "${esc(join(canonicalHome, rel))}"))`);
+      lines.push(`(deny file-read* (literal "${esc(posix.join(canonicalHome, rel))}"))`);
     }
   }
 
@@ -327,7 +331,7 @@ function findBinary(candidates: string[]): string | undefined {
   const whichCmd = process.platform === 'win32' ? 'where' : 'which';
   const name = candidates[candidates.length - 1] ?? '';
   if (!name) return undefined;
-  const res = spawnSync(whichCmd, [name], { encoding: 'utf-8', timeout: 2_000 });
+  const res = spawnSync(whichCmd, [name], { encoding: 'utf-8', timeout: 2_000, windowsHide: true });
   if (res.status === 0 && res.stdout.trim()) {
     return res.stdout.trim().split(/\r?\n/)[0];
   }
@@ -535,7 +539,11 @@ async function runProbeAsync(
   timeout = 3_000
 ): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
   try {
-    const { stdout, stderr } = await execFileAsync(bin, args, { encoding: 'utf-8', timeout });
+    const { stdout, stderr } = await execFileAsync(bin, args, {
+      encoding: 'utf-8',
+      timeout,
+      windowsHide: true,
+    });
     return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '', timedOut: false };
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message?: string; killed?: boolean; signal?: string };
@@ -798,8 +806,16 @@ export function buildCommandSpawnSpec(input: {
   bypassSandbox?: boolean;
   capabilities?: SandboxCapabilities;
   baseEnv?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
 }): SandboxSpawnSpec {
-  const { command, workspaceRoot, policy, bypassSandbox, baseEnv = process.env } = input;
+  const {
+    command,
+    workspaceRoot,
+    policy,
+    bypassSandbox,
+    baseEnv = process.env,
+    platform = process.platform,
+  } = input;
   const caps = input.capabilities ?? detectSandboxCapabilities();
   const wantSandbox = policy?.mode === 'workspace' && !bypassSandbox;
   const env = buildSanitizedEnv(baseEnv, Boolean(wantSandbox && policy?.stripSensitiveEnv));
@@ -834,6 +850,23 @@ export function buildCommandSpawnSpec(input: {
     };
   }
 
+  if (platform === 'win32') {
+    const winEnv: NodeJS.ProcessEnv = {
+      ...env,
+      PYTHONUTF8: env.PYTHONUTF8 ?? '1',
+      PYTHONIOENCODING: env.PYTHONIOENCODING ?? 'utf-8',
+    };
+    return {
+      command: `chcp 65001 >nul 2>&1 & ${command}`,
+      args: [],
+      cwd: workspaceRoot,
+      shell: true,
+      env: winEnv,
+      sandboxed: false,
+      backend: 'none',
+    };
+  }
+
   return {
     command,
     args: [],
@@ -847,7 +880,7 @@ export function buildCommandSpawnSpec(input: {
 
 /** Checks if a failed command's stderr looks like an OS sandbox filesystem or network block. */
 export function isLikelySandboxRestrictionError(outputText: string): boolean {
-  return /(Read-only file system|Operation not permitted|Permission denied|Network is unreachable|Could not resolve host|Temporary failure in name resolution|EAI_AGAIN|EROFS|EACCES)/i.test(
+  return /(Read-only file system|Operation not permitted|Permission denied|Access is denied|拒绝访问|ERROR_ACCESS_DENIED|Network is unreachable|Could not resolve host|Temporary failure in name resolution|EAI_AGAIN|EROFS|EACCES|EPERM)/i.test(
     outputText
   );
 }

@@ -57,6 +57,15 @@ const READ_ONLY_COMMAND_PREFIXES = [
   'npm run typecheck',
   'vitest',
   'tsc --noEmit',
+  'dir',
+  'where ',
+  'type ',
+  'ver',
+  'get-childitem',
+  'get-content',
+  'get-location',
+  'select-string',
+  'test-path',
 ];
 
 const DESTRUCTIVE_COMMAND_PATTERNS: Array<{ re: RegExp; flag: string }> = [
@@ -73,6 +82,16 @@ const DESTRUCTIVE_COMMAND_PATTERNS: Array<{ re: RegExp; flag: string }> = [
   { re: /\b(curl|wget)\b[^\n]*\|\s*(sh|bash|zsh|dash|python|node)\b/i, flag: 'pipe_to_shell' },
   { re: /\beval\s+/i, flag: 'shell_eval' },
   { re: /\bfind\b[^\n]*\s(-delete|-exec|-execdir)\b/i, flag: 'find_exec_or_delete' },
+  { re: /\b(del|erase)\s+[^\n]*\/[fsq]\b/i, flag: 'destructive_rm' },
+  { re: /\b(rd|rmdir)\s+[^\n]*\/s\b/i, flag: 'destructive_rm' },
+  { re: /\b(Remove-Item|ri)\b[^\n]*-(Recurse|Force|r|fo)\b/i, flag: 'destructive_rm' },
+  { re: /\b(iwr|irm|Invoke-WebRequest|Invoke-RestMethod|curl|wget)\b[^\n]*\|\s*(iex|Invoke-Expression|powershell|pwsh)\b/i, flag: 'pipe_to_shell' },
+  { re: /\b(Invoke-Expression|iex)\s+/i, flag: 'shell_eval' },
+  { re: /\b(runas)\b|-Verb\s+RunAs\b/i, flag: 'privilege_escalation' },
+  { re: /\b(format\s+[a-z]:|diskpart|bcdedit)\b/i, flag: 'disk_format' },
+  { re: /\breg\s+(delete|add)\b/i, flag: 'registry_mutation' },
+  { re: /\b(icacls|takeown)\b/i, flag: 'unsafe_chmod' },
+  { re: /\b(Stop-Computer|Restart-Computer)\b/i, flag: 'system_power' },
 ];
 
 const NETWORK_COMMAND_PATTERNS = [
@@ -83,12 +102,15 @@ const NETWORK_COMMAND_PATTERNS = [
   /\bcargo\s+(install|publish)\b/i,
   /\bgit\s+(push|pull|fetch|clone)\b/i,
   /https?:\/\//i,
+  /\b(Invoke-WebRequest|Invoke-RestMethod|iwr|irm|Start-BitsTransfer|bitsadmin|certutil)\b/i,
+  /\b(winget|choco|scoop)\s+(install|upgrade|uninstall)\b/i,
 ];
 
 const SENSITIVE_PATH_PATTERNS = [
-  /(^|[\s"'=])~?\/?(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh)(\/|\b)/i,
+  /(^|[\s"'=])~?[\\/]?(\.ssh|\.aws|\.gnupg|\.kube|\.config[\\/]gh)([\\/]|\b)/i,
   /(^|[\s"'=])\/(etc|root|boot|sys|proc|dev|usr\/local\/bin)(\/|\b)/i,
   /(^|[\s"'=])\.\.(\/|\\)/,
+  /(^|[\s"'=])([a-z]:[\\/]+(windows|programdata)[\\/]|%(systemroot|windir|userprofile|appdata|localappdata)%)/i,
 ];
 
 /** Shell metacharacters that allow command chaining, subshell execution, or file redirection. */
@@ -129,15 +151,31 @@ export function extractCommandPrefix(command: string): string | undefined {
   if (tokens.length === 0) return undefined;
 
   const first = tokens[0]!;
+  const firstLower = first.toLowerCase().replace(/\.exe$/i, '');
   // Reject env-var assignment prefixes like `FOO=bar cmd` or shell wrappers
-  if (first.includes('=') || first === 'sh' || first === 'bash' || first === 'zsh' || first === 'env') {
+  if (
+    first.includes('=') ||
+    firstLower === 'sh' ||
+    firstLower === 'bash' ||
+    firstLower === 'zsh' ||
+    firstLower === 'dash' ||
+    firstLower === 'fish' ||
+    firstLower === 'env' ||
+    firstLower === 'cmd' ||
+    firstLower === 'powershell' ||
+    firstLower === 'pwsh' ||
+    firstLower === 'wscript' ||
+    firstLower === 'cscript' ||
+    firstLower === 'mshta' ||
+    firstLower === 'wsl'
+  ) {
     return undefined;
   }
 
-  if (MULTI_WORD_PREFIX_BINARIES.has(first) && tokens.length >= 2 && !tokens[1]!.startsWith('-')) {
-    return `${first} ${tokens[1]}`;
+  if (MULTI_WORD_PREFIX_BINARIES.has(firstLower) && tokens.length >= 2 && !tokens[1]!.startsWith('-')) {
+    return `${firstLower} ${tokens[1]}`;
   }
-  return first;
+  return firstLower;
 }
 
 export function analyzeCommandRisk(command: string): CommandRiskAnalysis {
@@ -192,8 +230,9 @@ export function analyzeCommandRisk(command: string): CommandRiskAnalysis {
     !hasSensitivePath &&
     !hasNetwork &&
     READ_ONLY_COMMAND_PREFIXES.some((prefix) => {
-      const p = prefix.trim();
-      return trimmed === p || trimmed.startsWith(`${p} `);
+      const p = prefix.trim().toLowerCase();
+      const tLower = trimmed.toLowerCase();
+      return tLower === p || tLower.startsWith(`${p} `);
     })
   ) {
     return {
