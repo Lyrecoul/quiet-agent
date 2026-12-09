@@ -23,8 +23,7 @@
   will-change: transform, opacity;
 }
 .stage-slide-in {
-  animation: stageSlideInRight 340ms var(--ease-decel) both;
-  will-change: transform, opacity;
+  animation: stageSlideInRight 340ms var(--ease-decel) backwards;
 }
 .stage-scroll.empty-mode {
   display: flex;
@@ -513,8 +512,12 @@ body.sticky-prompt-mode .user-bubble-wrap {
 }
 body.sticky-prompt-mode .user-bubble {
   width: 100%;
-  padding: 9px 14px;
+  padding: 0;
   border-radius: 12px;
+  overflow: hidden;
+}
+body.sticky-prompt-mode .user-bubble-text {
+  padding: 9px 14px;
   max-height: 112px;
   overflow-y: auto;
 }

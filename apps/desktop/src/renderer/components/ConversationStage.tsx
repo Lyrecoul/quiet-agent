@@ -1367,7 +1367,11 @@ const TurnRow = memo(function TurnRow({
                   )}
                 </div>
               )}
-              {turn.userText && <div className="user-bubble">{turn.userText}</div>}
+              {turn.userText && (
+                <div className="user-bubble">
+                  <div className="user-bubble-text">{turn.userText}</div>
+                </div>
+              )}
               <div className={`user-bubble-actions${copiedUser ? ' is-copied' : ''}`}>
                 {turn.userText && (
                   <button

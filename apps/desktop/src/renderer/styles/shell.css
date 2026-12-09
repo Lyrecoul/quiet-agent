@@ -990,9 +990,9 @@ body.sticky-prompt-mode .paper-sheet.has-paper-bg .user-row::after {
   display: none;
 }
 body.sticky-prompt-mode .paper-sheet.has-paper-bg .user-bubble {
-  background: color-mix(in srgb, var(--bg-user-bubble) 82%, transparent);
-  backdrop-filter: var(--glass-island-blur);
-  -webkit-backdrop-filter: var(--glass-island-blur);
+  background: color-mix(in srgb, var(--bg-user-bubble) 72%, transparent);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
   border: 1px solid var(--glass-outline);
   box-shadow: var(--glass-specular), var(--shadow-island);
 }
