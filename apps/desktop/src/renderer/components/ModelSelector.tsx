@@ -1,8 +1,17 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, Pin, Plus, Search, X } from 'lucide-react';
 import { THINKING_EFFORT_META, type ModelDefinition, type ProviderId } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { ProviderBrandIcon } from './icons/BrandAndProviderIcons';
+import {
+  isPointInSafeCorridor,
+  resolveSidePanelRect,
+  SUBMENU_AIM_ADVANCE_PX,
+  SUBMENU_AIM_DWELL_MS,
+  SUBMENU_AIM_IDLE_EXPIRE_MS,
+  type AimPoint,
+  type AimRect,
+} from '../utils/submenuAim';
 
 const BUILTIN_TAB_LABELS: Record<string, string> = {
   pinned: '常用',
@@ -68,10 +77,23 @@ export function ModelSelector() {
   const [popoverPhase, setPopoverPhase] = useState<'closed' | 'open' | 'closing'>('closed');
   const [sidePhase, setSidePhase] = useState<'closed' | 'open' | 'closing'>('closed');
   const [confirmFlash, setConfirmFlash] = useState(false);
+  const [isAimingSide, setIsAimingSide] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const sidePanelRef = useRef<HTMLDivElement | null>(null);
   const lastDrilledModelRef = useRef<ModelDefinition | null>(null);
+
+  // Safe-corridor (menu-aim) refs to prevent accidental model switches during diagonal movement to the side panel
+  const drilledIdRef = useRef<string | null>(drilledId);
+  drilledIdRef.current = drilledId;
+  const lastDrilledPosRef = useRef<AimPoint | null>(null);
+  const corridorOriginRef = useRef<AimPoint | null>(null);
+  const corridorUpdatedAtRef = useRef<number>(0);
+  const lastAimProgressXRef = useRef<number>(-Infinity);
+  const pendingModelIdRef = useRef<string | null>(null);
+  const dwellTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isOpen = activePopover === 'model';
   const currentModel = models.find((m) => m.id === activeModelId) ?? models[0] ?? null;
@@ -80,6 +102,171 @@ export function ModelSelector() {
     lastDrilledModelRef.current = liveDrilledModel;
   }
   const renderedDrilledModel = liveDrilledModel ?? (sidePhase === 'closing' ? lastDrilledModelRef.current : null);
+
+  const commitDrilledId = useCallback(
+    (nextId: string | null) => {
+      drilledIdRef.current = nextId;
+      setModelSideDrilledId(nextId);
+    },
+    [setModelSideDrilledId]
+  );
+
+  const clearDwellTimer = useCallback(() => {
+    if (dwellTimerRef.current !== null) {
+      clearTimeout(dwellTimerRef.current);
+      dwellTimerRef.current = null;
+    }
+  }, []);
+
+  const resetAimState = useCallback(() => {
+    clearDwellTimer();
+    pendingModelIdRef.current = null;
+    corridorOriginRef.current = null;
+    corridorUpdatedAtRef.current = 0;
+    lastAimProgressXRef.current = -Infinity;
+    setIsAimingSide(false);
+  }, [clearDwellTimer]);
+
+  const getSidePanelTargetRect = useCallback((): AimRect | null => {
+    const sideRect = sidePanelRef.current?.getBoundingClientRect() ?? null;
+    const popoverRect = popoverRef.current?.getBoundingClientRect() ?? null;
+    return resolveSidePanelRect(sideRect, popoverRect);
+  }, []);
+
+  const schedulePendingCommit = useCallback(
+    (targetId: string) => {
+      clearDwellTimer();
+      pendingModelIdRef.current = targetId;
+      dwellTimerRef.current = setTimeout(() => {
+        dwellTimerRef.current = null;
+        const pendingId = pendingModelIdRef.current;
+        if (!pendingId) return;
+        pendingModelIdRef.current = null;
+        corridorOriginRef.current = null;
+        corridorUpdatedAtRef.current = 0;
+        lastAimProgressXRef.current = -Infinity;
+        setIsAimingSide(false);
+        commitDrilledId(pendingId);
+      }, SUBMENU_AIM_DWELL_MS);
+    },
+    [clearDwellTimer, commitDrilledId]
+  );
+
+  const handleCandidateRowEnter = useCallback(
+    (modelId: string, point: AimPoint, openWhenClosed: boolean) => {
+      const currentDrilled = drilledIdRef.current;
+      if (!currentDrilled) {
+        if (!openWhenClosed) return;
+        resetAimState();
+        lastDrilledPosRef.current = point;
+        commitDrilledId(modelId);
+        return;
+      }
+
+      if (currentDrilled === modelId) {
+        resetAimState();
+        lastDrilledPosRef.current = point;
+        return;
+      }
+
+      const now = performance.now();
+      if (
+        corridorOriginRef.current &&
+        corridorUpdatedAtRef.current > 0 &&
+        now - corridorUpdatedAtRef.current > SUBMENU_AIM_IDLE_EXPIRE_MS
+      ) {
+        corridorOriginRef.current = null;
+        corridorUpdatedAtRef.current = 0;
+        lastAimProgressXRef.current = -Infinity;
+      }
+
+      const origin = corridorOriginRef.current ?? lastDrilledPosRef.current;
+      const targetRect = getSidePanelTargetRect();
+
+      if (origin && targetRect && isPointInSafeCorridor(point, origin, targetRect)) {
+        if (!corridorOriginRef.current) {
+          corridorOriginRef.current = origin;
+          corridorUpdatedAtRef.current = now;
+          lastAimProgressXRef.current = Math.max(origin.x, point.x);
+          setIsAimingSide(true);
+          schedulePendingCommit(modelId);
+        } else {
+          const madeRightwardProgress = point.x > lastAimProgressXRef.current;
+          if (madeRightwardProgress) {
+            lastAimProgressXRef.current = point.x;
+            corridorUpdatedAtRef.current = now;
+            if (point.x - corridorOriginRef.current.x >= SUBMENU_AIM_ADVANCE_PX) {
+              corridorOriginRef.current = point;
+            }
+          }
+          setIsAimingSide(true);
+          if (
+            pendingModelIdRef.current !== modelId ||
+            madeRightwardProgress ||
+            dwellTimerRef.current === null
+          ) {
+            schedulePendingCommit(modelId);
+          }
+        }
+        return;
+      }
+
+      resetAimState();
+      lastDrilledPosRef.current = point;
+      commitDrilledId(modelId);
+    },
+    [commitDrilledId, getSidePanelTargetRect, resetAimState, schedulePendingCommit]
+  );
+
+  // Clear aim state whenever popover or companion panel closes
+  useEffect(() => {
+    if (!isOpen || !drilledId) {
+      resetAimState();
+      lastDrilledPosRef.current = null;
+    }
+  }, [isOpen, drilledId, resetAimState]);
+
+  // Continuously evaluate safe-corridor escape while gliding toward the right-side panel
+  useEffect(() => {
+    if (!isOpen || !drilledId) return;
+
+    const onWindowMouseMove = (e: MouseEvent) => {
+      const origin = corridorOriginRef.current;
+      if (!origin) return;
+
+      const point: AimPoint = { x: e.clientX, y: e.clientY };
+      const now = performance.now();
+      const targetRect = getSidePanelTargetRect();
+
+      if (
+        !targetRect ||
+        (corridorUpdatedAtRef.current > 0 && now - corridorUpdatedAtRef.current > SUBMENU_AIM_IDLE_EXPIRE_MS) ||
+        !isPointInSafeCorridor(point, origin, targetRect)
+      ) {
+        const pendingId = pendingModelIdRef.current;
+        resetAimState();
+        if (pendingId && pendingId !== drilledIdRef.current) {
+          lastDrilledPosRef.current = point;
+          commitDrilledId(pendingId);
+        }
+        return;
+      }
+
+      if (point.x > lastAimProgressXRef.current) {
+        lastAimProgressXRef.current = point.x;
+        corridorUpdatedAtRef.current = now;
+        if (point.x - origin.x >= SUBMENU_AIM_ADVANCE_PX) {
+          corridorOriginRef.current = point;
+        }
+        if (pendingModelIdRef.current) {
+          schedulePendingCommit(pendingModelIdRef.current);
+        }
+      }
+    };
+
+    window.addEventListener('mousemove', onWindowMouseMove, { passive: true });
+    return () => window.removeEventListener('mousemove', onWindowMouseMove);
+  }, [isOpen, drilledId, commitDrilledId, getSidePanelTargetRect, resetAimState, schedulePendingCommit]);
 
   // Keep active tab synced whenever Settings enables/disables providers or models
   useEffect(() => {
@@ -134,6 +321,7 @@ export function ModelSelector() {
     return () => {
       if (confirmRafRef.current) cancelAnimationFrame(confirmRafRef.current);
       if (confirmTimerRef.current !== null) clearTimeout(confirmTimerRef.current);
+      if (dwellTimerRef.current !== null) clearTimeout(dwellTimerRef.current);
     };
   }, []);
 
@@ -291,28 +479,42 @@ export function ModelSelector() {
       }
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        resetAimState();
+        lastDrilledPosRef.current = null;
         setKbIndex((i) => Math.min(filteredModels.length - 1, i + 1));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
+        resetAimState();
+        lastDrilledPosRef.current = null;
         setKbIndex((i) => Math.max(0, i - 1));
       } else if (e.key === 'ArrowRight') {
         const focused = filteredModels[kbIndex] ?? currentModel;
-        if (focused) setModelSideDrilledId(focused.id);
+        if (focused) {
+          resetAimState();
+          lastDrilledPosRef.current = null;
+          commitDrilledId(focused.id);
+        }
       } else if (e.key === 'ArrowLeft' && drilledId) {
         e.preventDefault();
-        setModelSideDrilledId(null);
+        resetAimState();
+        lastDrilledPosRef.current = null;
+        commitDrilledId(null);
       } else if (e.key === 'Enter' && kbIndex >= 0 && filteredModels[kbIndex]) {
         e.preventDefault();
+        resetAimState();
+        lastDrilledPosRef.current = null;
         selectModel(filteredModels[kbIndex]!.id);
         triggerQuietConfirm();
         setActivePopover(null);
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        resetAimState();
+        lastDrilledPosRef.current = null;
         if (searchOpen) {
           setSearchOpen(false);
           setSearchQuery('');
         } else if (drilledId) {
-          setModelSideDrilledId(null);
+          commitDrilledId(null);
         } else {
           setActivePopover(null);
         }
@@ -320,10 +522,12 @@ export function ModelSelector() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, searchOpen, filteredModels, kbIndex, drilledId, currentModel, selectModel, setActivePopover, setModelSideDrilledId]);
+  }, [isOpen, searchOpen, filteredModels, kbIndex, drilledId, currentModel, selectModel, setActivePopover, commitDrilledId, resetAimState]);
 
   const openList = (e: React.MouseEvent) => {
     e.stopPropagation();
+    resetAimState();
+    lastDrilledPosRef.current = null;
     if (isOpen && !drilledId) {
       setActivePopover(null);
       return;
@@ -333,12 +537,14 @@ export function ModelSelector() {
         ? currentModel.providerId
         : providerTabs.find((t) => t.id !== 'pinned')?.id) ?? 'pinned';
     setProviderTab(targetTab);
-    setModelSideDrilledId(null);
+    commitDrilledId(null);
     setActivePopover('model');
   };
 
   const openDrill = (e: React.MouseEvent) => {
     e.stopPropagation();
+    resetAimState();
+    lastDrilledPosRef.current = null;
     if (!currentModel) {
       openSettings('providers');
       return;
@@ -347,9 +553,16 @@ export function ModelSelector() {
       setActivePopover(null);
       return;
     }
+    if (e.detail > 0) {
+      const clickPoint: AimPoint = { x: e.clientX, y: e.clientY };
+      lastDrilledPosRef.current = clickPoint;
+      corridorOriginRef.current = clickPoint;
+      corridorUpdatedAtRef.current = performance.now();
+      lastAimProgressXRef.current = clickPoint.x;
+    }
     setProviderTab(currentModel.providerId);
     setActivePopover('model');
-    setModelSideDrilledId(currentModel.id);
+    commitDrilledId(currentModel.id);
   };
 
   const activeGroupLabel =
@@ -418,6 +631,7 @@ export function ModelSelector() {
 
       {/* Bottom-Gravity Model Selector Popover */}
       <div
+        ref={popoverRef}
         className={`popover elevated-popover model-popover${popoverPhase === 'open' ? ' open' : popoverPhase === 'closing' ? ' closing' : ''}`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -429,7 +643,11 @@ export function ModelSelector() {
             </span>
           </div>
 
-          <div className="ms-list" role="listbox">
+          <div
+            className={`ms-list${isAimingSide ? ' aiming-side' : ''}`}
+            role="listbox"
+            onScroll={() => resetAimState()}
+          >
             {filteredModels.length === 0 ? (
               <div className="ms-empty">
                 {providerTab === 'pinned' && !searchQuery
@@ -449,10 +667,24 @@ export function ModelSelector() {
                     role="option"
                     aria-selected={isSelected}
                     className={`model-row${isSelected ? ' selected' : ''}${isDrilled ? ' side-target' : ''}${idx === kbIndex ? ' kb-focus' : ''}`}
-                    onMouseEnter={() => {
-                      if (drilledId && drilledId !== m.id) setModelSideDrilledId(m.id);
+                    onMouseEnter={(e) => {
+                      handleCandidateRowEnter(m.id, { x: e.clientX, y: e.clientY }, false);
+                    }}
+                    onMouseMove={(e) => {
+                      if (drilledIdRef.current === m.id) {
+                        lastDrilledPosRef.current = { x: e.clientX, y: e.clientY };
+                      }
+                    }}
+                    onMouseLeave={() => {
+                      if (pendingModelIdRef.current === m.id) {
+                        pendingModelIdRef.current = null;
+                        clearDwellTimer();
+                        setIsAimingSide(false);
+                      }
                     }}
                     onClick={() => {
+                      resetAimState();
+                      lastDrilledPosRef.current = null;
                       selectModel(m.id);
                       triggerQuietConfirm();
                       setActivePopover(null);
@@ -481,10 +713,14 @@ export function ModelSelector() {
                       type="button"
                       className="param-chip"
                       title="展开右侧思考强度面板 (→)"
-                      onMouseEnter={() => setModelSideDrilledId(m.id)}
+                      onMouseEnter={(e) => {
+                        handleCandidateRowEnter(m.id, { x: e.clientX, y: e.clientY }, true);
+                      }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setModelSideDrilledId(m.id);
+                        resetAimState();
+                        lastDrilledPosRef.current = { x: e.clientX, y: e.clientY };
+                        commitDrilledId(m.id);
                       }}
                     >
                       {formatParam(m)} ›
@@ -509,6 +745,8 @@ export function ModelSelector() {
                           className={`provider-tab${active ? ' active' : ''}`}
                           title={tab.label}
                           onClick={() => {
+                            resetAimState();
+                            lastDrilledPosRef.current = null;
                             setProviderTab(tab.id);
                             setKbIndex(-1);
                           }}
@@ -553,7 +791,11 @@ export function ModelSelector() {
                 type="text"
                 placeholder="搜索全部厂商模型（如 opus / flash / 1M）…"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  resetAimState();
+                  lastDrilledPosRef.current = null;
+                  setSearchQuery(e.target.value);
+                }}
               />
               <button
                 type="button"
@@ -561,6 +803,8 @@ export function ModelSelector() {
                 style={{ width: 20, height: 20 }}
                 title="退出搜索 (Esc)"
                 onClick={() => {
+                  resetAimState();
+                  lastDrilledPosRef.current = null;
                   setSearchOpen(false);
                   setSearchQuery('');
                 }}
@@ -573,7 +817,12 @@ export function ModelSelector() {
 
         {/* Right-Side Companion Thinking Effort Panel */}
         <div
+          ref={sidePanelRef}
           className={`model-side-panel elevated-popover${sidePhase === 'open' ? ' open' : sidePhase === 'closing' ? ' closing' : ''}`}
+          onMouseEnter={() => {
+            resetAimState();
+            lastDrilledPosRef.current = null;
+          }}
         >
           {renderedDrilledModel && (
             <>
