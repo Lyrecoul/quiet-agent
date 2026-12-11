@@ -1,7 +1,8 @@
-import { memo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  ChevronRight,
   FilePenLine,
   FilePlus2,
   FileText,
@@ -23,17 +24,26 @@ import { HighlightedCode } from './HighlightedCode';
 interface ApprovalCardProps {
   approval: ApprovalItemState;
   onResolve: (resolution: ApprovalResolution) => void;
+  /** Optional queue indicator when multiple pending approvals are active simultaneously. */
+  queueLabel?: string;
 }
 
-const TOOL_META: Record<string, { label: string; icon: typeof Terminal }> = {
-  run_command: { label: '执行终端命令', icon: Terminal },
-  write_file: { label: '写入文件', icon: FilePlus2 },
-  edit_file: { label: '编辑文件', icon: FilePenLine },
-  read_file: { label: '读取文件', icon: FileText },
-  list_dir: { label: '列出目录', icon: FolderOpen },
-  grep_search: { label: '检索工作区', icon: Search },
-  search_web: { label: '联网搜索', icon: Globe },
-  scrape_web: { label: '抓取网页', icon: FileText },
+interface ApprovalStackProps {
+  approvals: ApprovalItemState[];
+  onResolve: (approvalId: string, resolution: ApprovalResolution) => void;
+}
+
+type HistoryFilter = 'all' | 'manual' | 'auto' | 'rejected';
+
+const TOOL_META: Record<string, { label: string; shortVerb: string; icon: typeof Terminal }> = {
+  run_command: { label: '执行终端命令', shortVerb: '运行', icon: Terminal },
+  write_file: { label: '写入文件', shortVerb: '写入', icon: FilePlus2 },
+  edit_file: { label: '编辑文件', shortVerb: '编辑', icon: FilePenLine },
+  read_file: { label: '读取文件', shortVerb: '读取', icon: FileText },
+  list_dir: { label: '列出目录', shortVerb: '列出目录', icon: FolderOpen },
+  grep_search: { label: '检索工作区', shortVerb: '检索', icon: Search },
+  search_web: { label: '联网搜索', shortVerb: '联网搜索', icon: Globe },
+  scrape_web: { label: '抓取网页', shortVerb: '抓取网页', icon: FileText },
 };
 
 const RISK_META: Record<ToolRiskLevel, { label: string; tone: 'neutral' | 'warn' | 'danger' }> = {
@@ -89,6 +99,14 @@ const DECISION_LABELS: Record<ApprovalDecision | 'auto_approved', string> = {
   auto_approved: '已自动放行',
 };
 
+const COMPACT_DECISION_LABELS: Record<ApprovalDecision | 'auto_approved', string> = {
+  reject: '已拒绝',
+  allow_once: '允许一次',
+  allow_session: '会话放行',
+  allow_always: '永久规则',
+  auto_approved: '自动放行',
+};
+
 function truncateLines(text: string, maxLines: number): { preview: string; truncated: boolean; totalLines: number } {
   const lines = text.split('\n');
   if (lines.length <= maxLines) {
@@ -101,14 +119,503 @@ function truncateLines(text: string, maxLines: number): { preview: string; trunc
   };
 }
 
-export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
+function getFullCommandOrTarget(approval: ApprovalItemState): string {
+  if (approval.toolName === 'run_command' && typeof approval.args?.command === 'string') {
+    return approval.args.command.trim();
+  }
+  if (typeof approval.args?.path === 'string' && approval.args.path.trim()) {
+    return approval.args.path.trim();
+  }
+  const raw = approval.command.trim();
+  const redundantPrefix = `${approval.toolName} · `;
+  if (raw.startsWith(redundantPrefix)) {
+    return raw.slice(redundantPrefix.length).trim();
+  }
+  return raw;
+}
+
+function formatSingleLineTarget(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const lines = trimmed.split(/\r?\n/);
+  const first = lines[0]!.trim();
+  return lines.length > 1 ? `${first} …` : first;
+}
+
+function getResolvedStatusMeta(approval: ApprovalItemState, compact = false): {
+  isRejected: boolean;
+  isAutoDm: boolean;
+  isAutoRule: boolean;
+  label: string;
+  tone: 'danger' | 'accent' | 'success';
+} {
+  const isRejected = approval.decision === 'reject';
+  const isAutoDm = approval.phase === 'auto_approved' && approval.resolutionSource === 'decision_model';
+  const isAutoRule = approval.phase === 'auto_approved' && approval.resolutionSource === 'rule';
+
+  let label: string;
+  if (isAutoDm) {
+    const pct = approval.decisionModel?.confidence
+      ? ` ${Math.round(approval.decisionModel.confidence * 100)}%`
+      : '';
+    label = compact ? `AI 放行${pct}` : `决策模型放行${pct ? ` ·${pct}` : ''}`;
+  } else if (isAutoRule) {
+    label = compact ? '规则放行' : '规则自动放行';
+  } else if (approval.decision) {
+    label = compact ? COMPACT_DECISION_LABELS[approval.decision] : DECISION_LABELS[approval.decision];
+  } else {
+    label = '已处理';
+  }
+
+  return {
+    isRejected,
+    isAutoDm,
+    isAutoRule,
+    label,
+    tone: isRejected ? 'danger' : isAutoDm ? 'accent' : 'success',
+  };
+}
+
+function ApprovalAuditDetails({ approval }: { approval: ApprovalItemState }) {
+  const fullTarget = getFullCommandOrTarget(approval);
+  const isCommand = approval.toolName === 'run_command';
+  const showCommandBlock = isCommand && Boolean(fullTarget);
+
+  return (
+    <div className="approval-history-detail-card">
+      {showCommandBlock && (
+        <div className="approval-history-cmd-block">
+          <span className="trace-cmd-prompt mono">$</span>
+          <HighlightedCode code={fullTarget} language="bash" className="trace-cmd-code" />
+        </div>
+      )}
+      <div className="approval-history-meta-list">
+        {!showCommandBlock && fullTarget && (
+          <div className="approval-meta-line">
+            <span className="approval-meta-k">执行目标</span>
+            <span className="approval-cmd mono">{fullTarget}</span>
+          </div>
+        )}
+        {isCommand && (
+          <div className="approval-meta-line">
+            <span className="approval-meta-k">运行环境</span>
+            <span>
+              {approval.bypassSandbox
+                ? '沙盒外（宿主机直跑）'
+                : approval.sandboxPlanned
+                  ? `隔离沙盒 · ${approval.sandboxBackend ?? 'os'}`
+                  : '宿主机'}
+            </span>
+          </div>
+        )}
+        {approval.reason && (
+          <div className="approval-meta-line">
+            <span className="approval-meta-k">策略说明</span>
+            <span>{approval.reason}</span>
+          </div>
+        )}
+        {approval.decisionModel && (
+          <div className="approval-meta-line">
+            <span className="approval-meta-k">决策模型</span>
+            <span>
+              {approval.decisionModel.modelName}
+              {approval.decisionModel.confidence > 0
+                ? `（置信度 ${Math.round(approval.decisionModel.confidence * 100)}%）`
+                : ''}
+              {approval.decisionModel.reason ? ` · ${approval.decisionModel.reason}` : ''}
+            </span>
+          </div>
+        )}
+        {approval.feedback && (
+          <div className="approval-meta-line">
+            <span className="approval-meta-k">拒绝说明</span>
+            <span>{approval.feedback}</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const ApprovalHistoryRow = memo(function ApprovalHistoryRow({
+  approval,
+  isExpanded,
+  onToggle,
+}: {
+  approval: ApprovalItemState;
+  isExpanded: boolean;
+  onToggle: (id: string) => void;
+}) {
+  const [renderBody, setRenderBody] = useState(isExpanded);
+  useEffect(() => {
+    if (isExpanded) {
+      setRenderBody(true);
+      return;
+    }
+    if (!renderBody) return;
+    const timer = setTimeout(() => setRenderBody(false), 260);
+    return () => clearTimeout(timer);
+  }, [isExpanded, renderBody]);
+
+  const meta = TOOL_META[approval.toolName] ?? {
+    label: `调用工具 ${approval.toolName}`,
+    shortVerb: approval.toolName,
+    icon: ShieldAlert,
+  };
+  const status = getResolvedStatusMeta(approval, true);
+  const fullTarget = getFullCommandOrTarget(approval);
+  const singleLineTarget = formatSingleLineTarget(fullTarget);
+
+  return (
+    <div
+      className={`approval-history-item${isExpanded ? ' is-expanded' : ''}${
+        status.isRejected ? ' is-rejected' : ''
+      }`}
+    >
+      <button
+        type="button"
+        className="approval-history-row"
+        aria-expanded={isExpanded}
+        onClick={() => onToggle(approval.id)}
+      >
+        <span className="approval-history-row-left">
+          {status.isRejected ? (
+            <X size={12.5} strokeWidth={2} className="approval-status-ico danger" />
+          ) : status.isAutoDm ? (
+            <Sparkles size={12.5} strokeWidth={1.7} className="approval-status-ico accent" />
+          ) : (
+            <Check size={12.5} strokeWidth={2} className="approval-status-ico success" />
+          )}
+          <span className="approval-history-verb">{meta.shortVerb}</span>
+          {singleLineTarget && (
+            <span
+              className="approval-history-target approval-cmd mono truncate"
+              title={fullTarget}
+            >
+              {singleLineTarget}
+            </span>
+          )}
+        </span>
+        <span className="approval-history-row-right">
+          {approval.toolName === 'run_command' && approval.bypassSandbox && (
+            <span className="approval-history-env warn">沙盒外</span>
+          )}
+          <span className={`approval-history-status ${status.tone}`}>{status.label}</span>
+          <ChevronRight
+            size={12}
+            strokeWidth={1.6}
+            className={`approval-history-row-chevron${isExpanded ? ' open' : ''}`}
+          />
+        </span>
+      </button>
+
+      <div className="approval-history-detail-shell" aria-hidden={!isExpanded}>
+        <div className="approval-history-detail-inner">
+          {renderBody && (
+            <div className="approval-history-detail-pad">
+              <ApprovalAuditDetails approval={approval} />
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const ApprovalHistoryBlock = memo(function ApprovalHistoryBlock({
+  approvals,
+}: {
+  approvals: ApprovalItemState[];
+}) {
+  const [open, setOpen] = useState(false);
+  const [renderContent, setRenderContent] = useState(false);
+  const [filter, setFilter] = useState<HistoryFilter>('all');
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (open) {
+      setRenderContent(true);
+      return;
+    }
+    if (!renderContent) return;
+    const timer = setTimeout(() => setRenderContent(false), 280);
+    return () => clearTimeout(timer);
+  }, [open, renderContent]);
+
+  const stats = useMemo(() => {
+    let manualApproved = 0;
+    let autoApproved = 0;
+    let rejected = 0;
+    let autoDm = 0;
+    for (const item of approvals) {
+      if (item.decision === 'reject') {
+        rejected += 1;
+      } else if (item.phase === 'auto_approved') {
+        autoApproved += 1;
+        if (item.resolutionSource === 'decision_model') autoDm += 1;
+      } else {
+        manualApproved += 1;
+      }
+    }
+    return { manualApproved, autoApproved, rejected, autoDm };
+  }, [approvals]);
+
+  const categoryCount =
+    (stats.manualApproved > 0 ? 1 : 0) +
+    (stats.autoApproved > 0 ? 1 : 0) +
+    (stats.rejected > 0 ? 1 : 0);
+
+  const showFilters = approvals.length >= 5 && categoryCount >= 2;
+
+  const activeFilter: HistoryFilter =
+    !showFilters ||
+    (filter === 'manual' && stats.manualApproved === 0) ||
+    (filter === 'auto' && stats.autoApproved === 0) ||
+    (filter === 'rejected' && stats.rejected === 0)
+      ? 'all'
+      : filter;
+
+  const visibleApprovals = useMemo(() => {
+    if (activeFilter === 'all') return approvals;
+    if (activeFilter === 'rejected') return approvals.filter((a) => a.decision === 'reject');
+    if (activeFilter === 'auto') {
+      return approvals.filter((a) => a.decision !== 'reject' && a.phase === 'auto_approved');
+    }
+    return approvals.filter((a) => a.decision !== 'reject' && a.phase !== 'auto_approved');
+  }, [approvals, activeFilter]);
+
+  const handleToggleRow = useCallback((id: string) => {
+    setExpandedRows((prev) => ({
+      ...prev,
+      [id]: !prev[id],
+    }));
+  }, []);
+
+  if (approvals.length === 0) return null;
+
+  // Single resolved item: 1-line whisper-quiet toggle that opens its audit detail directly (1 click)
+  if (approvals.length === 1) {
+    const single = approvals[0]!;
+    const meta = TOOL_META[single.toolName] ?? {
+      label: `调用工具 ${single.toolName}`,
+      shortVerb: single.toolName,
+      icon: ShieldAlert,
+    };
+    const status = getResolvedStatusMeta(single, false);
+    const fullTarget = getFullCommandOrTarget(single);
+    const singleLineTarget = formatSingleLineTarget(fullTarget);
+
+    return (
+      <div className={`approval-history${open ? ' open' : ''}${status.isRejected ? ' has-rejected' : ''}`}>
+        <button
+          type="button"
+          className="approval-history-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          {status.isRejected ? (
+            <ShieldAlert size={13.5} strokeWidth={1.6} className="approval-history-ico danger" />
+          ) : status.isAutoDm ? (
+            <Sparkles size={13.5} strokeWidth={1.6} className="approval-history-ico accent" />
+          ) : (
+            <ShieldCheck size={13.5} strokeWidth={1.55} className="approval-history-ico" />
+          )}
+          <span className={`approval-history-headline${status.isRejected ? ' danger' : ''}`}>
+            {status.label}
+          </span>
+          <span className="approval-history-dot" aria-hidden="true">·</span>
+          <span className="approval-history-verb-inline">{meta.shortVerb}</span>
+          {singleLineTarget && (
+            <span
+              className="approval-history-single-cmd approval-cmd mono truncate"
+              title={fullTarget}
+            >
+              {singleLineTarget}
+            </span>
+          )}
+          <ChevronDown size={13} strokeWidth={1.5} className="approval-history-chevron" />
+        </button>
+
+        <div className="approval-history-shell" aria-hidden={!open}>
+          <div className="approval-history-inner">
+            {renderContent && (
+              <div className="approval-history-panel single">
+                <ApprovalAuditDetails approval={single} />
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Multiple resolved items: always collapsed into 1 compact summary line with smooth expandable timeline
+  const hasRejected = stats.rejected > 0;
+  const allAutoDm =
+    stats.autoDm === approvals.length && stats.manualApproved === 0 && stats.rejected === 0;
+
+  return (
+    <div className={`approval-history${open ? ' open' : ''}${hasRejected ? ' has-rejected' : ''}`}>
+      <button
+        type="button"
+        className="approval-history-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {hasRejected ? (
+          <ShieldAlert size={13.5} strokeWidth={1.6} className="approval-history-ico danger" />
+        ) : allAutoDm ? (
+          <Sparkles size={13.5} strokeWidth={1.6} className="approval-history-ico accent" />
+        ) : (
+          <ShieldCheck size={13.5} strokeWidth={1.55} className="approval-history-ico" />
+        )}
+        <span className="approval-history-headline">审批记录 {approvals.length} 项</span>
+        <span className="approval-history-breakdown">
+          {stats.manualApproved > 0 && (
+            <span className="approval-history-stat">· 已允许 {stats.manualApproved}</span>
+          )}
+          {stats.autoApproved > 0 && (
+            <span className="approval-history-stat">· 自动放行 {stats.autoApproved}</span>
+          )}
+          {stats.rejected > 0 && (
+            <span className="approval-history-stat danger">· 已拒绝 {stats.rejected}</span>
+          )}
+        </span>
+        <ChevronDown size={13} strokeWidth={1.5} className="approval-history-chevron" />
+      </button>
+
+      <div className="approval-history-shell" aria-hidden={!open}>
+        <div className="approval-history-inner">
+          {renderContent && (
+            <div className="approval-history-panel">
+              {showFilters && (
+                <div className="approval-history-filters" role="tablist" aria-label="筛选审批记录">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeFilter === 'all'}
+                    className={`approval-filter-chip${activeFilter === 'all' ? ' active' : ''}`}
+                    onClick={() => setFilter('all')}
+                  >
+                    全部 {approvals.length}
+                  </button>
+                  {stats.manualApproved > 0 && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeFilter === 'manual'}
+                      className={`approval-filter-chip${activeFilter === 'manual' ? ' active' : ''}`}
+                      onClick={() => setFilter('manual')}
+                    >
+                      人工允许 {stats.manualApproved}
+                    </button>
+                  )}
+                  {stats.autoApproved > 0 && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeFilter === 'auto'}
+                      className={`approval-filter-chip${activeFilter === 'auto' ? ' active' : ''}`}
+                      onClick={() => setFilter('auto')}
+                    >
+                      自动放行 {stats.autoApproved}
+                    </button>
+                  )}
+                  {stats.rejected > 0 && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeFilter === 'rejected'}
+                      className={`approval-filter-chip danger${activeFilter === 'rejected' ? ' active' : ''}`}
+                      onClick={() => setFilter('rejected')}
+                    >
+                      已拒绝 {stats.rejected}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="approval-history-list">
+                {visibleApprovals.map((appr) => (
+                  <ApprovalHistoryRow
+                    key={appr.id}
+                    approval={appr}
+                    isExpanded={Boolean(expandedRows[appr.id])}
+                    onToggle={handleToggleRow}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export const ApprovalStack = memo(function ApprovalStack({
+  approvals,
+  onResolve,
+}: ApprovalStackProps) {
+  const { resolvedApprovals, activeApprovals } = useMemo(() => {
+    const resolved: ApprovalItemState[] = [];
+    const active: ApprovalItemState[] = [];
+    for (const appr of approvals) {
+      if (appr.phase === 'resolved' || appr.phase === 'auto_approved') {
+        resolved.push(appr);
+      } else {
+        active.push(appr);
+      }
+    }
+    return { resolvedApprovals: resolved, activeApprovals: active };
+  }, [approvals]);
+
+  if (approvals.length === 0) return null;
+
+  const isHistoryOnly = activeApprovals.length === 0 && resolvedApprovals.length > 0;
+  const pendingApprovals = activeApprovals.filter((a) => a.phase === 'pending');
+
+  return (
+    <div className={`approval-stack${isHistoryOnly ? ' is-history-only' : ''}`}>
+      {resolvedApprovals.length > 0 && (
+        <ApprovalHistoryBlock approvals={resolvedApprovals} />
+      )}
+      {activeApprovals.map((appr) => {
+        const pendingIdx =
+          pendingApprovals.length > 1 && appr.phase === 'pending'
+            ? pendingApprovals.findIndex((p) => p.id === appr.id)
+            : -1;
+        const queueLabel =
+          pendingIdx >= 0 ? `待确认 ${pendingIdx + 1} / ${pendingApprovals.length}` : undefined;
+        return (
+          <ApprovalCard
+            key={appr.id}
+            approval={appr}
+            queueLabel={queueLabel}
+            onResolve={(resolution) => onResolve(appr.id, resolution)}
+          />
+        );
+      })}
+    </div>
+  );
+});
+
+export const ApprovalCard = memo(function ApprovalCard({
+  approval,
+  onResolve,
+  queueLabel,
+}: ApprovalCardProps) {
   const [bypassSandbox, setBypassSandbox] = useState(false);
   const [showRejectNote, setShowRejectNote] = useState(false);
   const [rejectNote, setRejectNote] = useState('');
   const [expandedDetail, setExpandedDetail] = useState(false);
   const [expandedResolved, setExpandedResolved] = useState(false);
 
-  const meta = TOOL_META[approval.toolName] ?? { label: `调用工具 ${approval.toolName}`, icon: ShieldAlert };
+  const meta = TOOL_META[approval.toolName] ?? {
+    label: `调用工具 ${approval.toolName}`,
+    shortVerb: approval.toolName,
+    icon: ShieldAlert,
+  };
   const ToolIcon = meta.icon;
   const risk = RISK_META[approval.riskLevel] ?? RISK_META.command_sensitive;
 
@@ -127,27 +634,13 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
     );
   }
 
-  // 2. Resolved / Auto-approved compact collapsible paper strip
+  // 2. Standalone resolved fallback (when ApprovalCard is rendered directly outside ApprovalStack)
   if (approval.phase === 'resolved' || approval.phase === 'auto_approved') {
-    const isRejected = approval.decision === 'reject';
-    const isAutoDm = approval.phase === 'auto_approved' && approval.resolutionSource === 'decision_model';
-    const isAutoRule = approval.phase === 'auto_approved' && approval.resolutionSource === 'rule';
-
-    const statusText = isAutoDm
-      ? `决策模型自动放行${
-          approval.decisionModel?.confidence
-            ? ` · ${Math.round(approval.decisionModel.confidence * 100)}%`
-            : ''
-        }`
-      : isAutoRule
-        ? '规则自动放行'
-        : approval.decision
-          ? DECISION_LABELS[approval.decision]
-          : '已处理';
+    const status = getResolvedStatusMeta(approval, false);
 
     return (
       <div
-        className={`approval-card resolved${isRejected ? ' is-rejected' : ' is-approved'}${
+        className={`approval-card resolved${status.isRejected ? ' is-rejected' : ' is-approved'}${
           expandedResolved ? ' open' : ''
         }`}
       >
@@ -158,9 +651,9 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
           onClick={() => setExpandedResolved((v) => !v)}
         >
           <div className="approval-resolved-left">
-            {isRejected ? (
+            {status.isRejected ? (
               <X size={13.5} strokeWidth={2} className="approval-status-ico danger" />
-            ) : isAutoDm ? (
+            ) : status.isAutoDm ? (
               <Sparkles size={13.5} strokeWidth={1.7} className="approval-status-ico accent" />
             ) : (
               <Check size={13.5} strokeWidth={2} className="approval-status-ico success" />
@@ -186,13 +679,7 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
                     : '宿主机'}
               </span>
             )}
-            <span
-              className={`approval-status-text${
-                isRejected ? ' danger' : isAutoDm ? ' accent' : ' success'
-              }`}
-            >
-              {statusText}
-            </span>
+            <span className={`approval-status-text ${status.tone}`}>{status.label}</span>
             <ChevronDown size={13} strokeWidth={1.6} className="approval-chevron" />
           </div>
         </button>
@@ -240,6 +727,7 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
   // 3. Pending manual approval card
   const flags = approval.riskFlags ?? [];
   const isHardBlocked = flags.some((f) => HARD_BLOCK_FLAGS.has(f));
+  const hasShellChain = flags.includes('shell_chain');
   const dm = approval.decisionModel;
   const isHighDanger = isHardBlocked || dm?.verdict === 'deny';
 
@@ -250,7 +738,7 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
 
   const ruleScopeLabel =
     approval.toolName === 'run_command' && approval.suggestedRulePattern
-      ? approval.suggestedRulePattern
+      ? `${approval.suggestedRulePattern} *`
       : approval.toolName;
 
   const submitDecision = (decision: ApprovalDecision) => {
@@ -387,6 +875,7 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
           </span>
           <span className="approval-head-title">{meta.label}</span>
           <span className={`approval-pill ${risk.tone}`}>{risk.label}</span>
+          {queueLabel && <span className="approval-pill neutral mono">{queueLabel}</span>}
         </div>
 
         <div className="approval-head-right">
@@ -428,9 +917,20 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
       {/* Structured Payload Preview */}
       {renderPayloadPreview()}
 
-      {/* Policy Reason & Decision Model Assessment */}
+      {/* Policy Reason, Rule Scope Preview & Decision Model Assessment */}
       <div className="approval-insights">
         {approval.reason && <div className="approval-reason-line">{approval.reason}</div>}
+        {canRememberRule && approval.toolName === 'run_command' && approval.suggestedRulePattern && (
+          <div className="approval-rule-hint">
+            <span>放行前缀</span>
+            <span className="approval-cmd mono">{ruleScopeLabel}</span>
+          </div>
+        )}
+        {!canRememberRule && !isHardBlocked && approval.toolName === 'run_command' && hasShellChain && (
+          <div className="approval-rule-hint muted">
+            含链式 / 管道 / 重定向符号，仅支持单次确认以防越权放行
+          </div>
+        )}
         {dm && (
           <div className={`approval-dm-box${dm.verdict === 'deny' ? ' danger' : ''}`}>
             <Sparkles size={12.5} strokeWidth={1.7} style={{ flexShrink: 0, marginTop: 1 }} />

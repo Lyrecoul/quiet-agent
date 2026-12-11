@@ -1034,7 +1034,8 @@ body.sticky-prompt-mode .paper-sheet.has-paper-bg .user-bubble-actions {
   -webkit-backdrop-filter: blur(8px);
 }
 .paper-sheet.has-paper-bg .trace-reasoning-card,
-.paper-sheet.has-paper-bg .trace-tool-card {
+.paper-sheet.has-paper-bg .trace-tool-card,
+.paper-sheet.has-paper-bg .approval-history-detail-card {
   background: color-mix(in srgb, var(--bg-surface) 88%, var(--bg-canvas));
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);

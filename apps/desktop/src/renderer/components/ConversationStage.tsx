@@ -35,7 +35,7 @@ import { GlisseSegmented } from './GlisseSegmented';
 import { ComposerIsland } from './ComposerIsland';
 import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
-import { ApprovalCard } from './ApprovalCard';
+import { ApprovalStack } from './ApprovalCard';
 import { HighlightedCode } from './HighlightedCode';
 import { formatModShortcut } from '../utils/platform';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
@@ -1242,6 +1242,13 @@ const TurnRow = memo(function TurnRow({
     }));
   }, []);
 
+  const handleResolveTurnApproval = useCallback(
+    (approvalId: string, resolution: ApprovalResolution) => {
+      onResolveApproval(turn.id, approvalId, resolution);
+    },
+    [onResolveApproval, turn.id]
+  );
+
   const streamedText = turn.streamChunks && turn.streamChunks.length > 0 ? turn.streamChunks.join('') : '';
 
   return (
@@ -1433,17 +1440,12 @@ const TurnRow = memo(function TurnRow({
         </div>
       )}
 
-      {/* Inline Minimalist Paper Approval Cards (supports multi-tool turns & Decision Model evaluation) */}
+      {/* Inline Minimalist Paper Approvals: collapsed 1-line history + active pending cards */}
       {turn.approvals && turn.approvals.length > 0 && (
-        <div className="approval-stack">
-          {turn.approvals.map((appr) => (
-            <ApprovalCard
-              key={appr.id}
-              approval={appr}
-              onResolve={(resolution) => onResolveApproval(turn.id, appr.id, resolution)}
-            />
-          ))}
-        </div>
+        <ApprovalStack
+          approvals={turn.approvals}
+          onResolve={handleResolveTurnApproval}
+        />
       )}
 
       {/* Frameless Editorial Serif Response */}
