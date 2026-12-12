@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
   ChevronRight,
   Code2,
   KeyRound,
@@ -18,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_MCP_TIMEOUT_MS,
+  formatMcpErrorMessage,
   isSensitiveKeyName,
   sanitizeMcpSlug,
   type McpServerSnapshot,
@@ -225,6 +225,43 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     return mcpServers[0] ?? null;
   }, [mcpServers, selectedId]);
 
+  const runtimeError = useMemo(() => {
+    if (!activeSnap?.runtime.lastError) return null;
+    return formatMcpErrorMessage(activeSnap.runtime.lastError, {
+      url: activeSnap.config.url,
+      command: activeSnap.config.command,
+      timeoutMs: activeSnap.config.timeoutMs,
+    });
+  }, [
+    activeSnap?.runtime.lastError,
+    activeSnap?.config.url,
+    activeSnap?.config.command,
+    activeSnap?.config.timeoutMs,
+  ]);
+
+  const lastRuntimeErrorRef = useRef<{ serverId: string; text: string } | null>(null);
+  if (activeSnap && runtimeError) {
+    lastRuntimeErrorRef.current = { serverId: activeSnap.config.id, text: runtimeError };
+  } else if (activeSnap && lastRuntimeErrorRef.current?.serverId !== activeSnap.config.id) {
+    lastRuntimeErrorRef.current = null;
+  }
+  const displayedRuntimeError =
+    runtimeError ??
+    (activeSnap && lastRuntimeErrorRef.current?.serverId === activeSnap.config.id
+      ? lastRuntimeErrorRef.current.text
+      : null);
+
+  const showTopNotice = Boolean(
+    notice &&
+      !(
+        !addingView &&
+        activeSnap &&
+        !notice.ok &&
+        runtimeError &&
+        notice.text === runtimeError
+      )
+  );
+
   const loadConfigIntoForm = (snap: McpServerSnapshot) => {
     const cfg = snap.config;
     setNameDraft(cfg.name);
@@ -338,13 +375,24 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
       const editingCfg = addingView ? undefined : activeSnap?.config;
       const input = buildInputFromForm(editingCfg);
       const res = await saveMcpServer(input, { connect: connectAfter });
-      flashNotice(res.ok, res.message);
       if (res.snapshot) {
         setSelectedId(res.snapshot.config.id);
         setAddingView(false);
         if (res.snapshot.runtime.status === 'error') {
           setLogsOpen(true);
         }
+      }
+      if (res.ok || !res.snapshot?.runtime.lastError) {
+        flashNotice(
+          res.ok,
+          res.ok
+            ? res.message
+            : formatMcpErrorMessage(res.message, {
+                url: input.url,
+                command: input.command,
+                timeoutMs: input.timeoutMs,
+              })
+        );
       }
     } finally {
       setBusyAction(null);
@@ -355,6 +403,7 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     if (busyAction) return;
     const nextEnabled = !snap.config.enabled;
     setBusyAction(`toggle:${snap.config.id}`);
+    setNotice(null);
     try {
       const res = await saveMcpServer(
         {
@@ -377,7 +426,19 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
         { connect: nextEnabled }
       );
       if (!res.ok) {
-        flashNotice(false, res.message);
+        if (res.snapshot?.runtime.status === 'error') {
+          setLogsOpen(true);
+        }
+        if (!res.snapshot?.runtime.lastError) {
+          flashNotice(
+            false,
+            formatMcpErrorMessage(res.message, {
+              url: snap.config.url,
+              command: snap.config.command,
+              timeoutMs: snap.config.timeoutMs,
+            })
+          );
+        }
       }
     } finally {
       setBusyAction(null);
@@ -393,8 +454,21 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
       const res = isConnected
         ? await disconnectMcpServer(snap.config.id)
         : await connectMcpServer(snap.config.id);
-      flashNotice(res.ok, res.message);
-      if (!res.ok) setLogsOpen(true);
+      if (res.ok) {
+        flashNotice(true, res.message);
+      } else {
+        setLogsOpen(true);
+        if (!res.snapshot?.runtime.lastError) {
+          flashNotice(
+            false,
+            formatMcpErrorMessage(res.message, {
+              url: snap.config.url,
+              command: snap.config.command,
+              timeoutMs: snap.config.timeoutMs,
+            })
+          );
+        }
+      }
     } finally {
       setBusyAction(null);
     }
@@ -406,7 +480,18 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     setNotice(null);
     try {
       const res = await refreshMcpTools(snap.config.id);
-      flashNotice(res.ok, res.message);
+      if (res.ok || !res.snapshot?.runtime.lastError) {
+        flashNotice(
+          res.ok,
+          res.ok
+            ? res.message
+            : formatMcpErrorMessage(res.message, {
+                url: snap.config.url,
+                command: snap.config.command,
+                timeoutMs: snap.config.timeoutMs,
+              })
+        );
+      }
     } finally {
       setBusyAction(null);
     }
@@ -827,7 +912,7 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
       {/* Right Column: Add / Import Wizard OR Selected Server Detail */}
       <div className="pm-detail-scroll-wrap">
         <div className="pm-detail-col" ref={detailScrollRef}>
-          <div className={`ext-notice-collapse${notice ? ' open' : ''}`} aria-hidden={!notice}>
+          <div className={`ext-notice-collapse${showTopNotice ? ' open' : ''}`} aria-hidden={!showTopNotice}>
             <div className="ext-notice-inner">
               {displayedNotice && (
                 <div className={`ext-callout ${displayedNotice.ok ? 'info' : 'err'}`}>
@@ -1004,19 +1089,30 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                   ) : (
                     <>
                       <PlugZap size={12} strokeWidth={1.6} />
-                      <span>{busyAction === 'connect' ? '连接中…' : '连接'}</span>
+                      <span>
+                        {activeSnap.runtime.status === 'connecting' || busyAction === 'connect'
+                          ? '连接中…'
+                          : '连接'}
+                      </span>
                     </>
                   )}
                 </button>
               </div>
             </div>
 
-            {activeSnap.runtime.lastError && (
-              <div className="ext-callout err">
-                <AlertTriangle size={14} strokeWidth={1.6} style={{ flexShrink: 0, marginTop: 1 }} />
-                <span>{activeSnap.runtime.lastError}</span>
+            <div
+              className={`ext-notice-collapse${runtimeError ? ' open' : ''}`}
+              aria-hidden={!runtimeError}
+            >
+              <div className="ext-notice-inner">
+                {displayedRuntimeError && (
+                  <div className="ext-callout err">
+                    <AlertTriangle size={14} strokeWidth={1.6} style={{ flexShrink: 0, marginTop: 1 }} />
+                    <span>{displayedRuntimeError}</span>
+                  </div>
+                )}
               </div>
-            )}
+            </div>
 
             {/* Section 1: Connection Config */}
             <section className="pm-section">
@@ -1176,22 +1272,24 @@ export function McpSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                   className="ext-collapse-toggle"
                   onClick={() => setLogsOpen((v) => !v)}
                 >
-                  {logsOpen ? (
-                    <ChevronDown size={13.5} strokeWidth={1.6} />
-                  ) : (
-                    <ChevronRight size={13.5} strokeWidth={1.6} />
-                  )}
+                  <ChevronRight
+                    size={13.5}
+                    strokeWidth={1.6}
+                    className={`ext-collapse-chevron${logsOpen ? ' open' : ''}`}
+                  />
                   <Terminal size={12.5} strokeWidth={1.5} />
                   <span>连接与诊断日志（{activeSnap.runtime.recentLogs.length}）</span>
                 </button>
 
-                {logsOpen && (
-                  <div className="ext-default-ref">
-                    <pre className="ext-default-ref-pre mono">
-                      {activeSnap.runtime.recentLogs.join('\n')}
-                    </pre>
+                <div className={`ext-collapse-panel${logsOpen ? ' open' : ''}`} aria-hidden={!logsOpen}>
+                  <div className="ext-collapse-panel-inner">
+                    <div className="ext-default-ref">
+                      <pre className="ext-default-ref-pre mono">
+                        {activeSnap.runtime.recentLogs.join('\n')}
+                      </pre>
+                    </div>
                   </div>
-                )}
+                </div>
               </section>
             )}
           </>

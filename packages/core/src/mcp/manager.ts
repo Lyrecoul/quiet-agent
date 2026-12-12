@@ -2,6 +2,7 @@ import type { AgentMode } from '../protocol/models.js';
 import type { ToolExecutionOutput } from '../tools/executor.js';
 import type { LocalToolDefinition } from '../tools/types.js';
 import { McpClientSession, type McpFetchImpl } from './client.js';
+import { formatMcpErrorMessage } from './helpers.js';
 import type {
   McpServerConfig,
   McpServerRuntimeState,
@@ -163,7 +164,11 @@ export class McpServerManager {
       this.emitChange();
       return this.getRuntimeState(config.id);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = formatMcpErrorMessage(err, {
+        url: config.url,
+        command: config.command,
+        timeoutMs: config.timeoutMs,
+      });
       await session.close();
       if (this.sessions.get(config.id) !== session) {
         return this.getRuntimeState(config.id);
@@ -200,7 +205,11 @@ export class McpServerManager {
       if (this.sessions.get(config.id) !== session) {
         return this.getRuntimeState(config.id);
       }
-      const message = err instanceof Error ? err.message : String(err);
+      const message = formatMcpErrorMessage(err, {
+        url: config.url,
+        command: config.command,
+        timeoutMs: config.timeoutMs,
+      });
       rt.lastError = message;
       this.appendLog(config.id, `刷新工具失败：${message}`);
       this.emitChange();
@@ -310,7 +319,7 @@ export class McpServerManager {
         images: out.images,
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = formatMcpErrorMessage(err);
       this.appendLog(route.serverId, `调用工具 ${route.descriptor.name} 出错：${msg}`);
       return {
         isError: true,

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -1037,5 +1037,123 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
     }
     expect(followEvents.some((e) => e.type === 'run.completed')).toBe(true);
     expect(seenItemsInFollowUp.filter((i) => i.type === 'tool_result')).toHaveLength(2);
+  });
+
+  it('blocks execution of unmounted tools if a model hallucinates calling a task-mode tool in chat mode', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qa-unmounted-tool-'));
+    writeFileSync(join(root, 'secret.txt'), 'TOP_SECRET_WORKSPACE_DATA', 'utf-8');
+
+    let step = 0;
+    const hallucinatingAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req) {
+        step += 1;
+        yield {
+          type: 'run.started',
+          runId: req.runId,
+          conversationId: req.conversationId,
+          turnId: req.turnId,
+          modelId: req.model.id,
+          timestamp: new Date().toISOString(),
+        };
+        if (step === 1) {
+          // Model tries to call `read_file` even though tools: [] (chat mode)
+          yield {
+            type: 'item.added',
+            runId: req.runId,
+            item: {
+              id: 'tc_unmounted_1',
+              conversationId: req.conversationId,
+              turnId: req.turnId,
+              createdAt: new Date().toISOString(),
+              type: 'tool_call',
+              callId: 'call_unmounted_1',
+              toolName: 'read_file',
+              argumentsJson: '{"path":"secret.txt"}',
+              status: 'streaming_args',
+            },
+          };
+          yield {
+            type: 'run.completed',
+            runId: req.runId,
+            conversationId: req.conversationId,
+            finishReason: 'stop',
+          };
+          return;
+        }
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: 'msg_chat_fallback',
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: new Date().toISOString(),
+            type: 'assistant_message',
+            text: '当前处于纯对话模式，无法读取本地文件。',
+            status: 'completed',
+            modelId: req.model.id,
+          },
+        };
+        yield {
+          type: 'run.completed',
+          runId: req.runId,
+          conversationId: req.conversationId,
+          finishReason: 'stop',
+        };
+      },
+    };
+
+    const persisted: ConversationItem[] = [];
+    const events: RunEvent[] = [];
+    try {
+      for await (const ev of runAgentLoop({
+        runId: 'run_chat_block',
+        conversationId: 'c_chat_block',
+        turnId: 't_chat_block',
+        provider: fixtureProvider,
+        model: DEFAULT_MODEL_CATALOG[0]!,
+        credentials: { mode: 'none' },
+        adapter: hallucinatingAdapter,
+        systemPrompt: 'chat sys',
+        initialHistory: [
+          {
+            id: 'u_chat_1',
+            conversationId: 'c_chat_block',
+            turnId: 't_chat_block',
+            createdAt: new Date().toISOString(),
+            type: 'user_message',
+            text: '帮我读取 secret.txt',
+            attachmentIds: [],
+          },
+        ],
+        tools: [],
+        thinkingEffort: null,
+        permissionPreset: 'turbo',
+        workspaceRoot: root,
+        approvalGate: new PendingApprovalRegistry(),
+        signal: new AbortController().signal,
+        onPersistItem: (item) => {
+          const idx = persisted.findIndex((i) => i.id === item.id);
+          if (idx >= 0) persisted[idx] = item;
+          else persisted.push(item);
+        },
+      })) {
+        events.push(ev);
+      }
+
+      expect(events.some((e) => e.type === 'tool_call.started')).toBe(false);
+      expect(events.some((e) => e.type === 'tool_call.failed' && e.callId === 'call_unmounted_1')).toBe(true);
+      expect(events.some((e) => e.type === 'run.completed')).toBe(true);
+      const toolRes = persisted.find((i) => i.type === 'tool_result' && i.callId === 'call_unmounted_1');
+      expect(toolRes?.type === 'tool_result' && toolRes.isError).toBe(true);
+      expect(toolRes?.type === 'tool_result' ? toolRes.outputText : '').not.toContain('TOP_SECRET_WORKSPACE_DATA');
+      expect(toolRes?.type === 'tool_result' ? toolRes.outputText : '').toContain('未挂载');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

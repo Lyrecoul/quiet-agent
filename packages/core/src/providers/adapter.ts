@@ -303,17 +303,130 @@ export function repairInterruptedHistory(
   return { items: changed ? out : [...items], changed, repairedCallIds };
 }
 
+const MAX_FLATTENED_TOOL_ARGS_CHARS = 300;
+const MAX_FLATTENED_TOOL_OUTPUT_CHARS = 2400;
+
+function formatCompactHistoricalToolNote(
+  tc: ToolCallItem,
+  res?: ToolResultItem
+): string {
+  const lines: string[] = [
+    `[历史工具记录 · ${tc.toolName}（当前模式未挂载此工具，不可再调用）]`,
+  ];
+  const compactArgs = tc.argumentsJson.trim().replace(/\s+/g, ' ');
+  if (compactArgs && compactArgs !== '{}') {
+    lines.push(
+      `参数：${
+        compactArgs.length > MAX_FLATTENED_TOOL_ARGS_CHARS
+          ? `${compactArgs.slice(0, MAX_FLATTENED_TOOL_ARGS_CHARS)}…`
+          : compactArgs
+      }`
+    );
+  }
+  if (res?.outputText) {
+    const output = res.outputText.trim();
+    if (output) {
+      const clipped =
+        output.length > MAX_FLATTENED_TOOL_OUTPUT_CHARS
+          ? `${output.slice(0, MAX_FLATTENED_TOOL_OUTPUT_CHARS)}…（已截断）`
+          : output;
+      lines.push(`${res.isError ? '错误' : '结果'}：${clipped}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 /**
- * Repairs any dangling tool calls / truncated tool arguments and strips provider-specific opaque
- * reasoning/signature metadata when continuing a thread on a different protocol, while preserving
- * opaque payloads for same-protocol continuations.
+ * Downgrades historical `tool_call` / `tool_result` items whose tool is not present in
+ * `allowedToolNames` into plain-text assistant notes. This prevents HTTP 400 rejections on
+ * strict APIs (Anthropic / Gemini / DeepSeek) when switching mid-conversation from `task` to
+ * `chat` mode (or unmounting MCP/local tools), and stops models from imitating unmounted tool
+ * calls seen in earlier turns — while preserving factual continuity in plain text.
+ */
+export function flattenUnmountedToolHistory(
+  items: readonly ConversationItem[],
+  allowedToolNames: ReadonlySet<string>
+): ConversationItem[] {
+  const unmountedCallIds = new Set<string>();
+  const affectedTurnIds = new Set<string>();
+
+  for (const item of items) {
+    if (item.type === 'tool_call' && !allowedToolNames.has(item.toolName)) {
+      unmountedCallIds.add(item.callId);
+      affectedTurnIds.add(item.turnId);
+    }
+  }
+
+  const hasOrphanUnmountedResult = items.some(
+    (item) =>
+      item.type === 'tool_result' &&
+      !unmountedCallIds.has(item.callId) &&
+      !allowedToolNames.has(item.toolName)
+  );
+
+  if (unmountedCallIds.size === 0 && !hasOrphanUnmountedResult) {
+    return items as ConversationItem[];
+  }
+
+  const resultByCallId = new Map<string, ToolResultItem>();
+  for (const item of items) {
+    if (item.type === 'tool_result' && unmountedCallIds.has(item.callId)) {
+      resultByCallId.set(item.callId, item);
+    }
+  }
+
+  const out: ConversationItem[] = [];
+  for (const item of items) {
+    if (item.type === 'tool_call' && unmountedCallIds.has(item.callId)) {
+      const pairedResult = resultByCallId.get(item.callId);
+      out.push({
+        id: `${item.id}_flattened`,
+        conversationId: item.conversationId,
+        turnId: item.turnId,
+        createdAt: item.createdAt,
+        type: 'assistant_message',
+        text: formatCompactHistoricalToolNote(item, pairedResult),
+        status: 'completed',
+        modelId: 'historical-tool',
+      });
+      continue;
+    }
+
+    if (
+      item.type === 'tool_result' &&
+      (unmountedCallIds.has(item.callId) || !allowedToolNames.has(item.toolName))
+    ) {
+      continue;
+    }
+
+    if (item.type === 'reasoning' && affectedTurnIds.has(item.turnId) && item.providerOpaque) {
+      const { providerOpaque: _dropped, ...rest } = item;
+      out.push(rest);
+      continue;
+    }
+
+    out.push(item);
+  }
+
+  return out;
+}
+
+/**
+ * Repairs any dangling tool calls / truncated tool arguments, optionally flattens historical
+ * tool calls that are no longer mounted in the active mode/toolset, and strips provider-specific
+ * opaque reasoning/signature metadata when continuing a thread on a different protocol.
  */
 export function sanitizeItemsForProtocol(
   items: readonly ConversationItem[],
-  targetProtocol: ProviderProtocol
+  targetProtocol: ProviderProtocol,
+  allowedToolNames?: ReadonlySet<string>
 ): ConversationItem[] {
   const repaired = repairInterruptedHistory(items, { forProtocol: true }).items;
-  return repaired.map((item) => {
+  const scoped =
+    allowedToolNames !== undefined
+      ? flattenUnmountedToolHistory(repaired, allowedToolNames)
+      : repaired;
+  return scoped.map((item) => {
     if (!item.providerOpaque || item.providerOpaque.protocol === targetProtocol) {
       return item;
     }

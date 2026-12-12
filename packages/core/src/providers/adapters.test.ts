@@ -3,7 +3,7 @@ import { DEFAULT_MODEL_CATALOG } from '../protocol/models.js';
 import type { ConversationItem } from '../protocol/items.js';
 import type { RunEvent } from '../protocol/events.js';
 import { MVP_WORKSPACE_TOOLS } from '../tools/types.js';
-import { OpenAIResponsesAdapter, type FetchLike } from './openai-responses.js';
+import { OpenAIResponsesAdapter, buildResponsesInput, type FetchLike } from './openai-responses.js';
 import { AnthropicMessagesAdapter, buildAnthropicMessages } from './anthropic-messages.js';
 import { GoogleGeminiAdapter, buildGeminiContents } from './google-gemini.js';
 import { OpenAIChatCompatAdapter, buildChatCompatMessages } from './openai-chat-compat.js';
@@ -635,5 +635,130 @@ describe('Multi-Provider Protocol Adapters (Recorded SSE Fixtures)', () => {
     );
     expect(withOrphan.some((i) => i.type === 'tool_result')).toBe(false);
     expect(withOrphan).toHaveLength(1);
+  });
+
+  it('flattens unmounted historical tool calls when switching mid-conversation from task mode to chat mode', () => {
+    const now = new Date().toISOString();
+    const mixedHistory: ConversationItem[] = [
+      {
+        id: 'u1',
+        conversationId: 'c_mode',
+        turnId: 't1',
+        createdAt: now,
+        type: 'user_message',
+        text: '读一下 README 并联网查一下版本',
+        attachmentIds: [],
+      },
+      {
+        id: 'r1',
+        conversationId: 'c_mode',
+        turnId: 't1',
+        createdAt: now,
+        type: 'reasoning',
+        text: '先调用本地读文件和联网搜索',
+        status: 'completed',
+        providerOpaque: {
+          protocol: 'anthropic-messages',
+          kind: 'thinking_signature',
+          signature: 'sig_old_turn',
+        },
+      },
+      {
+        id: 'tc_read',
+        conversationId: 'c_mode',
+        turnId: 't1',
+        createdAt: now,
+        type: 'tool_call',
+        callId: 'call_read',
+        toolName: 'read_file',
+        argumentsJson: '{"path":"README.md"}',
+        status: 'completed',
+      },
+      {
+        id: 'tc_web',
+        conversationId: 'c_mode',
+        turnId: 't1',
+        createdAt: now,
+        type: 'tool_call',
+        callId: 'call_web',
+        toolName: 'search_web',
+        argumentsJson: '{"query":"quiet agent"}',
+        status: 'completed',
+      },
+      {
+        id: 'tr_read',
+        conversationId: 'c_mode',
+        turnId: 't1',
+        createdAt: now,
+        type: 'tool_result',
+        callId: 'call_read',
+        toolName: 'read_file',
+        outputText: '# Quiet Agent Docs',
+        isError: false,
+      },
+      {
+        id: 'tr_web',
+        conversationId: 'c_mode',
+        turnId: 't1',
+        createdAt: now,
+        type: 'tool_result',
+        callId: 'call_web',
+        toolName: 'search_web',
+        outputText: 'Latest release v0.2.0',
+        isError: false,
+      },
+      {
+        id: 'a1',
+        conversationId: 'c_mode',
+        turnId: 't1',
+        createdAt: now,
+        type: 'assistant_message',
+        text: '已经查完。',
+        status: 'completed',
+        modelId: 'claude-sonnet',
+      },
+      {
+        id: 'u2',
+        conversationId: 'c_mode',
+        turnId: 't2',
+        createdAt: now,
+        type: 'user_message',
+        text: '总结一下刚才的内容',
+        attachmentIds: [],
+      },
+    ];
+
+    // 1. Chat mode with NO tools mounted: zero structured tool calls/results across all 4 protocols
+    const noTools = new Set<string>();
+    const chatCompatNoTools = buildChatCompatMessages('sys', mixedHistory, true, noTools);
+    expect(chatCompatNoTools.some((m) => m.role === 'tool' || Boolean(m.tool_calls))).toBe(false);
+    expect(
+      chatCompatNoTools.some(
+        (m) => m.role === 'assistant' && typeof m.content === 'string' && m.content.includes('# Quiet Agent Docs')
+      )
+    ).toBe(true);
+
+    const anthropicNoTools = buildAnthropicMessages(mixedHistory, true, noTools);
+    const antAllBlocks = anthropicNoTools.flatMap((m) => m.content as Array<{ type: string }>);
+    expect(antAllBlocks.some((b) => b.type === 'tool_use' || b.type === 'tool_result' || b.type === 'thinking')).toBe(false);
+
+    const geminiNoTools = buildGeminiContents(mixedHistory, true, noTools);
+    const gemAllParts = geminiNoTools.flatMap((c) => c.parts as Array<{ functionCall?: unknown; functionResponse?: unknown }>);
+    expect(gemAllParts.some((p) => Boolean(p.functionCall) || Boolean(p.functionResponse))).toBe(false);
+
+    const responsesNoTools = buildResponsesInput(mixedHistory, true, noTools) as Array<{ type?: string }>;
+    expect(responsesNoTools.some((i) => i.type === 'function_call' || i.type === 'function_call_output')).toBe(false);
+
+    // 2. Chat mode with ONLY search_web mounted: keeps search_web structured, flattens read_file
+    const webOnly = new Set<string>(['search_web']);
+    const chatCompatWebOnly = buildChatCompatMessages('sys', mixedHistory, true, webOnly);
+    const toolRoleMsgs = chatCompatWebOnly.filter((m) => m.role === 'tool');
+    expect(toolRoleMsgs).toHaveLength(1);
+    expect(toolRoleMsgs[0]?.tool_call_id).toBe('call_web');
+    const assistantWithCalls = chatCompatWebOnly.find((m) => Array.isArray(m.tool_calls)) as
+      | { content?: string; tool_calls?: Array<{ id: string; function: { name: string } }> }
+      | undefined;
+    expect(assistantWithCalls?.tool_calls?.map((c) => c.function.name)).toEqual(['search_web']);
+    expect(assistantWithCalls?.content).toContain('read_file');
   });
 });

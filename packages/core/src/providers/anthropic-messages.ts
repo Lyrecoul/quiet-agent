@@ -50,9 +50,10 @@ function mapEffortToBudgetTokens(effort: ThinkingEffort | null): number {
  */
 export function buildAnthropicMessages(
   items: readonly ConversationItem[],
-  supportsVision = true
+  supportsVision = true,
+  allowedToolNames?: ReadonlySet<string>
 ): Array<{ role: 'user' | 'assistant'; content: unknown[] }> {
-  const sanitized = sanitizeItemsForProtocol(items, 'anthropic-messages');
+  const sanitized = sanitizeItemsForProtocol(items, 'anthropic-messages', allowedToolNames);
   const messages: Array<{ role: 'user' | 'assistant'; content: unknown[] }> = [];
 
   const pushBlock = (role: 'user' | 'assistant', block: unknown) => {
@@ -294,12 +295,16 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
     const { runId, conversationId, turnId, provider, model, credentials, signal } = request;
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_ANTHROPIC_BASE);
 
+    const allowedToolNames = new Set(
+      model.capabilities.tools ? request.tools.map((t) => t.name) : []
+    );
+
     let maxTokens = 16384;
     const body: Record<string, unknown> = {
       model: model.id,
       max_tokens: maxTokens,
       system: request.systemPrompt,
-      messages: buildAnthropicMessages(request.items, model.capabilities.vision),
+      messages: buildAnthropicMessages(request.items, model.capabilities.vision, allowedToolNames),
       stream: true,
     };
 

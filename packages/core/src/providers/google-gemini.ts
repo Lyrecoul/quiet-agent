@@ -58,9 +58,10 @@ function mapEffortToGeminiBudget(effort: ThinkingEffort | null): number {
 
 export function buildGeminiContents(
   items: readonly ConversationItem[],
-  supportsVision = true
+  supportsVision = true,
+  allowedToolNames?: ReadonlySet<string>
 ): Array<{ role: 'user' | 'model'; parts: unknown[] }> {
-  const sanitized = sanitizeItemsForProtocol(items, 'google-gemini');
+  const sanitized = sanitizeItemsForProtocol(items, 'google-gemini', allowedToolNames);
   const contents: Array<{ role: 'user' | 'model'; parts: unknown[] }> = [];
 
   const pushPart = (role: 'user' | 'model', part: unknown) => {
@@ -304,9 +305,13 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
       }
     }
 
+    const allowedToolNames = new Set(
+      model.capabilities.tools ? request.tools.map((t) => t.name) : []
+    );
+
     const body: Record<string, unknown> = {
       systemInstruction: { parts: [{ text: request.systemPrompt }] },
-      contents: buildGeminiContents(request.items, model.capabilities.vision),
+      contents: buildGeminiContents(request.items, model.capabilities.vision, allowedToolNames),
       generationConfig,
     };
 

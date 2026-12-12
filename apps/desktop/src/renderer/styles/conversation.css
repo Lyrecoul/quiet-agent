@@ -585,13 +585,23 @@ body.sticky-prompt-mode .user-bubble-actions {
 }
 .trace-block.open .trace-toggle .chevron { transform: rotate(180deg); }
 
+/* Exact-period seamless sweep for background-size: 300% 100%:
+   offset = P * (W - 3W) = -2P * W; 150% -> 0% moves -3W -> 0 (one full 3W tile, zero jump). */
 @keyframes shimmerText {
-  0% { background-position: 120% 0; }
-  100% { background-position: -120% 0; }
+  0% { background-position: 150% 0; }
+  100% { background-position: 0% 0; }
 }
 .shimmer {
-  background: linear-gradient(90deg, var(--text-muted) 25%, var(--text-primary) 50%, var(--text-muted) 75%);
-  background-size: 200% 100%;
+  background: linear-gradient(
+    90deg,
+    var(--text-muted) 0%,
+    var(--text-muted) 45%,
+    var(--text-primary) 65%,
+    var(--text-muted) 85%,
+    var(--text-muted) 100%
+  );
+  background-size: 300% 100%;
+  background-repeat: repeat;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -1061,8 +1071,16 @@ button.trace-web-item-title:hover {
   width: 74px;
   height: 28px;
   border-radius: 7px;
-  background: linear-gradient(90deg, var(--bg-surface) 25%, var(--bg-surface-hover) 50%, var(--bg-surface) 75%);
-  background-size: 200% 100%;
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface) 0%,
+    var(--bg-surface) 45%,
+    var(--bg-surface-hover) 65%,
+    var(--bg-surface) 85%,
+    var(--bg-surface) 100%
+  );
+  background-size: 300% 100%;
+  background-repeat: repeat;
   animation: shimmerText 1.6s infinite linear;
   border: 1px solid var(--border-subtle);
 }
@@ -1919,9 +1937,12 @@ button.trace-web-item-title:hover {
   gap: 6px;
   white-space: nowrap;
   color: var(--text-secondary);
-  transition: background var(--duration-fast), color var(--duration-fast);
+  transition:
+    background var(--duration-fast),
+    color var(--duration-fast),
+    opacity var(--duration-base) var(--ease-out);
 }
-.btn-ghost:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+.btn-ghost:hover:not(:disabled) { background: var(--bg-surface-hover); color: var(--text-primary); }
 .btn-subtle {
   height: 28px;
   padding: 0 11px;
@@ -1936,9 +1957,13 @@ button.trace-web-item-title:hover {
   background: var(--bg-elevated);
   border: 1px solid var(--border-default);
   color: var(--text-primary);
-  transition: background var(--duration-fast);
+  transition:
+    background var(--duration-fast),
+    border-color var(--duration-fast),
+    color var(--duration-fast),
+    opacity var(--duration-base) var(--ease-out);
 }
-.btn-subtle:hover { background: var(--bg-surface-hover); }
+.btn-subtle:hover:not(:disabled) { background: var(--bg-surface-hover); }
 .btn-primary {
   height: 28px;
   padding: 0 12px;
@@ -1953,9 +1978,11 @@ button.trace-web-item-title:hover {
   white-space: nowrap;
   background: var(--accent);
   color: var(--accent-fg);
-  transition: background var(--duration-fast);
+  transition:
+    background var(--duration-fast),
+    opacity var(--duration-base) var(--ease-out);
 }
-.btn-primary:hover { background: var(--accent-hover); }
+.btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .btn-ghost svg,
 .btn-subtle svg,
 .btn-primary svg {

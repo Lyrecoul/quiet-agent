@@ -727,18 +727,21 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                   className={`quiet-switch${activeSkill.enabled ? ' on' : ''}`}
                   onClick={() => void setSkillConfig(activeSkill.id, { enabled: !activeSkill.enabled })}
                 />
-                {activeSkill.enabled && (
-                  <button
-                    type="button"
-                    className="btn-subtle"
-                    style={{ height: 28, padding: '0 10px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                    title="关闭设置并在输入框插入 /slug 立即使用"
-                    onClick={() => insertSkillIntoComposer(activeSkill.slug)}
-                  >
-                    <Play size={11.5} strokeWidth={1.8} />
-                    <span>使用</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  disabled={!activeSkill.enabled}
+                  style={{ height: 28, padding: '0 10px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  title={
+                    activeSkill.enabled
+                      ? '关闭设置并在输入框插入 /slug 立即使用'
+                      : '启用此 Skill 后可在对话中直接调用'
+                  }
+                  onClick={() => insertSkillIntoComposer(activeSkill.slug)}
+                >
+                  <Play size={11.5} strokeWidth={1.8} />
+                  <span>使用</span>
+                </button>
               </div>
             </div>
 

@@ -8,6 +8,7 @@ import { createLinkedAbortController, fetchWithTimeout } from '../shared/http.js
 import {
   buildMcpNamespacedToolName,
   DEFAULT_MCP_TIMEOUT_MS,
+  formatMcpErrorMessage,
   inferMcpToolRisk,
   sanitizeMcpInputSchema,
 } from './helpers.js';
@@ -386,7 +387,7 @@ export class McpClientSession {
     });
 
     child.on('error', (err) => {
-      const msg = `无法启动 MCP 进程 (${command}): ${err.message}`;
+      const msg = formatMcpErrorMessage(err, { command });
       this.log(msg);
       this.rejectAllPending(msg);
       if (!this.closed) {
@@ -467,7 +468,10 @@ export class McpClientSession {
             this.onUnexpectedClose?.('SSE 连接已断开');
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : 'SSE 流读取失败';
+          const msg = formatMcpErrorMessage(err, {
+            url: rawUrl,
+            timeoutMs: this.getTimeoutMs(),
+          });
           if (!endpointResolved) {
             endpointResolved = true;
             clearTimeout(endpointTimer);
@@ -621,7 +625,14 @@ export class McpClientSession {
             if (this.pending.delete(id)) {
               clearTimeout(timer);
               cleanupEntry();
-              rejectPromise(err instanceof Error ? err : new Error(String(err)));
+              rejectPromise(
+                new Error(
+                  formatMcpErrorMessage(err, {
+                    url: postUrl,
+                    timeoutMs: this.getTimeoutMs(),
+                  })
+                )
+              );
             }
           });
       });
@@ -688,6 +699,12 @@ export class McpClientSession {
         throw new Error(`MCP 错误 (${parsed.error.code}): ${parsed.error.message}`);
       }
       return parsed.result;
+    } catch (err) {
+      if (linked.didTimeout()) {
+        const sec = Math.max(1, Math.round(this.getTimeoutMs() / 1000));
+        throw new Error(`连接服务器超时（超过 ${sec} 秒），请检查服务响应或适当调大超时时间`);
+      }
+      throw err;
     } finally {
       linked.cleanup();
     }

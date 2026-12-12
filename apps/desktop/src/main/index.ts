@@ -126,6 +126,7 @@ function resolveAgentModeConfig(
     invokedSkillSlugs?: readonly string[];
     mcpTools?: readonly LocalToolDefinition[];
     mcpSnapshots?: readonly McpServerSnapshot[];
+    hasUnmountedHistoricalTools?: boolean;
   }
 ): ResolvedAgentModeConfig {
   const webSearch = options?.webSearch;
@@ -155,7 +156,9 @@ function resolveAgentModeConfig(
         : process.platform === 'darwin'
           ? 'Runtime environment: macOS (darwin), shell: /bin/sh.'
           : 'Runtime environment: Linux (linux), shell: /bin/sh.'
-      : undefined;
+      : options?.hasUnmountedHistoricalTools
+        ? 'Mode transition notice: The user switched this conversation to Conversational Chat Mode (纯对话). Tools referenced in earlier historical tool notes (such as local workspace file/terminal tools or task-only MCP tools) are NO LONGER mounted and cannot be invoked in this turn. Answer directly from context and currently mounted tools; if local workspace actions are needed, advise the user to switch back to 「自主任务」 mode.'
+        : undefined;
 
   const extraTools: LocalToolDefinition[] = [
     ...(hasWebSearch ? webSearch!.tools : []),
@@ -188,6 +191,7 @@ interface ActiveRunEntry {
   runId: string;
   conversationId: string;
   webContentsId: number;
+  agentMode: AgentMode;
   controller: AbortController;
 }
 
@@ -1463,6 +1467,7 @@ function registerIpcHandlers(): void {
       runId,
       conversationId: input.conversationId,
       webContentsId: event.sender.id,
+      agentMode: input.agentMode,
       controller,
     });
     activeRunByConv.set(input.conversationId, runId);
@@ -1588,6 +1593,16 @@ function registerIpcHandlers(): void {
           const mcpConfigs = storage.listMcpServers();
           const mcpSnapshots = mcpManager.getSnapshots(mcpConfigs);
           const mcpTools = mcpManager.getActiveTools(mcpConfigs, input.agentMode);
+          const mountedToolNames = new Set<string>([
+            ...(input.agentMode === 'task' ? MVP_WORKSPACE_TOOLS.map((t) => t.name) : []),
+            ...(webSearchRuntime ? webSearchRuntime.tools.map((t) => t.name) : []),
+            ...(attachedDocIds.length > 0 ? DOCUMENT_ATTACHMENT_TOOLS.map((t) => t.name) : []),
+            ...(availableSkills.some((s) => s.enabled) ? SKILL_TOOLS.map((t) => t.name) : []),
+            ...mcpTools.map((t) => t.name),
+          ]);
+          const hasUnmountedHistoricalTools = initialHistory.some(
+            (item) => item.type === 'tool_call' && !mountedToolNames.has(item.toolName)
+          );
           const modeCfg = resolveAgentModeConfig(input.agentMode, settings, {
             webSearch: webSearchRuntime,
             hasAttachedDocuments: attachedDocIds.length > 0,
@@ -1595,6 +1610,7 @@ function registerIpcHandlers(): void {
             invokedSkillSlugs,
             mcpTools,
             mcpSnapshots,
+            hasUnmountedHistoricalTools,
           });
 
           let runCompletedCleanly = false;
@@ -1612,7 +1628,7 @@ function registerIpcHandlers(): void {
             initialHistory,
             thinkingEffort: input.thinkingEffort,
             permissionPreset: input.permissionPreset,
-            workspaceRoot,
+            workspaceRoot: input.agentMode === 'task' ? workspaceRoot : undefined,
             webSearch: webSearchRuntime?.context,
             documents:
               attachedDocIds.length > 0

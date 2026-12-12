@@ -1071,9 +1071,49 @@ export const useAppStore = create<AppState>((set, get) => ({
     void window.quietAgent?.updateSettings?.({ showEnvBar });
   },
   setAgentMode: (activeAgentMode) => {
-    set((s) => ({ settings: { ...s.settings, activeAgentMode } }));
-    void window.quietAgent?.updateSettings?.({ activeAgentMode });
-    void get().refreshContextUsage(get().activeConvId);
+    const prev = get();
+    if (prev.settings.activeAgentMode === activeAgentMode) return;
+
+    const activeConvId = prev.activeConvId;
+    const hasActiveRunHere = Boolean(
+      prev.runningId && (!activeConvId || prev.runningConvId === activeConvId)
+    );
+    const hasPendingStartHere = Boolean(
+      pendingStartRun && (!activeConvId || pendingStartRun.convId === activeConvId)
+    );
+
+    set((s) => ({
+      settings: { ...s.settings, activeAgentMode },
+      activePopover:
+        activeAgentMode === 'chat' && s.activePopover === 'permission'
+          ? null
+          : s.activePopover,
+    }));
+
+    if (hasActiveRunHere) {
+      void get().stopGeneration();
+      get().showToast(
+        activeAgentMode === 'task'
+          ? '已切换至「自主任务」模式，并终止当前回复'
+          : '已切换至「纯对话」模式，并终止当前任务'
+      );
+    } else if (hasPendingStartHere) {
+      get().showToast(
+        activeAgentMode === 'task'
+          ? '已切换至「自主任务」模式，并终止当前回复'
+          : '已切换至「纯对话」模式，并终止当前任务'
+      );
+    }
+
+    void (async () => {
+      try {
+        await window.quietAgent?.updateSettings?.({ activeAgentMode });
+      } finally {
+        if (get().settings.activeAgentMode === activeAgentMode) {
+          await get().refreshContextUsage(get().activeConvId);
+        }
+      }
+    })();
   },
 
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
@@ -3281,6 +3321,7 @@ async function launchTurnRun(
   allowAutoTitle: boolean
 ): Promise<void> {
   const s = useAppStore.getState();
+  const launchMode = s.settings.activeAgentMode;
   pendingStartRun = { convId, tempTurnId };
 
   if (window.quietAgent?.startRun) {
@@ -3293,7 +3334,7 @@ async function launchTurnRun(
         modelId: s.settings.activeModelId,
         thinkingEffort: s.settings.activeThinkingEffort,
         permissionPreset: s.settings.permissionPreset,
-        agentMode: s.settings.activeAgentMode,
+        agentMode: launchMode,
         webSearchEnabled: s.settings.webSearch?.enabled ?? false,
       });
       pendingStartRun = null;
@@ -3323,6 +3364,11 @@ async function launchTurnRun(
           ),
         },
       }));
+
+      // If the user switched mode while `startRun` IPC was in flight, immediately abort this run
+      if (useAppStore.getState().settings.activeAgentMode !== launchMode) {
+        await useAppStore.getState().stopGeneration();
+      }
       return;
     } catch (err) {
       pendingStartRun = null;
@@ -3368,7 +3414,7 @@ async function launchTurnRun(
       credentials: { mode: 'none' },
       systemPrompt: 'You are Quiet Agent.',
       items: [],
-      tools: MVP_WORKSPACE_TOOLS,
+      tools: launchMode === 'task' ? MVP_WORKSPACE_TOOLS : [],
       thinkingEffort: s.settings.activeThinkingEffort,
       signal: controller.signal,
     })) {

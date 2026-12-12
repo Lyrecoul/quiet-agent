@@ -293,6 +293,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   } = params;
 
   const tools = params.tools ?? MVP_WORKSPACE_TOOLS;
+  const allowedToolNames = new Set(tools.map((t) => t.name));
   const executor = params.executor ?? new LocalWorkspaceToolExecutor();
   const sessionAllowedTools = params.sessionAllowedTools ?? new Set<string>();
   const persistentRules: ApprovalRule[] = [...(params.persistentRules ?? [])];
@@ -660,6 +661,33 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         yield { type: 'run.cancelled', runId, conversationId };
         return;
       }
+
+      if (!allowedToolNames.has(tc.toolName)) {
+        const errMessage = `当前模式未挂载工具「${tc.toolName}」，已拒绝执行。`;
+        persist({ ...tc, status: 'rejected', summaryLabel: `未挂载 ${tc.toolName}` });
+        yield {
+          type: 'tool_call.failed',
+          runId,
+          itemId: tc.id,
+          callId: tc.callId,
+          errorMessage: errMessage,
+          summaryLabel: `未挂载 ${tc.toolName}`,
+        };
+        const unavailableResult: ToolResultItem = {
+          id: `${stepTurnId}_res_${tc.callId}`,
+          conversationId,
+          turnId: stepTurnId,
+          createdAt: new Date().toISOString(),
+          type: 'tool_result',
+          callId: tc.callId,
+          toolName: tc.toolName,
+          outputText: `${errMessage} 请不要再尝试调用未挂载的工具；如需使用本地工作区或任务工具，请提示用户切换到「自主任务」模式。`,
+          isError: true,
+        };
+        persist(unavailableResult);
+        continue;
+      }
+
       let parsedArgs: Record<string, unknown> | null = null;
       let argsParseError: string | null = null;
       try {

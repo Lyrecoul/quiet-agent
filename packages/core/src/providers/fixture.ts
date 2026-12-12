@@ -77,41 +77,43 @@ export class FixtureProviderAdapter implements ProviderAdapter {
     }
     yield { type: 'reasoning.completed', runId, itemId: reasoningItemId, durationMs: 540 };
 
-    const toolItemId = `${turnId}_tool_1`;
-    const callId = `${turnId}_call_read_tokens`;
-    yield {
-      type: 'item.added',
-      runId,
-      item: {
-        id: toolItemId,
-        conversationId,
-        turnId,
-        createdAt: new Date().toISOString(),
-        type: 'tool_call',
+    if (request.tools.some((t) => t.name === 'read_file')) {
+      const toolItemId = `${turnId}_tool_1`;
+      const callId = `${turnId}_call_read_tokens`;
+      yield {
+        type: 'item.added',
+        runId,
+        item: {
+          id: toolItemId,
+          conversationId,
+          turnId,
+          createdAt: new Date().toISOString(),
+          type: 'tool_call',
+          callId,
+          toolName: 'read_file',
+          argumentsJson: '{"path":"apps/desktop/src/renderer/styles/tokens.css"}',
+          status: 'running',
+          summaryLabel: '读取 tokens.css',
+        },
+      };
+      yield {
+        type: 'tool_call.started',
+        runId,
+        itemId: toolItemId,
         callId,
         toolName: 'read_file',
-        argumentsJson: '{"path":"apps/desktop/src/renderer/styles/tokens.css"}',
-        status: 'running',
-        summaryLabel: '读取 tokens.css',
-      },
-    };
-    yield {
-      type: 'tool_call.started',
-      runId,
-      itemId: toolItemId,
-      callId,
-      toolName: 'read_file',
-      summaryLabel: '正在读取 tokens.css…',
-    };
-    await delay(320, signal);
-    yield {
-      type: 'tool_call.completed',
-      runId,
-      itemId: toolItemId,
-      callId,
-      durationMs: 320,
-      outputPreview: '已载入 6 套纸面主题与渐进羽化变量（390 行）',
-    };
+        summaryLabel: '正在读取 tokens.css…',
+      };
+      await delay(320, signal);
+      yield {
+        type: 'tool_call.completed',
+        runId,
+        itemId: toolItemId,
+        callId,
+        durationMs: 320,
+        outputPreview: '已载入 6 套纸面主题与渐进羽化变量（390 行）',
+      };
+    }
 
     const msgItemId = `${turnId}_assistant_1`;
     yield {

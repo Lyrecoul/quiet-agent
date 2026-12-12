@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildMcpNamespacedToolName,
   buildMcpPromptSection,
+  formatMcpErrorMessage,
   inferMcpToolRisk,
   parseMcpServersJson,
   sanitizeMcpInputSchema,
@@ -180,6 +181,65 @@ describe('MCP helpers & JSON import parser', () => {
     expect(c7.transport).toBe('streamable-http');
     expect(c7.headers).toEqual({ 'X-Client': 'quiet-agent' });
     expect(c7.secretHeaders).toEqual({ Authorization: 'Bearer secret_tok' });
+  });
+
+  it('translates raw Node / undici / Fetch / spawn errors into actionable Chinese messages', () => {
+    const connRefusedCause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8765'), {
+      code: 'ECONNREFUSED',
+      address: '127.0.0.1',
+      port: 8765,
+    });
+    const fetchErr = new TypeError('fetch failed', { cause: connRefusedCause });
+    const msgRefused = formatMcpErrorMessage(fetchErr, { url: 'http://127.0.0.1:8765/mcp' });
+    expect(msgRefused).toContain('127.0.0.1:8765');
+    expect(msgRefused).toContain('拒绝连接');
+    // Idempotent when already localized
+    expect(formatMcpErrorMessage(msgRefused)).toBe(msgRefused);
+
+    // AggregateError inside fetch cause (Node dual-stack ::1 + 127.0.0.1)
+    const aggCause = new AggregateError([
+      Object.assign(new Error('connect ECONNREFUSED ::1:8765'), {
+        code: 'ECONNREFUSED',
+        address: '::1',
+        port: 8765,
+      }),
+      connRefusedCause,
+    ]);
+    const aggFetchErr = new TypeError('fetch failed', { cause: aggCause });
+    expect(formatMcpErrorMessage(aggFetchErr)).toContain('127.0.0.1:8765 拒绝连接');
+
+    // Bare "fetch failed" string without cause
+    expect(formatMcpErrorMessage('fetch failed', { url: 'http://localhost:3000/mcp' })).toContain(
+      '网络请求失败，无法连接到服务器（localhost:3000）'
+    );
+    expect(formatMcpErrorMessage('fetch failed')).toContain('网络请求失败，无法连接到服务器');
+
+    // DNS failure
+    const dnsErr = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('getaddrinfo ENOTFOUND mcp.invalid'), {
+        code: 'ENOTFOUND',
+        hostname: 'mcp.invalid',
+      }),
+    });
+    expect(formatMcpErrorMessage(dnsErr)).toContain('无法解析服务器域名（mcp.invalid）');
+
+    // Timeout
+    const timeoutErr = new DOMException('Request timed out after 15000ms', 'TimeoutError');
+    expect(formatMcpErrorMessage(timeoutErr)).toContain('超时（超过 15 秒）');
+
+    // Missing stdio command
+    const enoentErr = Object.assign(new Error('spawn anki-mcp ENOENT'), { code: 'ENOENT' });
+    expect(formatMcpErrorMessage(enoentErr, { command: 'anki-mcp' })).toContain(
+      '找不到启动命令「anki-mcp」'
+    );
+
+    // Invalid URL
+    expect(formatMcpErrorMessage(new TypeError('Invalid URL'))).toContain('URL');
+
+    // Preserves custom JSON-RPC server messages untouched
+    expect(formatMcpErrorMessage('MCP 错误 (-32601): Method not found')).toBe(
+      'MCP 错误 (-32601): Method not found'
+    );
   });
 });
 

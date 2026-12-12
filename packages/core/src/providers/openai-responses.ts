@@ -25,8 +25,12 @@ function mapEffortToOpenAI(effort: ThinkingEffort | null): string | undefined {
   return effort; // low | medium | high | xhigh
 }
 
-function buildResponsesInput(items: readonly ConversationItem[], supportsVision = true): unknown[] {
-  const sanitized = sanitizeItemsForProtocol(items, 'openai-responses');
+export function buildResponsesInput(
+  items: readonly ConversationItem[],
+  supportsVision = true,
+  allowedToolNames?: ReadonlySet<string>
+): unknown[] {
+  const sanitized = sanitizeItemsForProtocol(items, 'openai-responses', allowedToolNames);
   const input: unknown[] = [];
 
   for (const item of sanitized) {
@@ -273,10 +277,14 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_OPENAI_BASE);
     const effort = mapEffortToOpenAI(request.thinkingEffort);
 
+    const allowedToolNames = new Set(
+      model.capabilities.tools ? request.tools.map((t) => t.name) : []
+    );
+
     const payload: Record<string, unknown> = {
       model: model.id,
       instructions: request.systemPrompt,
-      input: buildResponsesInput(request.items, model.capabilities.vision),
+      input: buildResponsesInput(request.items, model.capabilities.vision, allowedToolNames),
       stream: true,
       store: false,
       include: ['reasoning.encrypted_content'],

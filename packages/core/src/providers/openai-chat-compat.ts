@@ -25,9 +25,10 @@ const DEFAULT_COMPAT_BASE = 'https://api.deepseek.com/v1';
 export function buildChatCompatMessages(
   systemPrompt: string,
   items: readonly ConversationItem[],
-  supportsVision = true
+  supportsVision = true,
+  allowedToolNames?: ReadonlySet<string>
 ): Array<Record<string, unknown>> {
-  const sanitized = sanitizeItemsForProtocol(items, 'openai-chat-compat');
+  const sanitized = sanitizeItemsForProtocol(items, 'openai-chat-compat', allowedToolNames);
   const messages: Array<Record<string, unknown>> = [{ role: 'system', content: systemPrompt }];
 
   let pendingReasoning: string | undefined;
@@ -108,7 +109,9 @@ export function buildChatCompatMessages(
         break;
       }
       case 'assistant_message':
-        pendingAssistantText += item.text;
+        pendingAssistantText = pendingAssistantText
+          ? `${pendingAssistantText}\n\n${item.text}`
+          : item.text;
         break;
       case 'tool_call':
         pendingToolCalls.push({
@@ -273,12 +276,17 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
     const { runId, conversationId, turnId, provider, model, credentials, signal } = request;
     const base = normalizeBaseUrl(provider.baseUrl, DEFAULT_COMPAT_BASE);
 
+    const allowedToolNames = new Set(
+      model.capabilities.tools ? request.tools.map((t) => t.name) : []
+    );
+
     const payload: Record<string, unknown> = {
       model: model.id,
       messages: buildChatCompatMessages(
         request.systemPrompt,
         request.items,
-        model.capabilities.vision
+        model.capabilities.vision,
+        allowedToolNames
       ),
       stream: true,
       stream_options: { include_usage: true },
