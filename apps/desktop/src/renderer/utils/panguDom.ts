@@ -59,6 +59,7 @@ const IGNORED_CLASSES = [
   'ext-link-url-box',
   'trusted-domain-chip',
   'rule-tool-name',
+  'office-caret-mirror',
 ] as const;
 
 const PROSE_BLOCK_TAGS = new Set([

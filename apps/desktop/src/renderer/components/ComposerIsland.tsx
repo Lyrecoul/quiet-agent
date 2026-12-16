@@ -238,12 +238,16 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       return;
     }
     const prevH = ta.style.height;
+    const prevScrollTop = ta.scrollTop;
     ta.style.height = 'auto';
     const nextH = `${Math.min(160, Math.max(26, ta.scrollHeight))}px`;
     if (nextH !== prevH) {
       ta.style.height = nextH;
     } else {
       ta.style.height = prevH;
+    }
+    if (prevScrollTop > 0 && ta.scrollTop !== prevScrollTop) {
+      ta.scrollTop = prevScrollTop;
     }
   }, []);
 

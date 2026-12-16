@@ -373,18 +373,32 @@ async function renderHtmlPageOffscreen(
 
 /**
  * Enable native Wayland IME switches on Linux Wayland sessions before Chromium ready.
- * Note: Ozone platform selection (`ELECTRON_OZONE_PLATFORM_HINT=auto`) is also set by
- * `scripts/launch-electron-vite.mjs` before Chromium initializes Ozone.
+ * Note: Pre-Chromium Ozone & IME flags are also injected before C++ startup by
+ * `scripts/launch-electron-vite.mjs` (dev/preview) and `scripts/after-pack-linux.mjs`
+ * (AppImage/deb/tar.gz/unpacked); this acts as defense-in-depth if invoked directly.
  */
 function configureLinuxWaylandIme(): void {
   if (process.platform !== 'linux') return;
   const isWayland =
     process.env.XDG_SESSION_TYPE === 'wayland' || Boolean(process.env.WAYLAND_DISPLAY);
+  const explicitX11Switch =
+    app.commandLine.getSwitchValue('ozone-platform') === 'x11' ||
+    app.commandLine.getSwitchValue('ozone-platform-hint') === 'x11';
   const optOut =
     process.env.QUIET_AGENT_DISABLE_WAYLAND_IME === '1' ||
-    process.env.ELECTRON_OZONE_PLATFORM_HINT === 'x11';
+    process.env.ELECTRON_OZONE_PLATFORM_HINT === 'x11' ||
+    explicitX11Switch;
   if (!isWayland || optOut) return;
 
+  if (
+    !app.commandLine.hasSwitch('ozone-platform') &&
+    !app.commandLine.hasSwitch('ozone-platform-hint')
+  ) {
+    app.commandLine.appendSwitch(
+      'ozone-platform-hint',
+      process.env.ELECTRON_OZONE_PLATFORM_HINT || 'auto'
+    );
+  }
   if (!app.commandLine.hasSwitch('enable-wayland-ime')) {
     app.commandLine.appendSwitch('enable-wayland-ime');
   }

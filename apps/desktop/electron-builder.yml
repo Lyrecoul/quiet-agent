@@ -8,6 +8,7 @@ directories:
 
 asar: true
 npmRebuild: false
+afterPack: ./scripts/after-pack-linux.mjs
 
 # All runtime code (core + main + preload + renderer) is bundled by electron-vite into out/.
 # Excluding node_modules keeps the bundle lean and avoids pnpm workspace symlink issues.

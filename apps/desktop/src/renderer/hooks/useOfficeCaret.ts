@@ -37,7 +37,7 @@ export function useOfficeCaret(
   value: string
 ) {
   const isComposingRef = useRef(false);
-  const syncCaretRef = useRef<(() => void) | null>(null);
+  const syncCaretRef = useRef<((nextValue: string) => void) | null>(null);
 
   useEffect(() => {
     const ta = textareaRef.current;
@@ -48,6 +48,7 @@ export function useOfficeCaret(
     const mirror = document.createElement('div');
     mirror.className = 'office-caret-mirror';
     mirror.setAttribute('aria-hidden', 'true');
+    mirror.setAttribute('data-pangu-ignore', '');
     stage.appendChild(mirror);
     ta.classList.add('has-office-caret');
 
@@ -55,6 +56,9 @@ export function useOfficeCaret(
     let rafSync = 0;
     let wasVisible = false;
     let mirrorSyncedWidth = -1;
+    let lastX = Number.NaN;
+    let lastY = Number.NaN;
+    let lastUserValue: string | null = ta.value;
 
     const syncMirrorStyles = (force = false) => {
       if (!force && mirrorSyncedWidth === ta.clientWidth) return;
@@ -80,6 +84,8 @@ export function useOfficeCaret(
       if (breatheTimer) clearTimeout(breatheTimer);
       caret.classList.remove('visible', 'breathing');
       wasVisible = false;
+      lastX = Number.NaN;
+      lastY = Number.NaN;
     };
 
     const updateCaret = (noGlide: boolean) => {
@@ -117,19 +123,34 @@ export function useOfficeCaret(
 
       const x = Math.max(0, Math.min(Math.max(0, ta.clientWidth - CARET_W), rawX - CARET_W / 2));
       const y = Math.max(0, rawY);
+      const rx = Math.round(x * 10) / 10;
+      const ry = Math.round(y * 10) / 10;
+      const posChanged = rx !== lastX || ry !== lastY;
 
-      if ((noGlide || !wasVisible) && !isComposingRef.current) {
+      if (!wasVisible) {
         caret.classList.add('no-glide');
-        caret.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+        caret.style.transform = `translate3d(${rx.toFixed(1)}px, ${ry.toFixed(1)}px, 0)`;
         void caret.offsetWidth;
         caret.classList.remove('no-glide');
-      } else {
-        caret.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+      } else if (posChanged) {
+        if (noGlide && !isComposingRef.current) {
+          caret.classList.add('no-glide');
+          caret.style.transform = `translate3d(${rx.toFixed(1)}px, ${ry.toFixed(1)}px, 0)`;
+          void caret.offsetWidth;
+          caret.classList.remove('no-glide');
+        } else {
+          caret.style.transform = `translate3d(${rx.toFixed(1)}px, ${ry.toFixed(1)}px, 0)`;
+        }
       }
 
+      lastX = rx;
+      lastY = ry;
       caret.classList.add('visible');
+      const shouldResetBreathe = !wasVisible || posChanged;
       wasVisible = true;
-      resetBreathe();
+      if (shouldResetBreathe) {
+        resetBreathe();
+      }
     };
 
     let pendingNoGlide = false;
@@ -144,10 +165,14 @@ export function useOfficeCaret(
       });
     };
 
-    syncCaretRef.current = () => {
-      if (document.activeElement === ta) {
-        schedule(true);
+    syncCaretRef.current = (nextValue: string) => {
+      if (document.activeElement !== ta) return;
+      // Ignore React state echoes of user typing/IME commits so they never cancel the smooth glide.
+      if (lastUserValue === nextValue && ta.value === nextValue) {
+        return;
       }
+      lastUserValue = null;
+      schedule(true);
     };
 
     const onFocus = () => schedule(true);
@@ -156,7 +181,10 @@ export function useOfficeCaret(
       isComposingRef.current = false;
       hideCaret();
     };
-    const onInput = () => schedule(false);
+    const onInput = () => {
+      lastUserValue = ta.value;
+      schedule(false);
+    };
     const onScroll = () => schedule(true);
     const onSchedule = () => schedule(false);
     const onKeyUp = () => schedule(false);
@@ -166,7 +194,8 @@ export function useOfficeCaret(
     };
     const onCompositionEnd = () => {
       isComposingRef.current = false;
-      schedule(true);
+      lastUserValue = ta.value;
+      schedule(false);
     };
     const onMouseMove = (e: MouseEvent) => {
       if (e.buttons === 1) schedule(false);
@@ -191,8 +220,12 @@ export function useOfficeCaret(
     document.addEventListener('selectionchange', onSelectionChange);
 
     const ro = new ResizeObserver(() => {
-      mirrorSyncedWidth = -1;
-      if (document.activeElement === ta) schedule(true);
+      // Only snap on horizontal width changes (text reflow / scrollbar toggle),
+      // never on pure vertical auto-grow height transitions while typing.
+      if (ta.clientWidth !== mirrorSyncedWidth) {
+        mirrorSyncedWidth = -1;
+        if (document.activeElement === ta) schedule(true);
+      }
     });
     ro.observe(ta);
 
@@ -230,6 +263,6 @@ export function useOfficeCaret(
   // Never dispatch synthetic `input` events — doing so disrupts Linux CJK IME composition.
   useEffect(() => {
     if (isComposingRef.current) return;
-    syncCaretRef.current?.();
+    syncCaretRef.current?.(value);
   }, [value]);
 }
