@@ -148,6 +148,8 @@ const bridge: QuietAgentBridge = {
   ) => subscribeIpc('conversations:titleGenerating', listener),
   deleteConversation: (conversationId: string) =>
     ipcRenderer.invoke('conversations:delete', conversationId),
+  deleteConversations: (conversationIds: string[]) =>
+    ipcRenderer.invoke('conversations:deleteBatch', conversationIds),
   getConversationItems: (conversationId: string) =>
     ipcRenderer.invoke('conversations:items', conversationId),
   truncateConversationBeforeTurn: (conversationId: string, turnId: string) =>

@@ -135,7 +135,7 @@ export interface AgentLoopParams {
   autoCompactThreshold?: number;
   maxSteps?: number;
   signal: AbortSignal;
-  onPersistItem?: (item: ConversationItem) => void;
+  onPersistItem?: (item: ConversationItem, options?: { streaming?: boolean }) => void;
   /** Called when auto-compaction inserts a CompactionItem into the conversation history. */
   onReplaceHistory?: (items: ConversationItem[]) => void;
 }
@@ -199,7 +199,7 @@ function computeSafeStreamFlushEnd(
 }
 
 export const MAX_ACTIVE_TOOL_RESULT_IMAGES = 6;
-const DELTA_PERSIST_INTERVAL_MS = 800;
+const DELTA_PERSIST_INTERVAL_MS = 3_000;
 
 /**
  * Keeps at most `maxImages` most-recent multimodal images across `tool_result` items in outbound
@@ -313,7 +313,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   const precomputedSystemAndToolsTokens = estimateSystemAndToolsTokens(systemPrompt, tools);
   const dirtyItemIds = new Set<string>();
   const startedAtByCallId = new Map<string, number>();
-  let lastDeltaPersistAt = 0;
+  let lastDeltaPersistAt = Date.now();
 
   const upsertHistory = (item: ConversationItem) => {
     const idx = historyIndexById.get(item.id);
@@ -325,13 +325,13 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     }
   };
 
-  const flushDirtyItems = () => {
+  const flushDirtyItems = (options?: { streaming?: boolean }) => {
     if (dirtyItemIds.size === 0) return;
     if (onPersistItem) {
       for (const id of dirtyItemIds) {
         const idx = historyIndexById.get(id);
         if (idx !== undefined) {
-          onPersistItem(history[idx]!);
+          onPersistItem(history[idx]!, options);
         }
       }
     }
@@ -342,7 +342,8 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   const persist = (item: ConversationItem) => {
     upsertHistory(item);
     dirtyItemIds.delete(item.id);
-    onPersistItem?.(item);
+    lastDeltaPersistAt = Date.now();
+    onPersistItem?.(item, { streaming: false });
   };
 
   const persistDelta = (item: ConversationItem) => {
@@ -350,7 +351,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     dirtyItemIds.add(item.id);
     const now = Date.now();
     if (now - lastDeltaPersistAt >= DELTA_PERSIST_INTERVAL_MS) {
-      flushDirtyItems();
+      flushDirtyItems({ streaming: true });
     }
   };
 
@@ -363,7 +364,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     reason: string,
     terminalStatus: 'cancelled' | 'failed'
   ): RunEvent[] => {
-    flushDirtyItems();
+    flushDirtyItems({ streaming: false });
     const emitted: RunEvent[] = [];
     const resolvedCallIds = new Set<string>();
     const resultErrorByCallId = new Map<string, boolean>();
@@ -537,7 +538,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       }
 
       if (ev.type === 'item.added') {
-        flushDirtyItems();
+        flushDirtyItems({ streaming: false });
         stepItemsById.set(ev.item.id, ev.item);
         if (ev.item.type === 'tool_call') {
           stepToolCalls.set(ev.item.callId, ev.item);
@@ -559,7 +560,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       }
 
       if (ev.type === 'reasoning.completed') {
-        flushDirtyItems();
+        flushDirtyItems({ streaming: false });
         yield ev;
         continue;
       }
@@ -593,7 +594,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       }
 
       if (ev.type === 'run.completed') {
-        flushDirtyItems();
+        flushDirtyItems({ streaming: false });
         // Delay emitting final run.completed until we know whether tool calls need another turn
         continue;
       }
@@ -613,7 +614,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       yield ev;
     }
 
-    flushDirtyItems();
+    flushDirtyItems({ streaming: false });
     finalizeStepAssistantMessages();
 
     if (signal.aborted) {
@@ -1205,7 +1206,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       if (ev.item.type === 'tool_call') {
         continue;
       }
-      flushDirtyItems();
+      flushDirtyItems({ streaming: false });
       wrapItemsById.set(ev.item.id, ev.item);
       if (ev.item.type === 'assistant_message') {
         wrapAssistantItemId = ev.item.id;
@@ -1225,7 +1226,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       continue;
     }
     if (ev.type === 'reasoning.completed') {
-      flushDirtyItems();
+      flushDirtyItems({ streaming: false });
       yield ev;
       continue;
     }
@@ -1257,7 +1258,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       continue;
     }
     if (ev.type === 'run.error' || ev.type === 'run.cancelled') {
-      flushDirtyItems();
+      flushDirtyItems({ streaming: false });
       yield ev;
       return;
     }
@@ -1277,7 +1278,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     yield { type: 'text.delta', runId, itemId: wrapAssistantItemId, delta: tailDelta };
   }
 
-  flushDirtyItems();
+  flushDirtyItems({ streaming: false });
 
   if (signal.aborted) {
     yield { type: 'run.cancelled', runId, conversationId };
@@ -1341,6 +1342,6 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     // Safety net even if the caller terminates the async generator early (e.g. `.return()`):
     // never leave unterminated tool calls or streaming items persisted in storage.
     finalizeDanglingItems('工具调用已被中断，未完成执行。', 'cancelled');
-    flushDirtyItems();
+    flushDirtyItems({ streaming: false });
   }
 }

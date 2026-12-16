@@ -267,6 +267,7 @@ export interface QuietAgentBridge {
     listener: (payload: ConversationTitleGeneratingPayload) => void
   ): () => void;
   deleteConversation(conversationId: string): Promise<void>;
+  deleteConversations?(conversationIds: string[]): Promise<void>;
   getConversationItems(conversationId: string): Promise<ConversationItem[]>;
   truncateConversationBeforeTurn(conversationId: string, turnId: string): Promise<void>;
   listArtifacts(conversationId: string): Promise<ArtifactDoc[]>;

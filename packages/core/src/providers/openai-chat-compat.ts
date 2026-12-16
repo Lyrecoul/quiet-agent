@@ -102,7 +102,8 @@ export function buildChatCompatMessages(
       }
       case 'reasoning': {
         const text =
-          item.providerOpaque?.protocol === 'openai-chat-compat'
+          item.providerOpaque?.protocol === 'openai-chat-compat' &&
+          item.providerOpaque.reasoningContent
             ? item.providerOpaque.reasoningContent
             : item.text;
         pendingReasoning = pendingReasoning ? `${pendingReasoning}\n${text}` : text;
@@ -378,7 +379,6 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
             providerOpaque: {
               protocol: 'openai-chat-compat',
               kind: 'deepseek_reasoning_content',
-              reasoningContent: reasoningText,
             },
           },
         };

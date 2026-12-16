@@ -187,6 +187,100 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let canvasBgSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let cancelWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 
+const MAX_CACHED_CONVERSATIONS_IN_RENDERER = 12;
+const recentConvOrder: string[] = [];
+
+function touchRecentConv(convId: string): void {
+  const idx = recentConvOrder.indexOf(convId);
+  if (idx !== -1) {
+    recentConvOrder.splice(idx, 1);
+  }
+  recentConvOrder.push(convId);
+}
+
+function removeRecentConvs(convIds: readonly string[]): void {
+  if (convIds.length === 0) return;
+  const set = new Set(convIds);
+  for (let i = recentConvOrder.length - 1; i >= 0; i--) {
+    if (set.has(recentConvOrder[i]!)) {
+      recentConvOrder.splice(i, 1);
+    }
+  }
+}
+
+function pruneRendererConversationCache(
+  state: Pick<
+    AppState,
+    | 'turnsByConv'
+    | 'artifacts'
+    | 'openArtifactIds'
+    | 'activeConvId'
+    | 'runningConvId'
+    | 'pendingApprovalConvId'
+  >
+): { turnsByConv: Record<string, ChatTurn[]>; artifacts: Record<string, ArtifactDoc> } {
+  // In browser preview mode (`dev:web`), Zustand is the sole persistence layer — never evict turns.
+  if (!window.quietAgent?.getConversationItems) {
+    return { turnsByConv: state.turnsByConv, artifacts: state.artifacts };
+  }
+
+  const cachedIds = Object.keys(state.turnsByConv);
+  if (cachedIds.length <= MAX_CACHED_CONVERSATIONS_IN_RENDERER) {
+    return { turnsByConv: state.turnsByConv, artifacts: state.artifacts };
+  }
+
+  const protectedConvs = new Set<string>();
+  if (state.activeConvId) protectedConvs.add(state.activeConvId);
+  if (state.runningConvId) protectedConvs.add(state.runningConvId);
+  if (state.pendingApprovalConvId) protectedConvs.add(state.pendingApprovalConvId);
+  if (pendingStartRun?.convId) protectedConvs.add(pendingStartRun.convId);
+
+  const nextTurnsByConv = { ...state.turnsByConv };
+  const evictedConvIds = new Set<string>();
+
+  // First pass: evict oldest entries tracked in recentConvOrder
+  for (let i = 0; i < recentConvOrder.length && Object.keys(nextTurnsByConv).length > MAX_CACHED_CONVERSATIONS_IN_RENDERER; i++) {
+    const id = recentConvOrder[i]!;
+    if (protectedConvs.has(id)) continue;
+    if (nextTurnsByConv[id] !== undefined) {
+      delete nextTurnsByConv[id];
+      evictedConvIds.add(id);
+    }
+  }
+
+  // Fallback pass: evict any remaining keys not in recentConvOrder
+  if (Object.keys(nextTurnsByConv).length > MAX_CACHED_CONVERSATIONS_IN_RENDERER) {
+    for (const id of Object.keys(nextTurnsByConv)) {
+      if (Object.keys(nextTurnsByConv).length <= MAX_CACHED_CONVERSATIONS_IN_RENDERER) break;
+      if (protectedConvs.has(id)) continue;
+      delete nextTurnsByConv[id];
+      evictedConvIds.add(id);
+    }
+  }
+
+  if (evictedConvIds.size === 0) {
+    return { turnsByConv: state.turnsByConv, artifacts: state.artifacts };
+  }
+
+  removeRecentConvs(Array.from(evictedConvIds));
+
+  const openArtSet = new Set(state.openArtifactIds);
+  let artifactsChanged = false;
+  const nextArtifacts: Record<string, ArtifactDoc> = {};
+  for (const [artId, art] of Object.entries(state.artifacts)) {
+    if (art.conversationId && evictedConvIds.has(art.conversationId) && !openArtSet.has(artId)) {
+      artifactsChanged = true;
+      continue;
+    }
+    nextArtifacts[artId] = art;
+  }
+
+  return {
+    turnsByConv: nextTurnsByConv,
+    artifacts: artifactsChanged ? nextArtifacts : state.artifacts,
+  };
+}
+
 function clearCancelWatchdog(): void {
   if (cancelWatchdogTimer) {
     clearTimeout(cancelWatchdogTimer);
@@ -1223,22 +1317,37 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectConversation: (convId) => {
     const conv = get().conversations.find((c) => c.id === convId);
     if (!conv) return;
+    touchRecentConv(convId);
     const needsLoad = Boolean(
       window.quietAgent?.getConversationItems && get().turnsByConv[convId] === undefined
     );
-    set((s) => ({
-      activeConvId: conv.id,
-      activeProjectId: conv.projectId,
-      loadingConvId: needsLoad ? conv.id : null,
-      activePopover: null,
-      collapsedProjects: { ...s.collapsedProjects, [conv.projectId]: false },
-    }));
+    set((s) => {
+      const nextState = {
+        ...s,
+        activeConvId: conv.id,
+        activeProjectId: conv.projectId,
+        loadingConvId: needsLoad ? conv.id : null,
+        activePopover: null,
+        collapsedProjects: { ...s.collapsedProjects, [conv.projectId]: false },
+      };
+      const pruned = pruneRendererConversationCache(nextState);
+      return {
+        activeConvId: conv.id,
+        activeProjectId: conv.projectId,
+        loadingConvId: needsLoad ? conv.id : null,
+        activePopover: null,
+        collapsedProjects: nextState.collapsedProjects,
+        turnsByConv: pruned.turnsByConv,
+        artifacts: pruned.artifacts,
+      };
+    });
 
     // Load persisted items & artifacts from Electron Main when switching conversations
     if (needsLoad && window.quietAgent?.getConversationItems) {
       void window.quietAgent
         .getConversationItems(convId)
         .then((items) => {
+          touchRecentConv(convId);
           set((s) => {
             const existingTurns = s.turnsByConv[convId];
             if (
@@ -1250,11 +1359,17 @@ export const useAppStore = create<AppState>((set, get) => ({
                 loadingConvId: s.loadingConvId === convId ? null : s.loadingConvId,
               };
             }
+            const nextTurns = {
+              ...s.turnsByConv,
+              [convId]: conversationItemsToTurns(items),
+            };
+            const pruned = pruneRendererConversationCache({
+              ...s,
+              turnsByConv: nextTurns,
+            });
             return {
-              turnsByConv: {
-                ...s.turnsByConv,
-                [convId]: conversationItemsToTurns(items),
-              },
+              turnsByConv: pruned.turnsByConv,
+              artifacts: pruned.artifacts,
               loadingConvId: s.loadingConvId === convId ? null : s.loadingConvId,
             };
           });
@@ -1534,9 +1649,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       pendingStartRun = null;
     }
 
-    for (const id of uniqueIds) {
-      void window.quietAgent?.deleteConversation?.(id);
+    if (window.quietAgent?.deleteConversations) {
+      void window.quietAgent.deleteConversations(uniqueIds);
+    } else {
+      for (const id of uniqueIds) {
+        void window.quietAgent?.deleteConversation?.(id);
+      }
     }
+    removeRecentConvs(uniqueIds);
 
     const activeDeleted = Boolean(curState.activeConvId && idSet.has(curState.activeConvId));
     let nextActiveId: string | null = curState.activeConvId;
@@ -3194,25 +3314,35 @@ export const useAppStore = create<AppState>((set, get) => ({
         status: 'streaming',
       };
 
-      set((prev) => ({
-        draft: '',
-        attachments: [],
-        contextUsage: {
-          ...prev.contextUsage,
-          attachmentsTokens: 0,
-        },
-        activeConvId: convId,
-        loadingConvId: null,
-        turnsByConv: {
+      touchRecentConv(convId!);
+      set((prev) => {
+        const nextTurns = {
           ...prev.turnsByConv,
           [convId!]: [...(prev.turnsByConv[convId!] ?? []), newTurn],
-        },
-        conversations: newlyCreatedConv
-          ? [newlyCreatedConv, ...prev.conversations]
-          : prev.conversations.map((c) =>
-              c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
-            ),
-      }));
+        };
+        const pruned = pruneRendererConversationCache({
+          ...prev,
+          activeConvId: convId,
+          turnsByConv: nextTurns,
+        });
+        return {
+          draft: '',
+          attachments: [],
+          contextUsage: {
+            ...prev.contextUsage,
+            attachmentsTokens: 0,
+          },
+          activeConvId: convId,
+          loadingConvId: null,
+          turnsByConv: pruned.turnsByConv,
+          artifacts: pruned.artifacts,
+          conversations: newlyCreatedConv
+            ? [newlyCreatedConv, ...prev.conversations]
+            : prev.conversations.map((c) =>
+                c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
+              ),
+        };
+      });
 
       await launchTurnRun(convId, tempTurnId, prompt, pendingAttachments, true);
     } catch (err) {

@@ -206,6 +206,8 @@ export interface RenderedPageImage {
   mimeType: string;
   dataUrl: string;
   label?: string;
+  /** Content-addressed blob reference used on disk when `dataUrl` is externalized. */
+  blobId?: string;
 }
 
 export interface DocumentAttachmentMeta {
@@ -244,6 +246,10 @@ export interface AttachmentItem {
   textContent?: string;
   /** Base64 Data URL (`data:image/...;base64,...`) for multimodal image attachments. */
   imageDataUrl?: string;
+  /** Content-addressed blob reference used on disk when `imageDataUrl` is externalized. */
+  imageBlobId?: string;
+  /** Content-addressed blob reference used on disk when bulky `textContent` is externalized. */
+  textBlobId?: string;
   /** Rendered page images for small complex documents (capped to protect context budget). */
   pageImages?: RenderedPageImage[];
   /** Structured parsing metadata and page index for PDF / DOCX / PPTX / XLSX documents. */

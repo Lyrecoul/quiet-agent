@@ -10,3 +10,4 @@ export * from './mcp/client.js';
 export * from './mcp/manager.js';
 export * from './tools/executor.js';
 export * from './runtime/agent-loop.js';
+export * from './storage/workspace-history-store.js';

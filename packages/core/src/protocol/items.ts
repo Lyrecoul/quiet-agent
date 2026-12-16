@@ -27,7 +27,8 @@ export type ProviderOpaquePayload =
   | {
       protocol: 'openai-chat-compat';
       kind: 'deepseek_reasoning_content';
-      reasoningContent: string;
+      /** Optional legacy override; when omitted, `item.text` is echoed to avoid 2x storage duplication. */
+      reasoningContent?: string;
     };
 
 export interface BaseConversationItem {

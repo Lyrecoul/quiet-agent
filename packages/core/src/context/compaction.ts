@@ -47,8 +47,12 @@ export function estimateItemTokens(item: ConversationItem): number {
             total += estimateTextTokens(att.textContent) + 18;
             if (att.pageImages && att.pageImages.length > 0) {
               total += att.pageImages.length * 1_100;
+            } else if (att.documentMeta?.inlinedImagePages && att.documentMeta.inlinedImagePages.length > 0) {
+              total += att.documentMeta.inlinedImagePages.length * 1_100;
             }
-          } else if (att.imageDataUrl || att.kind === 'image') {
+          } else if (att.textBlobId) {
+            total += Math.max(40, att.estimatedTokens || 40);
+          } else if (att.imageDataUrl || att.imageBlobId || att.kind === 'image') {
             total += Math.max(800, att.estimatedTokens || 1_100);
           } else {
             total += 40;

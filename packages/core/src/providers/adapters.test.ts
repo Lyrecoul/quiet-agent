@@ -322,8 +322,58 @@ describe('Multi-Provider Protocol Adapters (Recorded SSE Fixtures)', () => {
 
     expect(events.some((e) => e.type === 'reasoning.delta' && e.delta === '深度推演中…')).toBe(true);
     expect(events.some((e) => e.type === 'tool_call.arguments_delta' && e.delta === '"AGENTS.md"}')).toBe(true);
+    const reasoningAdded = events.find(
+      (e) =>
+        e.type === 'item.added' &&
+        e.item.type === 'reasoning' &&
+        e.item.status === 'completed'
+    );
+    expect(reasoningAdded?.type === 'item.added' && reasoningAdded.item.providerOpaque).toEqual({
+      protocol: 'openai-chat-compat',
+      kind: 'deepseek_reasoning_content',
+    });
 
-    // Crucial regression check: DeepSeek requires assistant.reasoning_content preserved with tool_calls
+    // Crucial regression check: DeepSeek echoes assistant.reasoning_content from item.text even when providerOpaque.reasoningContent is omitted
+    const serializedFromItemText = buildChatCompatMessages('sys', [
+      {
+        id: 'u0',
+        conversationId: 'c1',
+        turnId: 't3',
+        createdAt: new Date().toISOString(),
+        type: 'user_message',
+        text: 'read AGENTS.md',
+        attachmentIds: [],
+      },
+      {
+        id: 'ds_r0',
+        conversationId: 'c1',
+        turnId: 't3',
+        createdAt: new Date().toISOString(),
+        type: 'reasoning',
+        text: '去重后的推演文本…',
+        status: 'completed',
+        providerOpaque: {
+          protocol: 'openai-chat-compat',
+          kind: 'deepseek_reasoning_content',
+        },
+      },
+      {
+        id: 'ds_tc0',
+        conversationId: 'c1',
+        turnId: 't3',
+        createdAt: new Date().toISOString(),
+        type: 'tool_call',
+        callId: 'call_ds_0',
+        toolName: 'read_file',
+        argumentsJson: '{"path":"AGENTS.md"}',
+        status: 'completed',
+      },
+    ]);
+    expect(serializedFromItemText.find((m) => m.role === 'assistant')?.reasoning_content).toBe(
+      '去重后的推演文本…'
+    );
+
+    // Crucial regression check: legacy items with explicit providerOpaque.reasoningContent also preserve compatibility
     const serialized = buildChatCompatMessages('sys', [
       {
         id: 'u1',

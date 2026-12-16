@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { estimateTextTokens } from '../context/compaction.js';
@@ -871,6 +871,80 @@ export class LocalDocumentStore {
       summaryLabel: `检索「${query}」命中 ${hits.length} 页`,
       isError: false,
     };
+  }
+
+  /**
+   * Removes a cached document directory from disk and evicts its in-memory index cache.
+   */
+  async deleteDocument(docId: string): Promise<boolean> {
+    const safeId = docId.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId) return false;
+
+    this.indexCache.delete(docId);
+    this.indexCache.delete(safeId);
+    for (const [nameKey, mappedDocId] of this.nameToDocId.entries()) {
+      if (mappedDocId === docId || mappedDocId === safeId) {
+        this.nameToDocId.delete(nameKey);
+      }
+    }
+
+    const docDir = this.getDocDir(safeId);
+    if (!(await fileExistsAsync(docDir))) {
+      return false;
+    }
+    await rm(docDir, { recursive: true, force: true });
+    return true;
+  }
+
+  /**
+   * Prunes document directories under `rootDir` that are no longer referenced by any conversation.
+   */
+  async pruneUnusedDocuments(
+    referencedDocIds: ReadonlySet<string>,
+    options?: { onlyIds?: ReadonlySet<string>; minAgeMs?: number }
+  ): Promise<string[]> {
+    let entries;
+    try {
+      entries = await readdir(this.rootDir, { withFileTypes: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        return [];
+      }
+      throw err;
+    }
+
+    const removed: string[] = [];
+    const now = Date.now();
+    const minAgeMs = options?.minAgeMs ?? 0;
+
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (referencedDocIds.has(ent.name)) continue;
+      if (options?.onlyIds && !options.onlyIds.has(ent.name)) continue;
+
+      if (minAgeMs > 0) {
+        const docDir = this.getDocDir(ent.name);
+        try {
+          let mtimeMs: number;
+          try {
+            mtimeMs = (await stat(join(docDir, 'index.json'))).mtimeMs;
+          } catch {
+            mtimeMs = (await stat(docDir)).mtimeMs;
+          }
+          if (now - mtimeMs < minAgeMs) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      if (await this.deleteDocument(ent.name)) {
+        removed.push(ent.name);
+      }
+    }
+
+    return removed;
   }
 }
 

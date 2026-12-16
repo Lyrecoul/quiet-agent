@@ -10,13 +10,11 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { rename, unlink, writeFile } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
 import { app, safeStorage } from 'electron';
 import {
   buildPresetModelsFromModelsDev,
   buildProviderPresetsFromModelsDev,
-  countCompletedConversationTurns,
   DEFAULT_BUILTIN_PROVIDERS,
   DEFAULT_BUILTIN_SEARCH_PROVIDERS,
   DEFAULT_CANVAS_BACKGROUND_SETTINGS,
@@ -32,8 +30,8 @@ import {
   enrichModelWithModelsDev,
   normalizeCanvasBackgroundSettings,
   normalizeSystemPromptSettings,
-  repairInterruptedHistory,
   sanitizeMcpSlug,
+  WorkspaceHistoryStore,
   type ApprovalRule,
   type ArtifactDoc,
   type CanvasBackgroundAsset,
@@ -46,6 +44,8 @@ import {
   type ModelsDevSnapshot,
   type ProviderConfig,
   type ProviderId,
+  type ReferencedAssetsResult,
+  type RemovedAssetsResult,
   type SaveCanvasBackgroundInput,
   type SaveMcpServerInput,
   type SaveSearchProviderInput,
@@ -53,15 +53,7 @@ import {
   type SearchProviderCredentials,
   type UserSettings,
   type WorkspaceProject,
-} from '@quiet-agent/core';
-
-interface WorkspaceSnapshot {
-  schemaVersion?: number;
-  projects: WorkspaceProject[];
-  conversations: Conversation[];
-  itemsByConv: Record<string, ConversationItem[]>;
-  artifactsByConv: Record<string, ArtifactDoc[]>;
-}
+} from '@quiet-agent/core/node';
 
 interface SecretEnvelope {
   encrypted: boolean;
@@ -94,16 +86,6 @@ function isArrayValue<T = unknown>(val: unknown): val is T[] {
   return Array.isArray(val);
 }
 
-function isWorkspaceSnapshot(val: unknown): val is WorkspaceSnapshot {
-  if (!isPlainRecord(val)) return false;
-  return (
-    Array.isArray(val.projects) &&
-    Array.isArray(val.conversations) &&
-    isPlainRecord(val.itemsByConv) &&
-    isPlainRecord(val.artifactsByConv)
-  );
-}
-
 function renameSyncWithRetry(src: string, dst: string, maxAttempts = 5): void {
   let attempt = 0;
   while (true) {
@@ -132,27 +114,6 @@ function renameSyncWithRetry(src: string, dst: string, maxAttempts = 5): void {
   }
 }
 
-async function renameAsyncWithRetry(src: string, dst: string, maxAttempts = 5): Promise<void> {
-  let attempt = 0;
-  while (true) {
-    try {
-      await rename(src, dst);
-      return;
-    } catch (err: unknown) {
-      attempt++;
-      const code = (err as NodeJS.ErrnoException).code;
-      if (
-        attempt < maxAttempts &&
-        (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 30 * attempt));
-        continue;
-      }
-      throw err;
-    }
-  }
-}
-
 function atomicWriteJson(
   filePath: string,
   data: unknown,
@@ -164,19 +125,6 @@ function atomicWriteJson(
     ...(options?.mode !== undefined ? { mode: options.mode } : {}),
   });
   renameSyncWithRetry(tmp, filePath);
-}
-
-/**
- * Strips bulky inline base64 images from persisted `tool_result` items (e.g. on-demand rendered
- * PDF pages that are already cached on disk under `documents/<docId>/pages/`).
- * Prevents `workspace.json` from bloating to tens of megabytes and stalling IPC / serialization.
- */
-function sanitizeItemForPersistence(item: ConversationItem): ConversationItem {
-  if (item.type === 'tool_result' && item.images && item.images.length > 0) {
-    const { images: _dropped, ...rest } = item;
-    return rest;
-  }
-  return item;
 }
 
 function readJsonSafe<T>(
@@ -270,7 +218,7 @@ export class LocalHarnessStorage {
   private readonly modelsPath: string;
   private readonly modelsDevPath: string;
   private readonly mcpServersPath: string;
-  private readonly workspacePath: string;
+  private readonly history: WorkspaceHistoryStore;
 
   private settings: UserSettings;
   private providers: ProviderConfig[];
@@ -279,14 +227,6 @@ export class LocalHarnessStorage {
   private models: ModelDefinition[];
   private modelsDev: ModelsDevSnapshot | null;
   private mcpServers: McpServerConfig[];
-  private workspace: WorkspaceSnapshot;
-  private workspaceDirty = false;
-  private workspaceWriteGen = 0;
-  private workspacePersistedGen = 0;
-  private workspaceSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  private workspaceSaveDueAt = 0;
-  private workspaceWriteInFlight: Promise<void> | null = null;
-  private readonly conversationRevisions = new Map<string, number>();
   private warnedNoKeychain = false;
 
   constructor() {
@@ -302,7 +242,6 @@ export class LocalHarnessStorage {
     this.modelsPath = join(this.dir, 'models.json');
     this.modelsDevPath = join(this.dir, 'models-dev.json');
     this.mcpServersPath = join(this.dir, 'mcp-servers.json');
-    this.workspacePath = join(this.dir, 'workspace.json');
 
     const storedSettings = readJsonSafe<Partial<UserSettings>>(
       this.settingsPath,
@@ -428,158 +367,21 @@ export class LocalHarnessStorage {
       }
     }
 
-    const now = new Date().toISOString();
-    const emptyWorkspace: WorkspaceSnapshot = {
-      schemaVersion: 2,
-      projects: [
-        {
-          id: 'default',
-          name: '默认工作区',
-          shortName: '默认工作区',
-          createdAt: now,
-          updatedAt: now,
-        },
-      ],
-      conversations: [],
-      itemsByConv: {},
-      artifactsByConv: {},
-    };
-    const loadedWorkspace = readJsonSafe<WorkspaceSnapshot>(
-      this.workspacePath,
-      emptyWorkspace,
-      isWorkspaceSnapshot
-    );
-    // Automatically clear legacy v1 mock seed data (`sinan` / `conv-sinan-spec`) on upgrade
-    if ((loadedWorkspace.schemaVersion ?? 1) < 2) {
-      this.workspace = emptyWorkspace;
-      this.scheduleWorkspaceSave(0);
-    } else {
-      // Strip any legacy persisted base64 images inside `tool_result` items AND self-heal any
-      // dangling tool calls / non-terminal streaming items left behind by prior crashes or force-quits.
-      let repairedAnyConv = false;
-      for (const [convId, items] of Object.entries(loadedWorkspace.itemsByConv ?? {})) {
-        if (!Array.isArray(items)) continue;
-        let convChanged = false;
-        const cleaned = items.map((it) => {
-          const next = sanitizeItemForPersistence(it);
-          if (next !== it) convChanged = true;
-          return next;
-        });
-        const repaired = repairInterruptedHistory(cleaned, {
-          reason: '工具调用因上次会话异常中断而未完成执行。',
-          status: 'cancelled',
-        });
-        if (convChanged || repaired.changed) {
-          loadedWorkspace.itemsByConv[convId] = repaired.items;
-          repairedAnyConv = true;
-        }
-      }
-      this.workspace = loadedWorkspace;
-      if (repairedAnyConv) {
-        this.scheduleWorkspaceSave(50);
-      }
-    }
+    this.history = new WorkspaceHistoryStore(this.dir, {
+      detectGitBranch: detectLocalGitBranch,
+    });
   }
 
-  /**
-   * Schedules an asynchronous, serialized, compact JSON write of `workspace.json`
-   * so high-frequency streaming updates never block the Electron Main event loop.
-   */
-  private scheduleWorkspaceSave(delayMs = 450): void {
-    this.workspaceDirty = true;
-    this.workspaceWriteGen += 1;
-    if (delayMs <= 0) {
-      if (this.workspaceSaveTimer) {
-        clearTimeout(this.workspaceSaveTimer);
-        this.workspaceSaveTimer = null;
-        this.workspaceSaveDueAt = 0;
-      }
-      void this.flushWorkspaceAsync();
-      return;
-    }
-    const nextDue = Date.now() + delayMs;
-    if (this.workspaceSaveTimer && nextDue < this.workspaceSaveDueAt) {
-      clearTimeout(this.workspaceSaveTimer);
-      this.workspaceSaveTimer = null;
-    }
-    if (!this.workspaceSaveTimer) {
-      this.workspaceSaveDueAt = nextDue;
-      this.workspaceSaveTimer = setTimeout(() => {
-        this.workspaceSaveTimer = null;
-        this.workspaceSaveDueAt = 0;
-        void this.flushWorkspaceAsync();
-      }, delayMs);
-    }
+  async flushConversationAsync(conversationId: string): Promise<void> {
+    await this.history.flushConversationAsync(conversationId);
   }
 
   async flushWorkspaceAsync(): Promise<void> {
-    if (this.workspaceSaveTimer) {
-      clearTimeout(this.workspaceSaveTimer);
-      this.workspaceSaveTimer = null;
-      this.workspaceSaveDueAt = 0;
-    }
-    if (this.workspaceWriteInFlight) {
-      await this.workspaceWriteInFlight;
-      if (this.workspaceDirty || this.workspacePersistedGen < this.workspaceWriteGen) {
-        await this.flushWorkspaceAsync();
-      }
-      return;
-    }
-    if (!this.workspaceDirty && this.workspacePersistedGen >= this.workspaceWriteGen) return;
-
-    const task = (async () => {
-      while (this.workspaceDirty || this.workspacePersistedGen < this.workspaceWriteGen) {
-        const targetGen = this.workspaceWriteGen;
-        this.workspaceDirty = false;
-        const payload = JSON.stringify(this.workspace);
-        const tmp = `${this.workspacePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-        try {
-          await writeFile(tmp, payload, 'utf-8');
-          if (targetGen <= this.workspacePersistedGen) {
-            await unlink(tmp).catch(() => {});
-            break;
-          }
-          await renameAsyncWithRetry(tmp, this.workspacePath);
-          this.workspacePersistedGen = Math.max(this.workspacePersistedGen, targetGen);
-        } catch (err) {
-          console.error('[storage] flushWorkspaceAsync failed:', err);
-          await unlink(tmp).catch(() => {});
-          this.workspaceDirty = true;
-          this.scheduleWorkspaceSave(3_000);
-          break;
-        }
-      }
-    })().finally(() => {
-      this.workspaceWriteInFlight = null;
-    });
-
-    this.workspaceWriteInFlight = task;
-    await task;
+    await this.history.flushAllAsync();
   }
 
   flushWorkspaceSync(): void {
-    if (this.workspaceSaveTimer) {
-      clearTimeout(this.workspaceSaveTimer);
-      this.workspaceSaveTimer = null;
-      this.workspaceSaveDueAt = 0;
-    }
-    if (!this.workspaceDirty && this.workspacePersistedGen >= this.workspaceWriteGen) return;
-    const targetGen = this.workspaceWriteGen;
-    this.workspaceDirty = false;
-    const tmp = `${this.workspacePath}.${process.pid}.${randomUUID().slice(0, 8)}.sync.tmp`;
-    try {
-      writeFileSync(tmp, JSON.stringify(this.workspace), 'utf-8');
-      renameSyncWithRetry(tmp, this.workspacePath);
-      this.workspacePersistedGen = Math.max(this.workspacePersistedGen, targetGen);
-    } catch (err) {
-      console.error('[storage] flushWorkspaceSync failed:', err);
-      try {
-        unlinkSync(tmp);
-      } catch {
-        // Ignore cleanup failure
-      }
-      this.workspaceDirty = true;
-    }
+    this.history.flushAllSync();
   }
 
   getSettings(): UserSettings {
@@ -1145,77 +947,34 @@ export class LocalHarnessStorage {
   }
 
   getProjectById(projectId: string): WorkspaceProject | undefined {
-    return this.workspace.projects.find((p) => p.id === projectId) ?? this.workspace.projects[0];
+    return this.history.getProjectById(projectId);
   }
 
   getProjectRootById(projectId?: string): string | undefined {
-    const proj = projectId
-      ? this.workspace.projects.find((p) => p.id === projectId) ?? this.workspace.projects[0]
-      : this.workspace.projects[0];
-    return proj?.rootPath;
+    return this.history.getProjectRootById(projectId);
   }
 
   listProjects(): WorkspaceProject[] {
-    return this.workspace.projects.map((p) => ({
-      ...p,
-      gitBranch: detectLocalGitBranch(p.rootPath) ?? p.gitBranch,
-    }));
+    return this.history.listProjects();
   }
 
   createProject(input: { name: string; rootPath?: string }): WorkspaceProject {
-    const now = new Date().toISOString();
-    const clean = input.name.trim();
-    const project: WorkspaceProject = {
-      id: `proj_${randomUUID().slice(0, 12)}`,
-      name: clean,
-      shortName: clean.split('·')[0]?.trim() || clean,
-      rootPath: input.rootPath,
-      gitBranch: detectLocalGitBranch(input.rootPath),
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.workspace.projects.push(project);
-    this.scheduleWorkspaceSave(50);
-    return project;
+    return this.history.createProject(input);
   }
 
   updateProject(
     projectId: string,
     patch: Partial<Pick<WorkspaceProject, 'name' | 'rootPath'>>
   ): WorkspaceProject {
-    const idx = this.workspace.projects.findIndex((p) => p.id === projectId);
-    if (idx === -1) throw new Error(`Project not found: ${projectId}`);
-    const cur = this.workspace.projects[idx]!;
-    const cleanName = patch.name !== undefined ? patch.name.trim() || cur.name : cur.name;
-    const nextRootPath = patch.rootPath !== undefined ? patch.rootPath : cur.rootPath;
-    const next: WorkspaceProject = {
-      ...cur,
-      name: cleanName,
-      shortName: cleanName.split('·')[0]?.trim() || cleanName,
-      rootPath: nextRootPath,
-      gitBranch: detectLocalGitBranch(nextRootPath),
-      updatedAt: new Date().toISOString(),
-    };
-    this.workspace.projects[idx] = next;
-    this.scheduleWorkspaceSave(50);
-    return next;
+    return this.history.updateProject(projectId, patch);
   }
 
   deleteProject(projectId: string): void {
-    if (this.workspace.projects.length <= 1) return;
-    const remaining = this.workspace.projects.filter((p) => p.id !== projectId);
-    if (remaining.length === 0) return;
-    const fallbackProjectId = remaining[0]!.id;
-    this.workspace.projects = remaining;
-    this.workspace.conversations = this.workspace.conversations.map((c) =>
-      c.projectId === projectId ? { ...c, projectId: fallbackProjectId } : c
-    );
-    this.scheduleWorkspaceSave(50);
+    this.history.deleteProject(projectId);
   }
 
   listConversations(projectId?: string): Conversation[] {
-    const list = this.workspace.conversations;
-    return projectId ? list.filter((c) => c.projectId === projectId) : list;
+    return this.history.listConversations(projectId);
   }
 
   createConversation(input: {
@@ -1223,22 +982,11 @@ export class LocalHarnessStorage {
     title?: string;
     titleSource?: ConversationTitleSource;
   }): Conversation {
-    const now = new Date().toISOString();
-    const conv: Conversation = {
-      id: `conv_${randomUUID().slice(0, 12)}`,
-      projectId: input.projectId,
-      title: input.title?.trim() || '新对话',
-      titleSource: input.titleSource ?? 'placeholder',
-      pinned: false,
-      archived: false,
+    return this.history.createConversation({
+      ...input,
       modelId: this.settings.activeModelId,
       thinkingEffort: this.settings.activeThinkingEffort,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.workspace.conversations.unshift(conv);
-    this.scheduleWorkspaceSave(50);
-    return conv;
+    });
   }
 
   updateConversation(
@@ -1251,143 +999,76 @@ export class LocalHarnessStorage {
     >,
     options?: { preserveUpdatedAt?: boolean }
   ): Conversation {
-    const idx = this.workspace.conversations.findIndex((c) => c.id === conversationId);
-    if (idx === -1) throw new Error(`Conversation ${conversationId} not found`);
-    const cur = this.workspace.conversations[idx]!;
-    const cleanTitle = patch.title !== undefined ? patch.title.trim() || cur.title : undefined;
-    const inferredTitleSource: ConversationTitleSource | undefined =
-      patch.titleSource !== undefined
-        ? patch.titleSource
-        : cleanTitle !== undefined && cleanTitle !== cur.title
-          ? 'manual'
-          : cur.titleSource;
-
-    const updated: Conversation = {
-      ...cur,
-      ...patch,
-      ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
-      ...(inferredTitleSource !== undefined ? { titleSource: inferredTitleSource } : {}),
-      updatedAt: options?.preserveUpdatedAt ? cur.updatedAt : new Date().toISOString(),
-    };
-    this.workspace.conversations[idx] = updated;
-    this.scheduleWorkspaceSave(50);
-    return updated;
+    return this.history.updateConversation(conversationId, patch, options);
   }
 
   getConversationRevision(conversationId: string): number {
-    return this.conversationRevisions.get(conversationId) ?? 0;
+    return this.history.getConversationRevision(conversationId);
   }
 
-  private bumpConversationRevision(conversationId: string): void {
-    this.conversationRevisions.set(
-      conversationId,
-      (this.conversationRevisions.get(conversationId) ?? 0) + 1
-    );
+  deleteConversation(conversationId: string): RemovedAssetsResult {
+    return this.history.deleteConversation(conversationId);
   }
 
-  deleteConversation(conversationId: string): void {
-    this.workspace.conversations = this.workspace.conversations.filter((c) => c.id !== conversationId);
-    delete this.workspace.itemsByConv[conversationId];
-    delete this.workspace.artifactsByConv[conversationId];
-    this.bumpConversationRevision(conversationId);
-    this.scheduleWorkspaceSave(50);
+  deleteConversations(conversationIds: string[]): RemovedAssetsResult {
+    return this.history.deleteConversations(conversationIds);
   }
 
-  getConversationItems(conversationId: string): ConversationItem[] {
-    return [...(this.workspace.itemsByConv[conversationId] ?? [])];
+  getConversationItems(
+    conversationId: string,
+    options?: { hydrateBlobs?: boolean }
+  ): ConversationItem[] {
+    return this.history.getConversationItems(conversationId, options);
   }
 
-  /** Removes the given turn and any subsequent turns from persisted history (for in-place regenerate). */
-  truncateConversationBeforeTurn(conversationId: string, turnId: string): void {
-    const arr = this.workspace.itemsByConv[conversationId];
-    if (!arr || arr.length === 0) return;
-    const idx = arr.findIndex((i) => i.turnId === turnId);
-    if (idx === -1) return;
-    const remaining = arr.slice(0, idx);
-    this.workspace.itemsByConv[conversationId] = remaining;
-    this.bumpConversationRevision(conversationId);
-
-    const convIdx = this.workspace.conversations.findIndex((c) => c.id === conversationId);
-    if (convIdx >= 0) {
-      const conv = this.workspace.conversations[convIdx]!;
-      const remainingCompleted = countCompletedConversationTurns(remaining);
-      if (
-        conv.titleAutoGeneratedAtTurn !== undefined &&
-        conv.titleAutoGeneratedAtTurn > remainingCompleted
-      ) {
-        this.workspace.conversations[convIdx] = {
-          ...conv,
-          titleAutoGeneratedAtTurn: remainingCompleted > 0 ? remainingCompleted : undefined,
-          // Keep manual lock untouched; if auto title had turn count rolled back to 0, allow first-turn auto refresh
-          titleSource:
-            conv.titleSource === 'manual'
-              ? 'manual'
-              : remainingCompleted === 0
-                ? 'placeholder'
-                : conv.titleSource,
-        };
-      }
-    }
-
-    this.scheduleWorkspaceSave(50);
+  truncateConversationBeforeTurn(
+    conversationId: string,
+    turnId: string
+  ): RemovedAssetsResult {
+    return this.history.truncateConversationBeforeTurn(conversationId, turnId);
   }
 
-  appendConversationItem(conversationId: string, item: ConversationItem): void {
-    const convIdx = this.workspace.conversations.findIndex((c) => c.id === conversationId);
-    if (convIdx === -1) return;
-    const persistedItem = sanitizeItemForPersistence(item);
-    const prevArr = this.workspace.itemsByConv[conversationId] ?? [];
-    const existingIdx = prevArr.findIndex((i) => i.id === persistedItem.id);
-    const nextArr =
-      existingIdx >= 0
-        ? [...prevArr.slice(0, existingIdx), persistedItem, ...prevArr.slice(existingIdx + 1)]
-        : [...prevArr, persistedItem];
-    this.workspace.itemsByConv[conversationId] = nextArr;
-    const conv = this.workspace.conversations[convIdx]!;
-    this.workspace.conversations[convIdx] = { ...conv, updatedAt: new Date().toISOString() };
-    this.bumpConversationRevision(conversationId);
-    this.scheduleWorkspaceSave(500);
+  appendConversationItem(
+    conversationId: string,
+    item: ConversationItem,
+    options?: { streaming?: boolean }
+  ): void {
+    this.history.appendConversationItem(conversationId, item, options);
   }
 
-  replaceConversationItems(conversationId: string, items: ConversationItem[]): void {
-    const convIdx = this.workspace.conversations.findIndex((c) => c.id === conversationId);
-    if (convIdx === -1) return;
-    this.workspace.itemsByConv[conversationId] = items.map(sanitizeItemForPersistence);
-    this.bumpConversationRevision(conversationId);
-    this.scheduleWorkspaceSave(100);
+  replaceConversationItems(
+    conversationId: string,
+    items: ConversationItem[]
+  ): RemovedAssetsResult {
+    return this.history.replaceConversationItems(conversationId, items);
   }
 
   repairConversationHistory(
     conversationId: string,
-    reason = '工具调用因上次会话异常中断而未完成执行。'
+    reason = '工具调用因上次会话异常中断而未完成执行。',
+    options?: { hydrateBlobs?: boolean }
   ): ConversationItem[] {
-    const current = this.workspace.itemsByConv[conversationId] ?? [];
-    if (current.length === 0) return [];
-    const repaired = repairInterruptedHistory(current, {
-      reason,
-      status: 'cancelled',
-    });
-    if (repaired.changed) {
-      this.replaceConversationItems(conversationId, repaired.items);
-      return [...repaired.items];
-    }
-    return [...current];
+    return this.history.repairConversationHistory(conversationId, reason, options);
   }
 
   listArtifacts(conversationId: string): ArtifactDoc[] {
-    return [...(this.workspace.artifactsByConv[conversationId] ?? [])];
+    return this.history.listArtifacts(conversationId);
   }
 
   upsertArtifact(conversationId: string, artifact: ArtifactDoc): void {
-    const convExists = this.workspace.conversations.some((c) => c.id === conversationId);
-    if (!convExists) return;
-    const prevArr = this.workspace.artifactsByConv[conversationId] ?? [];
-    const idx = prevArr.findIndex((a) => a.id === artifact.id);
-    this.workspace.artifactsByConv[conversationId] =
-      idx >= 0
-        ? [...prevArr.slice(0, idx), artifact, ...prevArr.slice(idx + 1)]
-        : [...prevArr, artifact];
-    this.scheduleWorkspaceSave(100);
+    this.history.upsertArtifact(conversationId, artifact);
+  }
+
+  async collectReferencedAssets(): Promise<ReferencedAssetsResult> {
+    return this.history.collectReferencedAssets();
+  }
+
+  async pruneOrphanedBlobs(options?: {
+    referencedBlobIds?: ReadonlySet<string>;
+    onlyBlobIds?: ReadonlySet<string>;
+    minAgeMs?: number;
+  }): Promise<string[]> {
+    return this.history.pruneOrphanedBlobs(options);
   }
 
   // ---- MCP Servers & Encrypted Secrets ----

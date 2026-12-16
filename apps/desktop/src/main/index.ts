@@ -207,6 +207,86 @@ let documentStore: LocalDocumentStore;
 let skillsManager: LocalSkillsManager;
 let mcpManager: McpServerManager;
 
+let assetGcQueue: Promise<void> = Promise.resolve();
+let assetGcTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingAssetGc: {
+  fullSweep: boolean;
+  onlyBlobIds: Set<string>;
+  onlyDocIds: Set<string>;
+  minAgeMs?: number;
+} | null = null;
+
+function scheduleAssetGc(options?: {
+  onlyBlobIds?: ReadonlySet<string>;
+  onlyDocIds?: ReadonlySet<string>;
+  minAgeMs?: number;
+}): void {
+  const isFullSweep = !options?.onlyBlobIds && !options?.onlyDocIds;
+  if (!pendingAssetGc) {
+    pendingAssetGc = {
+      fullSweep: isFullSweep,
+      onlyBlobIds: new Set(options?.onlyBlobIds ?? []),
+      onlyDocIds: new Set(options?.onlyDocIds ?? []),
+      minAgeMs: options?.minAgeMs,
+    };
+  } else {
+    if (isFullSweep) {
+      pendingAssetGc.fullSweep = true;
+    } else {
+      for (const b of options?.onlyBlobIds ?? []) pendingAssetGc.onlyBlobIds.add(b);
+      for (const d of options?.onlyDocIds ?? []) pendingAssetGc.onlyDocIds.add(d);
+    }
+    if (options?.minAgeMs === undefined) {
+      pendingAssetGc.minAgeMs = undefined;
+    } else if (pendingAssetGc.minAgeMs !== undefined) {
+      pendingAssetGc.minAgeMs = Math.min(pendingAssetGc.minAgeMs, options.minAgeMs);
+    }
+  }
+
+  if (assetGcTimer) {
+    clearTimeout(assetGcTimer);
+  }
+  assetGcTimer = setTimeout(() => {
+    assetGcTimer = null;
+    const job = pendingAssetGc;
+    pendingAssetGc = null;
+    if (!job || !storage || !documentStore) return;
+
+    assetGcQueue = assetGcQueue
+      .then(async () => {
+        const { blobIds, docIds } = await storage.collectReferencedAssets();
+        const onlyBlobIds = job.fullSweep
+          ? undefined
+          : job.onlyBlobIds.size > 0
+            ? job.onlyBlobIds
+            : undefined;
+        const onlyDocIds = job.fullSweep
+          ? undefined
+          : job.onlyDocIds.size > 0
+            ? job.onlyDocIds
+            : undefined;
+
+        if (job.fullSweep || onlyBlobIds) {
+          await storage.pruneOrphanedBlobs({
+            referencedBlobIds: blobIds,
+            onlyBlobIds,
+            minAgeMs: job.minAgeMs,
+          });
+        }
+        if (job.fullSweep || onlyDocIds) {
+          await documentStore.pruneUnusedDocuments(docIds, {
+            onlyIds: onlyDocIds,
+            minAgeMs: job.minAgeMs,
+          });
+        }
+      })
+      .catch((err) => {
+        console.warn('[storage] background asset GC failed:', err);
+      });
+  }, 1_500);
+  assetGcTimer.unref?.();
+}
+
 function broadcastToWindows(channel: string, payload: unknown): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
@@ -715,7 +795,7 @@ async function runConversationTitleGeneration(
 
   const settings = storage.getSettings();
   const titleCfg = settings.titleGeneration ?? DEFAULT_TITLE_GENERATION_CONFIG;
-  const items = storage.getConversationItems(conversationId);
+  const items = storage.getConversationItems(conversationId, { hydrateBlobs: false });
   const completedTurns = countCompletedConversationTurns(items);
 
   if (!options.force) {
@@ -1256,8 +1336,31 @@ function registerIpcHandlers(): void {
     abortActiveRunForConversation(conversationId);
     bumpTitleVersionAndAbort(conversationId);
     titleVersionByConv.delete(conversationId);
-    storage.deleteConversation(conversationId);
+    const removed = storage.deleteConversation(conversationId);
     sessionAllowedByConv.delete(conversationId);
+    if (removed.removedBlobIds.size > 0 || removed.removedDocIds.size > 0) {
+      scheduleAssetGc({
+        onlyBlobIds: removed.removedBlobIds,
+        onlyDocIds: removed.removedDocIds,
+      });
+    }
+  });
+  ipcMain.handle('conversations:deleteBatch', (_e, conversationIds: string[]) => {
+    const uniqueIds = Array.from(new Set(conversationIds)).filter(Boolean);
+    if (uniqueIds.length === 0) return;
+    for (const id of uniqueIds) {
+      abortActiveRunForConversation(id);
+      bumpTitleVersionAndAbort(id);
+      titleVersionByConv.delete(id);
+      sessionAllowedByConv.delete(id);
+    }
+    const removed = storage.deleteConversations(uniqueIds);
+    if (removed.removedBlobIds.size > 0 || removed.removedDocIds.size > 0) {
+      scheduleAssetGc({
+        onlyBlobIds: removed.removedBlobIds,
+        onlyDocIds: removed.removedDocIds,
+      });
+    }
   });
   ipcMain.handle('conversations:items', (_e, conversationId: string) =>
     activeRunByConv.has(conversationId)
@@ -1269,7 +1372,13 @@ function registerIpcHandlers(): void {
     (_e, conversationId: string, turnId: string) => {
       abortActiveRunForConversation(conversationId);
       bumpTitleVersionAndAbort(conversationId);
-      storage.truncateConversationBeforeTurn(conversationId, turnId);
+      const removed = storage.truncateConversationBeforeTurn(conversationId, turnId);
+      if (removed.removedBlobIds.size > 0 || removed.removedDocIds.size > 0) {
+        scheduleAssetGc({
+          onlyBlobIds: removed.removedBlobIds,
+          onlyDocIds: removed.removedDocIds,
+        });
+      }
     }
   );
   ipcMain.handle('artifacts:list', (_e, conversationId: string) => storage.listArtifacts(conversationId));
@@ -1298,7 +1407,9 @@ function registerIpcHandlers(): void {
       DEFAULT_MODEL_CATALOG.find((m) => m.id === targetModelId) ??
       allModels[0] ??
       DEFAULT_MODEL_CATALOG[0]!;
-    const items = conversationId ? storage.getConversationItems(conversationId) : [];
+    const items = conversationId
+      ? storage.getConversationItems(conversationId, { hydrateBlobs: false })
+      : [];
     return buildContextUsageSnapshot({
       items,
       modelContextWindow: model.contextWindowTokens,
@@ -1673,8 +1784,17 @@ function registerIpcHandlers(): void {
               storage.addApprovalRule(rule);
             },
             signal: controller.signal,
-            onPersistItem: (item) => storage.appendConversationItem(input.conversationId, item),
-            onReplaceHistory: (nextItems) => storage.replaceConversationItems(input.conversationId, nextItems),
+            onPersistItem: (item, opts) =>
+              storage.appendConversationItem(input.conversationId, item, opts),
+            onReplaceHistory: (nextItems) => {
+              const removed = storage.replaceConversationItems(input.conversationId, nextItems);
+              if (removed.removedBlobIds.size > 0 || removed.removedDocIds.size > 0) {
+                scheduleAssetGc({
+                  onlyBlobIds: removed.removedBlobIds,
+                  onlyDocIds: removed.removedDocIds,
+                });
+              }
+            },
           })) {
             if (ev.type === 'artifact.upserted') {
               storage.upsertArtifact(input.conversationId, ev.artifact);
@@ -1711,7 +1831,7 @@ function registerIpcHandlers(): void {
           if (activeRunByConv.get(input.conversationId) === runId) {
             activeRunByConv.delete(input.conversationId);
           }
-          storage.flushWorkspaceAsync().catch((err) => {
+          storage.flushConversationAsync(input.conversationId).catch((err) => {
             console.warn('[storage] post-run flush failed:', err);
           });
         }
@@ -1777,6 +1897,12 @@ app.whenReady()
       });
     }
 
+    // Deferred one-shot orphan blob & document GC sweep after startup (respects 30m draft grace period)
+    const startupGcTimer = setTimeout(() => {
+      scheduleAssetGc({ minAgeMs: 30 * 60 * 1000 });
+    }, 8_000);
+    startupGcTimer.unref?.();
+
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
         createWindow();
@@ -1804,7 +1930,9 @@ app.on('before-quit', (event) => {
   }
   if (storage) {
     for (const convId of abortedConvIds) {
-      storage.repairConversationHistory(convId, '工具调用因应用退出而中止，未完成执行。');
+      storage.repairConversationHistory(convId, '工具调用因应用退出而中止，未完成执行。', {
+        hydrateBlobs: false,
+      });
     }
   }
 
