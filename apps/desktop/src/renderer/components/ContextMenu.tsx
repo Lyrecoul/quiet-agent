@@ -1,5 +1,6 @@
 import {
   Archive,
+  ArchiveRestore,
   FolderInput,
   FolderOpen,
   Pencil,
@@ -24,6 +25,7 @@ export function ContextMenu() {
   const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const moveConversationToProject = useAppStore((s) => s.moveConversationToProject);
   const archiveConversation = useAppStore((s) => s.archiveConversation);
+  const unarchiveConversation = useAppStore((s) => s.unarchiveConversation);
   const deleteConversation = useAppStore((s) => s.deleteConversation);
   const startNewConversationInProject = useAppStore((s) => s.startNewConversationInProject);
   const updateProject = useAppStore((s) => s.updateProject);
@@ -144,19 +146,21 @@ export function ContextMenu() {
             </>
           )}
 
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              togglePinConversation(targetConv.id);
-              closeContextMenu();
-            }}
-          >
-            <span className="ctx-item-left">
-              <Pin size={14} strokeWidth={1.5} />
-              {targetConv.pinned ? '取消置顶' : '固定置顶'}
-            </span>
-          </button>
+          {!targetConv.archived && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                togglePinConversation(targetConv.id);
+                closeContextMenu();
+              }}
+            >
+              <span className="ctx-item-left">
+                <Pin size={14} strokeWidth={1.5} />
+                {targetConv.pinned ? '取消置顶' : '固定置顶'}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -216,20 +220,37 @@ export function ContextMenu() {
 
           <div className="ctx-sep" />
 
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              archiveConversation(targetConv.id);
-              closeContextMenu();
-              showToast(`已归档「${targetConv.title}」`);
-            }}
-          >
-            <span className="ctx-item-left">
-              <Archive size={14} strokeWidth={1.5} />
-              归档
-            </span>
-          </button>
+          {targetConv.archived ? (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                unarchiveConversation(targetConv.id);
+                closeContextMenu();
+                showToast(`已取消归档「${targetConv.title}」`);
+              }}
+            >
+              <span className="ctx-item-left">
+                <ArchiveRestore size={14} strokeWidth={1.5} />
+                取消归档
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                archiveConversation(targetConv.id);
+                closeContextMenu();
+                showToast(`已归档「${targetConv.title}」`);
+              }}
+            >
+              <span className="ctx-item-left">
+                <Archive size={14} strokeWidth={1.5} />
+                归档
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

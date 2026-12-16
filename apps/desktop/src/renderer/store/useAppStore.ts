@@ -94,6 +94,8 @@ export type ActivePopover =
 
 export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search' | 'prompts' | 'skills' | 'mcp';
 
+export type SidebarFilter = 'all' | 'pinned' | 'working' | 'archived';
+
 export interface ContextMenuState {
   open: boolean;
   x: number;
@@ -380,6 +382,7 @@ interface AppState {
   settings: UserSettings;
   canvasBackgroundObjectUrl: string | null;
   sidebarCollapsed: boolean;
+  sidebarFilter: SidebarFilter;
   zenMode: boolean;
   collapsedProjects: Record<string, boolean>;
 
@@ -474,6 +477,7 @@ interface AppState {
   setAgentMode: (mode: AgentMode) => void;
 
   toggleSidebar: () => void;
+  setSidebarFilter: (filter: SidebarFilter) => void;
   toggleZenMode: () => void;
   toggleProjectCollapse: (projectId: string) => void;
 
@@ -494,6 +498,8 @@ interface AppState {
   moveConversationToProject: (convId: string, projectId: string) => void;
   togglePinConversation: (convId: string) => void;
   archiveConversation: (convId: string) => void;
+  unarchiveConversation: (convId: string) => void;
+  unarchiveConversations: (convIds: string[]) => void;
   deleteConversation: (convId: string) => void;
   deleteConversations: (convIds: string[]) => void;
   setSidebarRenameTarget: (target: SidebarRenameTarget | null) => void;
@@ -605,6 +611,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   canvasBackgroundObjectUrl: null,
   sidebarCollapsed: false,
+  sidebarFilter: 'all',
   zenMode: false,
   collapsedProjects: {},
 
@@ -1211,6 +1218,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+  setSidebarFilter: (sidebarFilter) => set({ sidebarFilter }),
   toggleZenMode: () => set((s) => ({ zenMode: !s.zenMode })),
   toggleProjectCollapse: (projectId) =>
     set((s) => ({
@@ -1400,6 +1408,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeConvId: null,
       activePopover: null,
       artifactPaneOpen: false,
+      ...(s.sidebarFilter === 'archived' ? { sidebarFilter: 'all' as const } : {}),
       contextUsage: {
         ...s.contextUsage,
         systemAndToolsTokens: 0,
@@ -1415,6 +1424,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeConvId: null,
       activePopover: null,
       artifactPaneOpen: false,
+      ...(s.sidebarFilter === 'archived' ? { sidebarFilter: 'all' as const } : {}),
       collapsedProjects: { ...s.collapsedProjects, [projectId]: false },
       contextUsage: {
         ...s.contextUsage,
@@ -1625,6 +1635,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (nextActiveToLoad) {
       get().selectConversation(nextActiveToLoad);
     }
+  },
+
+  unarchiveConversation: (convId) => {
+    get().unarchiveConversations([convId]);
+  },
+
+  unarchiveConversations: (convIds) => {
+    const existingSet = new Set(
+      get()
+        .conversations.filter((c) => c.archived)
+        .map((c) => c.id)
+    );
+    const targetIds = Array.from(new Set(convIds)).filter((id) => existingSet.has(id));
+    if (targetIds.length === 0) return;
+    for (const id of targetIds) {
+      void window.quietAgent?.updateConversation?.(id, { archived: false });
+    }
+    const targetSet = new Set(targetIds);
+    set((s) => ({
+      conversations: s.conversations.map((c) => (targetSet.has(c.id) ? { ...c, archived: false } : c)),
+    }));
   },
 
   deleteConversation: (convId) => {
@@ -3314,6 +3345,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       }
 
+      const shouldAutoUnarchive = Boolean(
+        !newlyCreatedConv &&
+          convId &&
+          s.conversations.find((c) => c.id === convId)?.archived
+      );
+      if (shouldAutoUnarchive && convId) {
+        void window.quietAgent?.updateConversation?.(convId, { archived: false });
+      }
+
       const tempTurnId = `turn_${Date.now()}`;
       const newTurn: ChatTurn = {
         id: tempTurnId,
@@ -3349,12 +3389,21 @@ export const useAppStore = create<AppState>((set, get) => ({
           },
           activeConvId: convId,
           loadingConvId: null,
+          ...(shouldAutoUnarchive && prev.sidebarFilter === 'archived'
+            ? { sidebarFilter: 'all' as const }
+            : {}),
           turnsByConv: pruned.turnsByConv,
           artifacts: pruned.artifacts,
           conversations: newlyCreatedConv
             ? [newlyCreatedConv, ...prev.conversations]
             : prev.conversations.map((c) =>
-                c.id === convId ? { ...c, updatedAt: new Date().toISOString() } : c
+                c.id === convId
+                  ? {
+                      ...c,
+                      ...(shouldAutoUnarchive ? { archived: false } : {}),
+                      updatedAt: new Date().toISOString(),
+                    }
+                  : c
               ),
         };
       });

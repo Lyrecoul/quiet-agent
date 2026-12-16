@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Archive,
+  ArchiveRestore,
   Check,
   ChevronDown,
   Clock,
@@ -22,13 +24,11 @@ import {
   X,
 } from 'lucide-react';
 import type { ConversationTitleSource } from '@quiet-agent/core';
-import { useAppStore } from '../store/useAppStore';
+import { useAppStore, type SidebarFilter } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { AnimatedFolderIcon, BrandStarIcon } from './icons/BrandAndProviderIcons';
 import { formatConvTimeZh } from '../utils/time';
 import { formatModShortcut } from '../utils/platform';
-
-type WorkspaceFilter = 'all' | 'pinned' | 'working';
 
 interface HoverCardState {
   convId: string;
@@ -37,16 +37,18 @@ interface HoverCardState {
   projectName: string;
   updatedAt: string;
   pinned: boolean;
+  archived: boolean;
   working: boolean;
   awaitingApproval: boolean;
   top: number;
   left: number;
 }
 
-const FILTER_LABELS: Record<WorkspaceFilter, string> = {
+const FILTER_LABELS: Record<SidebarFilter, string> = {
   all: '全部会话',
   pinned: '仅置顶',
   working: '进行中',
+  archived: '已归档',
 };
 
 export function Sidebar() {
@@ -70,14 +72,18 @@ export function Sidebar() {
   const updateProject = useAppStore((s) => s.updateProject);
   const renameConversation = useAppStore((s) => s.renameConversation);
   const togglePinConversation = useAppStore((s) => s.togglePinConversation);
+  const unarchiveConversation = useAppStore((s) => s.unarchiveConversation);
+  const unarchiveConversations = useAppStore((s) => s.unarchiveConversations);
   const deleteConversations = useAppStore((s) => s.deleteConversations);
   const stopGeneration = useAppStore((s) => s.stopGeneration);
   const openSettings = useAppStore((s) => s.openSettings);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const openContextMenu = useAppStore((s) => s.openContextMenu);
   const setSidebarRenameTarget = useAppStore((s) => s.setSidebarRenameTarget);
+  const showToast = useAppStore((s) => s.showToast);
 
-  const [filterMode, setFilterMode] = useState<WorkspaceFilter>('all');
+  const filterMode = useAppStore((s) => s.sidebarFilter);
+  const setFilterMode = useAppStore((s) => s.setSidebarFilter);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [newFolderPath, setNewFolderPath] = useState<string | undefined>(undefined);
@@ -201,23 +207,41 @@ export function Sidebar() {
   };
 
   const cycleFilter = () => {
-    setFilterMode((cur) => (cur === 'all' ? 'pinned' : cur === 'pinned' ? 'working' : 'all'));
+    setFilterMode(
+      filterMode === 'all'
+        ? 'pinned'
+        : filterMode === 'pinned'
+          ? 'working'
+          : filterMode === 'working'
+            ? 'archived'
+            : 'all'
+    );
   };
+
+  const archivedCount = useMemo(
+    () => conversations.filter((c) => c.archived).length,
+    [conversations]
+  );
 
   const groupedVisibleConversations = useMemo(() => {
     return projects.map((proj) => {
-      const projConvs = conversations
-        .filter((c) => c.projectId === proj.id && !c.archived)
-        .filter((c) => {
-          if (filterMode === 'pinned') return c.pinned;
-          if (filterMode === 'working') return c.id === runningConvId;
-          return true;
-        })
-        .sort((a, b) => {
-          const pinDiff = Number(b.pinned) - Number(a.pinned);
-          if (pinDiff !== 0) return pinDiff;
-          return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-        });
+      const projConvs =
+        filterMode === 'archived'
+          ? conversations
+              .filter((c) => c.projectId === proj.id && c.archived)
+              .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+          : conversations
+              .filter((c) => c.projectId === proj.id && !c.archived)
+              .filter((c) => {
+                if (filterMode === 'pinned') return c.pinned;
+                if (filterMode === 'working') return c.id === runningConvId;
+                return true;
+              })
+              .sort((a, b) => {
+                const pinDiff = Number(b.pinned) - Number(a.pinned);
+                if (pinDiff !== 0) return pinDiff;
+                return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+              });
       return { proj, projConvs };
     });
   }, [projects, conversations, filterMode, runningConvId]);
@@ -293,15 +317,21 @@ export function Sidebar() {
     exitSelectMode();
   };
 
-  // Drop deleted IDs if conversations change externally, and exit select mode on Escape / sidebar collapse
+  // Drop IDs that are no longer visible in the active filter, and clear selection when switching filters
   useEffect(() => {
     if (!selectMode) return;
-    const valid = new Set(conversations.filter((c) => !c.archived).map((c) => c.id));
+    const valid = new Set(visibleOrderedConvIds);
     setSelectedConvIds((prev) => {
       const filtered = prev.filter((id) => valid.has(id));
       return filtered.length === prev.length ? prev : filtered;
     });
-  }, [conversations, selectMode]);
+  }, [visibleOrderedConvIds, selectMode]);
+
+  useEffect(() => {
+    setSelectedConvIds([]);
+    setConfirmBatchDelete(false);
+    lastSelectedIdRef.current = null;
+  }, [filterMode]);
 
   useEffect(() => {
     if (sidebarCollapsed && selectMode) {
@@ -646,7 +676,9 @@ export function Sidebar() {
                               isSelected ? ' is-selected' : ''
                             }${isRunning ? ' is-working' : ''}${
                               isAwaitingApproval ? ' is-awaiting-approval' : ''
-                            }${conv.pinned ? ' is-pinned' : ''}`}
+                            }${conv.pinned ? ' is-pinned' : ''}${
+                              conv.archived ? ' is-archived' : ''
+                            }`}
                             data-conv={conv.id}
                             onClick={(e) => {
                               if (isRenamingConv) return;
@@ -678,6 +710,7 @@ export function Sidebar() {
                                   projectName: proj.name,
                                   updatedAt: conv.updatedAt,
                                   pinned: conv.pinned,
+                                  archived: conv.archived,
                                   working: isRunning,
                                   awaitingApproval: isAwaitingApproval,
                                 });
@@ -767,17 +800,33 @@ export function Sidebar() {
                                   >
                                     <MoreVertical size={13} strokeWidth={1.6} />
                                   </button>
-                                  <button
-                                    type="button"
-                                    className={`ws-row-action${conv.pinned ? ' pinned' : ''}`}
-                                    title={conv.pinned ? '取消置顶' : '固定置顶'}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      togglePinConversation(conv.id);
-                                    }}
-                                  >
-                                    <Pin size={12.5} strokeWidth={1.7} />
-                                  </button>
+                                  {conv.archived ? (
+                                    <button
+                                      type="button"
+                                      className="ws-row-action"
+                                      title="取消归档"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        clearHoverCard();
+                                        unarchiveConversation(conv.id);
+                                        showToast(`已取消归档「${conv.title}」`);
+                                      }}
+                                    >
+                                      <ArchiveRestore size={12.5} strokeWidth={1.7} />
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className={`ws-row-action${conv.pinned ? ' pinned' : ''}`}
+                                      title={conv.pinned ? '取消置顶' : '固定置顶'}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        togglePinConversation(conv.id);
+                                      }}
+                                    >
+                                      <Pin size={12.5} strokeWidth={1.7} />
+                                    </button>
+                                  )}
                                   {isRunning && (
                                     <button
                                       type="button"
@@ -808,14 +857,15 @@ export function Sidebar() {
           );
         })}
 
-        {filterMode !== 'all' &&
-          !conversations.some((c) =>
-            !c.archived && (filterMode === 'pinned' ? c.pinned : c.id === runningConvId)
-          ) && (
-            <div className="empty-project-hint" style={{ paddingLeft: 12, paddingTop: 10 }}>
-              {filterMode === 'pinned' ? '暂无已置顶会话' : '当前没有进行中的作业'}
-            </div>
-          )}
+        {filterMode !== 'all' && visibleOrderedConvIds.length === 0 && (
+          <div className="empty-project-hint" style={{ paddingLeft: 12, paddingTop: 10 }}>
+            {filterMode === 'pinned'
+              ? '暂无已置顶会话'
+              : filterMode === 'working'
+                ? '当前没有进行中的作业'
+                : '暂无已归档会话'}
+          </div>
+        )}
       </div>
 
       {/* Zero-Hitch Pure CSS Grid Batch Selection Bar (No native confirm dialogs) */}
@@ -831,6 +881,21 @@ export function Sidebar() {
                   已选 <strong>{selectedConvIds.length}</strong> 项
                 </span>
                 <div className="sidebar-batch-links">
+                  {filterMode === 'archived' && selectedConvIds.length > 0 && (
+                    <button
+                      type="button"
+                      className="sidebar-batch-link"
+                      tabIndex={selectMode ? 0 : -1}
+                      onClick={() => {
+                        const count = selectedConvIds.length;
+                        unarchiveConversations(selectedConvIds);
+                        showToast(`已取消归档 ${count} 个会话`);
+                        exitSelectMode();
+                      }}
+                    >
+                      恢复
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="sidebar-batch-link"
@@ -913,6 +978,27 @@ export function Sidebar() {
             <PanelLeft size={16} strokeWidth={1.5} />
           </button>
         )}
+        {(archivedCount > 0 || filterMode === 'archived') && (
+          <button
+            type="button"
+            className={`nav-item${filterMode === 'archived' ? ' active' : ''}`}
+            onClick={() => {
+              if (sidebarCollapsed) {
+                toggleSidebar();
+                setFilterMode('archived');
+              } else {
+                setFilterMode(filterMode === 'archived' ? 'all' : 'archived');
+              }
+            }}
+            title={filterMode === 'archived' ? '返回全部会话' : `查看已归档会话 (${archivedCount})`}
+          >
+            <Archive size={16} strokeWidth={1.5} />
+            <span className="nav-label">已归档</span>
+            {archivedCount > 0 && (
+              <span className="nav-meta sidebar-archive-count">{archivedCount}</span>
+            )}
+          </button>
+        )}
         <button
           type="button"
           className="nav-item"
@@ -952,7 +1038,13 @@ export function Sidebar() {
                 <span>进行中 · Working</span>
               </div>
             )}
-            {hoverCard.pinned && !hoverCard.working && (
+            {hoverCard.archived && (
+              <div className="conv-hover-meta">
+                <Archive size={11.5} strokeWidth={1.6} />
+                <span>已归档 · 可随时恢复</span>
+              </div>
+            )}
+            {hoverCard.pinned && !hoverCard.working && !hoverCard.archived && (
               <div className="conv-hover-meta">
                 <Pin size={11.5} strokeWidth={1.7} />
                 <span>已固定置顶</span>

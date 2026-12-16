@@ -836,6 +836,27 @@
   flex-direction: column;
   gap: 2px;
 }
+.sidebar-archive-count {
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-shell-muted);
+  padding: 0 5px;
+  height: 17px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-shell-hover);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.nav-item.active .sidebar-archive-count {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.conv-item.is-archived:not(.active) .conv-title {
+  color: var(--text-shell-muted);
+}
 
 /* =========================================================================
    Paper Main Workspace (Rounded Sheet)
@@ -1310,6 +1331,27 @@ body.sticky-prompt-mode .topbar::before {
 }
 .bc-title-field.editing .bc-title-slot {
   display: none;
+}
+.bc-archived-pill {
+  height: 22px;
+  padding: 0 8px;
+  margin-left: 4px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  transition: background var(--duration-fast), color var(--duration-fast), border-color var(--duration-fast);
+}
+.bc-archived-pill:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .bc-morph-slot {
   position: relative;

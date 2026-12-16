@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Folder, GitBranch, PanelRight, Pencil, Plus, Sparkles } from 'lucide-react';
+import { ArchiveRestore, Check, ChevronDown, Folder, GitBranch, PanelRight, Pencil, Plus, Sparkles } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 
 export function Topbar() {
@@ -16,7 +16,9 @@ export function Topbar() {
   const createProject = useAppStore((s) => s.createProject);
   const renameConversation = useAppStore((s) => s.renameConversation);
   const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
+  const unarchiveConversation = useAppStore((s) => s.unarchiveConversation);
   const toggleArtifactPane = useAppStore((s) => s.toggleArtifactPane);
+  const showToast = useAppStore((s) => s.showToast);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
   const activeConv = conversations.find((c) => c.id === activeConvId) ?? null;
@@ -301,6 +303,21 @@ export function Topbar() {
               </button>
             )}
           </div>
+
+          {activeConv?.archived && (
+            <button
+              type="button"
+              className="bc-archived-pill"
+              title="此会话已归档，点击立即恢复到侧边栏"
+              onClick={() => {
+                unarchiveConversation(activeConv.id);
+                showToast(`已取消归档「${activeConv.title}」`);
+              }}
+            >
+              <ArchiveRestore size={12} strokeWidth={1.7} />
+              <span>已归档 · 恢复</span>
+            </button>
+          )}
         </nav>
       </div>
 

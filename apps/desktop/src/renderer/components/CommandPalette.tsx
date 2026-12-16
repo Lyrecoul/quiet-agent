@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Folder, MessageSquare, Palette, Plus, Search, Settings, Sparkles } from 'lucide-react';
+import { Archive, ArchiveRestore, Folder, MessageSquare, Palette, Plus, Search, Settings, Sparkles } from 'lucide-react';
 import type { ThemeId } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 
 interface CommandEntry {
   id: string;
-  group: '会话' | '项目工作区' | '快捷操作';
+  group: '会话' | '已归档会话' | '项目工作区' | '快捷操作';
   label: string;
   meta?: string;
   onSelect: () => void;
@@ -32,6 +32,11 @@ export function CommandPalette() {
   const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const openSettings = useAppStore((s) => s.openSettings);
   const setTheme = useAppStore((s) => s.setTheme);
+  const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
+  const setSidebarFilter = useAppStore((s) => s.setSidebarFilter);
+  const unarchiveConversation = useAppStore((s) => s.unarchiveConversation);
+  const showToast = useAppStore((s) => s.showToast);
 
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -60,29 +65,49 @@ export function CommandPalette() {
   const entries = useMemo<CommandEntry[]>(() => {
     if (!open) return [];
     const q = query.trim().toLowerCase();
-    const list: CommandEntry[] = [
-      ...conversations
-        .filter((c) => !c.archived)
-        .map((c) => ({
+    const activeConv = activeConvId ? conversations.find((c) => c.id === activeConvId) ?? null : null;
+
+    const activeConvEntries: CommandEntry[] = conversations
+      .filter((c) => !c.archived)
+      .map((c) => ({
+        id: `conv:${c.id}`,
+        group: '会话' as const,
+        label: c.title,
+        meta: projects.find((p) => p.id === c.projectId)?.shortName,
+        onSelect: () => {
+          selectConversation(c.id);
+          setOpen(false);
+        },
+      }));
+
+    const archivedConvEntries: CommandEntry[] = conversations
+      .filter((c) => c.archived)
+      .map((c) => {
+        const shortName = projects.find((p) => p.id === c.projectId)?.shortName;
+        return {
           id: `conv:${c.id}`,
-          group: '会话' as const,
+          group: '已归档会话' as const,
           label: c.title,
-          meta: projects.find((p) => p.id === c.projectId)?.shortName,
+          meta: shortName ? `已归档 · ${shortName}` : '已归档',
           onSelect: () => {
             selectConversation(c.id);
             setOpen(false);
           },
-        })),
-      ...projects.map((p) => ({
-        id: `proj:${p.id}`,
-        group: '项目工作区' as const,
-        label: p.name,
-        meta: p.gitBranch ?? '工作区',
-        onSelect: () => {
-          selectProject(p.id);
-          setOpen(false);
-        },
-      })),
+        };
+      });
+
+    const projectEntries: CommandEntry[] = projects.map((p) => ({
+      id: `proj:${p.id}`,
+      group: '项目工作区' as const,
+      label: p.name,
+      meta: p.gitBranch ?? '工作区',
+      onSelect: () => {
+        selectProject(p.id);
+        setOpen(false);
+      },
+    }));
+
+    const actionEntries: CommandEntry[] = [
       {
         id: 'act:new',
         group: '快捷操作',
@@ -93,6 +118,36 @@ export function CommandPalette() {
           setOpen(false);
         },
       },
+      ...(archivedConvEntries.length > 0
+        ? [
+            {
+              id: 'act:archived',
+              group: '快捷操作' as const,
+              label: '查看已归档会话',
+              meta: `${archivedConvEntries.length} 个`,
+              onSelect: () => {
+                if (sidebarCollapsed) toggleSidebar();
+                setSidebarFilter('archived');
+                setOpen(false);
+              },
+            },
+          ]
+        : []),
+      ...(activeConv?.archived
+        ? [
+            {
+              id: 'act:unarchive-current',
+              group: '快捷操作' as const,
+              label: '取消归档当前会话',
+              meta: '恢复',
+              onSelect: () => {
+                unarchiveConversation(activeConv.id);
+                showToast(`已取消归档「${activeConv.title}」`);
+                setOpen(false);
+              },
+            },
+          ]
+        : []),
       ...(activeConvId
         ? [
             {
@@ -169,14 +224,35 @@ export function CommandPalette() {
       })),
     ];
 
-    if (!q) return list;
+    if (!q) {
+      return [...activeConvEntries, ...projectEntries, ...actionEntries, ...archivedConvEntries];
+    }
+    const list = [...activeConvEntries, ...archivedConvEntries, ...projectEntries, ...actionEntries];
     return list.filter(
       (item) =>
         item.label.toLowerCase().includes(q) ||
         (item.meta && item.meta.toLowerCase().includes(q)) ||
         item.group.includes(q)
     );
-  }, [open, query, conversations, activeConvId, projects, selectConversation, selectProject, startNewConversation, generateConversationTitle, openSettings, setTheme, setOpen]);
+  }, [
+    open,
+    query,
+    conversations,
+    activeConvId,
+    projects,
+    selectConversation,
+    selectProject,
+    startNewConversation,
+    generateConversationTitle,
+    openSettings,
+    setTheme,
+    setOpen,
+    sidebarCollapsed,
+    toggleSidebar,
+    setSidebarFilter,
+    unarchiveConversation,
+    showToast,
+  ]);
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -296,8 +372,10 @@ export function CommandPalette() {
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
                   {entry.group === '会话' && <MessageSquare size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
+                  {(entry.group === '已归档会话' || entry.id === 'act:archived') && <Archive size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
                   {entry.group === '项目工作区' && <Folder size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
                   {entry.id === 'act:new' && <Plus size={14} strokeWidth={1.6} style={{ color: 'var(--text-muted)' }} />}
+                  {entry.id === 'act:unarchive-current' && <ArchiveRestore size={14} strokeWidth={1.6} style={{ color: 'var(--accent)' }} />}
                   {entry.id === 'act:generate-title' && <Sparkles size={14} strokeWidth={1.6} style={{ color: 'var(--accent)' }} />}
                   {entry.id === 'act:providers' && <Settings size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
                   {entry.id.startsWith('theme:') && <Palette size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}

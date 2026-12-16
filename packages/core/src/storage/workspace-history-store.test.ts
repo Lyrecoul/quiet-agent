@@ -479,4 +479,43 @@ describe('WorkspaceHistoryStore sharding, blob externalization & GC', () => {
     expect(prunedFinal).toEqual(['doc_shared']);
     expect(Array.isArray(prunedBlobs)).toBe(true);
   });
+
+  it('persists archived and unarchived conversation state across reloads without losing items', async () => {
+    const store = new WorkspaceHistoryStore(tempDir);
+    const project = store.listProjects()[0]!;
+    const conv = store.createConversation({
+      projectId: project.id,
+      title: '待归档会话',
+      titleSource: 'manual',
+    });
+    store.appendConversationItem(conv.id, {
+      id: 'u_arch_1',
+      conversationId: conv.id,
+      turnId: 't_arch_1',
+      createdAt: new Date().toISOString(),
+      type: 'user_message',
+      text: '保留这段历史记录',
+      attachmentIds: [],
+    });
+
+    store.updateConversation(conv.id, { archived: true });
+    await store.flushAllAsync();
+
+    const reloadedArchived = new WorkspaceHistoryStore(tempDir);
+    const archivedConv = reloadedArchived.listConversations().find((c) => c.id === conv.id);
+    expect(archivedConv?.archived).toBe(true);
+    const archivedItems = reloadedArchived.getConversationItems(conv.id);
+    expect(archivedItems).toHaveLength(1);
+    expect(archivedItems[0]?.type === 'user_message' ? archivedItems[0].text : '').toBe('保留这段历史记录');
+
+    reloadedArchived.updateConversation(conv.id, { archived: false });
+    await reloadedArchived.flushAllAsync();
+
+    const reloadedRestored = new WorkspaceHistoryStore(tempDir);
+    const restoredConv = reloadedRestored.listConversations().find((c) => c.id === conv.id);
+    expect(restoredConv?.archived).toBe(false);
+    const restoredItems = reloadedRestored.getConversationItems(conv.id);
+    expect(restoredItems).toHaveLength(1);
+    expect(restoredItems[0]?.type === 'user_message' ? restoredItems[0].text : '').toBe('保留这段历史记录');
+  });
 });
