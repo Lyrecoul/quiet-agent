@@ -14,7 +14,8 @@ import type { ProviderAdapter, ProviderStreamRequest } from '../providers/adapte
 import { PendingApprovalRegistry, pruneOldToolResultImages, runAgentLoop } from './agent-loop.js';
 import { PendingQuestionRegistry } from '../interactive/gate.js';
 import { INTERACTIVE_TOOLS } from '../interactive/tools.js';
-import type { LocalWorkspaceToolExecutor } from '../tools/executor.js';
+import { LocalWorkspaceToolExecutor, type ToolExecutionContext } from '../tools/executor.js';
+import { BackgroundTaskManager } from './background-tasks.js';
 import { buildWebSearchTools } from '../search/providers.js';
 import { DEFAULT_BUILTIN_SEARCH_PROVIDERS, DEFAULT_SEARCH_COMMON_OPTIONS } from '../search/types.js';
 
@@ -1965,5 +1966,474 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
     expect(upserts[1]?.artifact.kind).toBe('widget');
     expect(upserts[1]?.autoOpen).toBe(false);
     expect(events[events.length - 1]?.type).toBe('run.completed');
+  });
+
+  it('executes shared read calls in parallel, enforces exclusive barriers, bounds concurrency, and commits results in source order', async () => {
+    writeFileSync(join(root, 'a.txt'), 'alpha', 'utf-8');
+    writeFileSync(join(root, 'b.txt'), 'beta', 'utf-8');
+
+    class BatchToolAdapter implements ProviderAdapter {
+      readonly protocol = 'fixture' as const;
+      private step = 0;
+
+      constructor(
+        private readonly batches: Array<Array<{ callId: string; toolName: string; argsJson: string }>>
+      ) {}
+
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      }
+
+      async *stream(req: ProviderStreamRequest): AsyncIterable<RunEvent> {
+        const now = new Date().toISOString();
+        yield {
+          type: 'run.started',
+          runId: req.runId,
+          conversationId: req.conversationId,
+          turnId: req.turnId,
+          modelId: req.model.id,
+          timestamp: now,
+        };
+        const batch = this.batches[this.step++];
+        if (batch) {
+          for (const c of batch) {
+            yield {
+              type: 'item.added',
+              runId: req.runId,
+              item: {
+                id: `${req.turnId}_tc_${c.callId}`,
+                conversationId: req.conversationId,
+                turnId: req.turnId,
+                createdAt: now,
+                type: 'tool_call',
+                callId: c.callId,
+                toolName: c.toolName,
+                argumentsJson: c.argsJson,
+                status: 'streaming_args',
+              },
+            };
+          }
+          yield {
+            type: 'run.completed',
+            runId: req.runId,
+            conversationId: req.conversationId,
+            finishReason: 'stop',
+          };
+          return;
+        }
+        const results = req.items.filter((i) => i.type === 'tool_result');
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: `${req.turnId}_msg`,
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: now,
+            type: 'assistant_message',
+            text: '',
+            status: 'streaming',
+            modelId: req.model.id,
+          },
+        };
+        yield {
+          type: 'text.delta',
+          runId: req.runId,
+          itemId: `${req.turnId}_msg`,
+          delta: results.map((r) => `${r.callId}:${r.outputText}`).join('|'),
+        };
+        yield {
+          type: 'run.completed',
+          runId: req.runId,
+          conversationId: req.conversationId,
+          finishReason: 'stop',
+        };
+      }
+    }
+
+    let currentActive = 0;
+    let peakActive = 0;
+    const timeline: string[] = [];
+
+    class DelayedExecutor extends LocalWorkspaceToolExecutor {
+      override async execute(
+        toolName: string,
+        args: Record<string, unknown>,
+        ctx: ToolExecutionContext
+      ) {
+        currentActive++;
+        peakActive = Math.max(peakActive, currentActive);
+        timeline.push(`start:${ctx.callId}`);
+        try {
+          if (ctx.callId === 'r1') await new Promise((r) => setTimeout(r, 70));
+          if (ctx.callId === 'r2') await new Promise((r) => setTimeout(r, 15));
+          if (ctx.callId === 'r3') await new Promise((r) => setTimeout(r, 30));
+          if (ctx.callId === 'r4') await new Promise((r) => setTimeout(r, 25));
+          const out = await super.execute(toolName, args, ctx);
+          timeline.push(`end:${ctx.callId}`);
+          return out;
+        } finally {
+          currentActive--;
+        }
+      }
+    }
+
+    const adapter = new BatchToolAdapter([
+      [
+        { callId: 'r1', toolName: 'read_file', argsJson: '{"path":"a.txt"}' },
+        { callId: 'r2', toolName: 'read_file', argsJson: '{"path":"b.txt"}' },
+        { callId: 'w1', toolName: 'write_file', argsJson: '{"path":"c.txt","content":"gamma"}' },
+        { callId: 'r3', toolName: 'read_file', argsJson: '{"path":"c.txt"}' },
+        { callId: 'r4', toolName: 'read_file', argsJson: '{"path":"a.txt"}' },
+      ],
+    ]);
+
+    const persisted: ConversationItem[] = [];
+    const persistedById = new Map<string, ConversationItem>();
+    const events: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_parallel_1',
+      conversationId: 'c_par_1',
+      turnId: 't_par_1',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter,
+      executor: new DelayedExecutor(),
+      maxParallelTools: 2,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      workspaceRoot: root,
+      approvalGate: new PendingApprovalRegistry(),
+      signal: new AbortController().signal,
+      onPersistItem: (item) => {
+        if (!persistedById.has(item.id)) {
+          persisted.push(item);
+        }
+        persistedById.set(item.id, item);
+      },
+    })) {
+      events.push(ev);
+    }
+
+    // Peak concurrency respected maxParallelTools=2, and r1 & r2 overlapped
+    expect(peakActive).toBe(2);
+    // r2 finished before r1, yet both r1 and r2 finished before barrier w1 started
+    expect(timeline.indexOf('end:r2')).toBeLessThan(timeline.indexOf('end:r1'));
+    expect(timeline.indexOf('end:r1')).toBeLessThan(timeline.indexOf('start:w1'));
+    // w1 finished before post-barrier parallel reads r3 and r4 started
+    expect(timeline.indexOf('end:w1')).toBeLessThan(timeline.indexOf('start:r3'));
+    expect(timeline.indexOf('end:w1')).toBeLessThan(timeline.indexOf('start:r4'));
+
+    // Tool results are committed in strict assistant source order (r1, r2, w1, r3, r4)
+    const toolResults = persisted.filter((i) => i.type === 'tool_result');
+    expect(toolResults.map((r) => r.callId)).toEqual(['r1', 'r2', 'w1', 'r3', 'r4']);
+    expect(toolResults[3]?.outputText).toBe('gamma');
+
+    // Parallel events carry parallelBatchSize=2
+    const startedEvents = events.filter(
+      (e): e is Extract<RunEvent, { type: 'tool_call.started' }> => e.type === 'tool_call.started'
+    );
+    expect(startedEvents.find((e) => e.callId === 'r1')?.parallelBatchSize).toBe(2);
+    expect(startedEvents.find((e) => e.callId === 'w1')?.parallelBatchSize).toBeUndefined();
+    expect(events[events.length - 1]?.type).toBe('run.completed');
+  });
+
+  it('reuses allow_session across subsequent calls in the same shared parallel batch under review mode', async () => {
+    writeFileSync(join(root, 'x.txt'), 'X', 'utf-8');
+    writeFileSync(join(root, 'y.txt'), 'Y', 'utf-8');
+
+    const adapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req) {
+        const now = new Date().toISOString();
+        const hasResults = req.items.some((i) => i.type === 'tool_result');
+        if (!hasResults) {
+          for (const c of [
+            { callId: 's1', path: 'x.txt' },
+            { callId: 's2', path: 'y.txt' },
+          ]) {
+            yield {
+              type: 'item.added',
+              runId: req.runId,
+              item: {
+                id: `${req.turnId}_tc_${c.callId}`,
+                conversationId: req.conversationId,
+                turnId: req.turnId,
+                createdAt: now,
+                type: 'tool_call',
+                callId: c.callId,
+                toolName: 'read_file',
+                argumentsJson: JSON.stringify({ path: c.path }),
+                status: 'streaming_args',
+              },
+            };
+          }
+          yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+          return;
+        }
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: `${req.turnId}_msg`,
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: now,
+            type: 'assistant_message',
+            text: 'done',
+            status: 'completed',
+            modelId: req.model.id,
+          },
+        };
+        yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+      },
+    };
+
+    const approvalGate = new PendingApprovalRegistry();
+    const approvalPrompts: string[] = [];
+    const events: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_par_session',
+      conversationId: 'c_par_session',
+      turnId: 't_par_session',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'review',
+      workspaceRoot: root,
+      approvalGate,
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+      if (ev.type === 'approval.required') {
+        approvalPrompts.push(ev.approval.callId);
+        queueMicrotask(() => approvalGate.resolve(ev.approval.approvalId, 'allow_session'));
+      }
+    }
+
+    // Only the first read_file asks; second auto-resolves via session rule
+    expect(approvalPrompts).toEqual(['s1']);
+    expect(
+      events.some((e) => e.type === 'approval.auto_resolved' && e.callId === 's2' && e.source === 'rule')
+    ).toBe(true);
+    expect(events[events.length - 1]?.type).toBe('run.completed');
+  });
+
+  it('seals all parallel batch items cleanly in source order when aborted mid-batch', async () => {
+    writeFileSync(join(root, 'p1.txt'), 'P1', 'utf-8');
+    writeFileSync(join(root, 'p2.txt'), 'P2', 'utf-8');
+
+    const adapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req) {
+        const now = new Date().toISOString();
+        for (const c of ['m1', 'm2']) {
+          yield {
+            type: 'item.added',
+            runId: req.runId,
+            item: {
+              id: `${req.turnId}_tc_${c}`,
+              conversationId: req.conversationId,
+              turnId: req.turnId,
+              createdAt: now,
+              type: 'tool_call',
+              callId: c,
+              toolName: 'read_file',
+              argumentsJson: '{"path":"p1.txt"}',
+              status: 'streaming_args',
+            },
+          };
+        }
+        yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+      },
+    };
+
+    class SlowReadExecutor extends LocalWorkspaceToolExecutor {
+      override async execute(toolName: string, args: Record<string, unknown>, ctx: ToolExecutionContext) {
+        if (ctx.callId === 'm2') {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+        return super.execute(toolName, args, ctx);
+      }
+    }
+
+    const ac = new AbortController();
+    const persistedById = new Map<string, ConversationItem>();
+    const persistedOrder: string[] = [];
+    const events: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_par_abort',
+      conversationId: 'c_par_abort',
+      turnId: 't_par_abort',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter,
+      executor: new SlowReadExecutor(),
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      workspaceRoot: root,
+      approvalGate: new PendingApprovalRegistry(),
+      signal: ac.signal,
+      onPersistItem: (item) => {
+        if (!persistedById.has(item.id)) {
+          persistedOrder.push(item.id);
+        }
+        persistedById.set(item.id, item);
+      },
+    })) {
+      events.push(ev);
+      if (ev.type === 'tool_call.started' && ev.callId === 'm2') {
+        setTimeout(() => ac.abort(), 30);
+      }
+    }
+
+    expect(events[events.length - 1]?.type).toBe('run.cancelled');
+    const items = persistedOrder.map((id) => persistedById.get(id)!);
+    const results = items.filter((i) => i.type === 'tool_result');
+    expect(results.map((r) => r.callId)).toEqual(['m1', 'm2']);
+    const calls = items.filter((i) => i.type === 'tool_call');
+    expect(calls.every((c) => c.status === 'completed' || c.status === 'cancelled')).toBe(true);
+  });
+
+  it('runs background commands via runAgentLoop, injects ambient status into next step, and checks progress', async () => {
+    const bgManager = new BackgroundTaskManager({ changeThrottleMs: 0 });
+    const seenPrompts: string[] = [];
+    let step = 0;
+
+    const adapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req) {
+        seenPrompts.push(req.systemPrompt);
+        const now = new Date().toISOString();
+        step++;
+        if (step === 1) {
+          yield {
+            type: 'item.added',
+            runId: req.runId,
+            item: {
+              id: `${req.turnId}_tc_bg`,
+              conversationId: req.conversationId,
+              turnId: req.turnId,
+              createdAt: now,
+              type: 'tool_call',
+              callId: 'call_bg_start',
+              toolName: 'run_command',
+              argumentsJson: JSON.stringify({
+                command: 'node -e "setTimeout(() => console.log(\'bg-progress-ok\'), 120)"',
+                background: true,
+                label: '后台进度任务',
+                waitSeconds: 0.05,
+              }),
+              status: 'streaming_args',
+            },
+          };
+          yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+          return;
+        }
+        if (step === 2) {
+          yield {
+            type: 'item.added',
+            runId: req.runId,
+            item: {
+              id: `${req.turnId}_tc_chk`,
+              conversationId: req.conversationId,
+              turnId: req.turnId,
+              createdAt: now,
+              type: 'tool_call',
+              callId: 'call_bg_check',
+              toolName: 'check_background_task',
+              argumentsJson: JSON.stringify({
+                taskId: 'bg_1',
+                waitSeconds: 3,
+              }),
+              status: 'streaming_args',
+            },
+          };
+          yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+          return;
+        }
+        const lastResult = [...req.items].reverse().find((i) => i.type === 'tool_result');
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: `${req.turnId}_msg`,
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: now,
+            type: 'assistant_message',
+            text: '',
+            status: 'streaming',
+            modelId: req.model.id,
+          },
+        };
+        yield {
+          type: 'text.delta',
+          runId: req.runId,
+          itemId: `${req.turnId}_msg`,
+          delta: lastResult?.outputText ?? 'missing',
+        };
+        yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+      },
+    };
+
+    try {
+      const events: RunEvent[] = [];
+      for await (const ev of runAgentLoop({
+        runId: 'run_bg_loop',
+        conversationId: 'c_bg_loop',
+        turnId: 't_bg_loop',
+        provider: fixtureProvider,
+        model: DEFAULT_MODEL_CATALOG[0]!,
+        credentials: { mode: 'none' },
+        adapter,
+        backgroundTasks: bgManager,
+        systemPrompt: 'sys',
+        initialHistory: [],
+        thinkingEffort: null,
+        permissionPreset: 'turbo',
+        workspaceRoot: root,
+        approvalGate: new PendingApprovalRegistry(),
+        signal: new AbortController().signal,
+      })) {
+        events.push(ev);
+      }
+
+      expect(seenPrompts[0]).toBe('sys');
+      expect(seenPrompts[1]).toContain('<background_tasks_status>');
+      expect(seenPrompts[1]).toContain('bg_1');
+      expect(seenPrompts[2]).not.toContain('<background_tasks_status>');
+
+      const finalText = events
+        .filter((e): e is Extract<RunEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+        .map((e) => e.delta)
+        .join('');
+      expect(finalText).toContain('bg-progress-ok');
+      expect(events[events.length - 1]?.type).toBe('run.completed');
+    } finally {
+      await bgManager.disposeAll();
+    }
   });
 });

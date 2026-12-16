@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type {
   ApprovalDecision,
   ApprovalResolution,
+  BackgroundTaskSnapshot,
   Conversation,
   ConversationTitleGeneratingPayload,
   ConversationTitleSource,
@@ -171,6 +172,15 @@ const bridge: QuietAgentBridge = {
   clearSessionAllowRules: (conversationId: string) =>
     ipcRenderer.invoke('approval:clearSessionRules', conversationId),
   openExternalUrl: (url: string) => ipcRenderer.invoke('shell:openExternal', url),
+
+  listBackgroundTasks: (conversationId?: string) =>
+    ipcRenderer.invoke('bgTasks:list', conversationId),
+  getBackgroundTaskOutput: (taskId: string, tailLines?: number) =>
+    ipcRenderer.invoke('bgTasks:getOutput', taskId, tailLines),
+  stopBackgroundTask: (taskId: string) => ipcRenderer.invoke('bgTasks:stop', taskId),
+  removeBackgroundTask: (taskId: string) => ipcRenderer.invoke('bgTasks:remove', taskId),
+  onBackgroundTasksUpdated: (listener: (tasks: BackgroundTaskSnapshot[]) => void) =>
+    subscribeIpc('bgTasks:updated', listener),
 
   startRun: (input: StartRunInput) => ipcRenderer.invoke('run:start', input),
   cancelRun: (runId: string) => ipcRenderer.invoke('run:cancel', runId),

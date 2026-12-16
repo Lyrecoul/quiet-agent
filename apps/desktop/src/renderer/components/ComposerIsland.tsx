@@ -26,6 +26,7 @@ import { ModelSelector } from './ModelSelector';
 import { PermissionSelector } from './PermissionSelector';
 import { WebSearchSelector } from './WebSearchSelector';
 import { ContextHoverCard, ContextMeterTrigger } from './ContextMeter';
+import { BackgroundTasksPopover } from './BackgroundTasksPopover';
 
 interface ComposerIslandProps {
   centered?: boolean;
@@ -658,6 +659,8 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
                 <span className="composer-mode-label">纯对话</span>
               </button>
             )}
+
+            <BackgroundTasksPopover />
 
             <button
               type="button"

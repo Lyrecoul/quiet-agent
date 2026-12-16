@@ -684,6 +684,232 @@
   transition: background var(--duration-fast);
 }
 .perm-option:hover { background: var(--bg-surface); }
+
+/* =========================================================================
+   Background Tasks Trigger Pill & Floating Popover
+   ========================================================================= */
+.bg-tasks-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.bg-tasks-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background var(--duration-fast),
+    color var(--duration-fast),
+    border-color var(--duration-fast);
+}
+.bg-tasks-pill:hover,
+.bg-tasks-pill.open {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+.bg-tasks-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+.bg-tasks-dot.running {
+  background: var(--accent);
+  animation: bgTaskPulse 1.6s ease-in-out infinite;
+}
+@keyframes bgTaskPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+.bg-tasks-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  width: min(420px, 86vw);
+  max-height: 420px;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  z-index: var(--z-popover);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(6px) scale(0.985);
+  transform-origin: bottom right;
+  transition:
+    opacity 150ms var(--ease-out),
+    transform 180ms var(--ease-decel),
+    visibility 150ms linear;
+}
+.bg-tasks-popover.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+}
+.bg-tasks-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+.bg-tasks-pop-meta {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.bg-tasks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.bg-task-item {
+  border-radius: var(--radius-sm);
+  transition: background var(--duration-fast);
+}
+.bg-task-item.is-expanded {
+  background: var(--bg-surface);
+}
+.bg-task-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  min-width: 0;
+}
+.bg-task-row:hover {
+  background: var(--bg-surface);
+  border-radius: var(--radius-sm);
+}
+.bg-task-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.bg-task-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 160ms var(--ease-out);
+}
+.bg-task-chevron.open {
+  transform: rotate(90deg);
+}
+.bg-task-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+.bg-task-status-dot.running {
+  background: var(--accent);
+  animation: bgTaskPulse 1.6s ease-in-out infinite;
+}
+.bg-task-status-dot.completed {
+  background: var(--status-success);
+}
+.bg-task-status-dot.failed {
+  background: var(--status-danger);
+}
+.bg-task-status-dot.stopped {
+  background: var(--status-warning);
+}
+.bg-task-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.bg-task-id,
+.bg-task-dur,
+.bg-task-exit {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.bg-task-exit.err {
+  color: var(--status-danger);
+}
+.bg-task-shield {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.bg-task-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.bg-task-action.stop:hover {
+  background: color-mix(in srgb, var(--status-danger) 12%, transparent);
+  color: var(--status-danger);
+}
+.bg-task-action.remove:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+.bg-task-detail {
+  padding: 2px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.bg-task-cmd-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+.bg-task-output {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+  user-select: text;
+}
 .perm-option.selected { background: var(--accent-soft); }
 .perm-option-icon {
   display: inline-flex;

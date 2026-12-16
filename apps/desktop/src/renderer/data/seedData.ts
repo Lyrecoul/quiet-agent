@@ -32,6 +32,9 @@ export interface TraceStepItem {
   sandboxed?: boolean;
   sandboxBackend?: SandboxBackend;
   filePills?: { label: string; artifactId: string }[];
+  parallelGroupId?: string;
+  parallelBatchSize?: number;
+  backgroundTaskId?: string;
 }
 
 export function formatCompactDuration(ms?: number): string | undefined {
@@ -179,7 +182,13 @@ function parseArgsSafe(raw: string): Record<string, unknown> {
 }
 
 function formatTargetLabel(toolName: string, args: Record<string, unknown>): string {
-  if (toolName === 'run_command') return String(args.command ?? '');
+  if (toolName === 'run_command') {
+    const cmd = String(args.command ?? '');
+    return args.background === true ? `[后台] ${cmd}` : cmd;
+  }
+  if (toolName === 'list_background_tasks') return '全部后台任务';
+  if (toolName === 'check_background_task') return String(args.taskId ?? '');
+  if (toolName === 'stop_background_task') return String(args.taskId ?? '');
   if (toolName === 'search_web') return String(args.query ?? '');
   if (toolName === 'scrape_web') return String(args.url ?? '');
   if (toolName === 'ask_user_question' || toolName === 'render_chart' || toolName === 'render_widget') {
@@ -260,19 +269,25 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
       const targetLabel =
         item.toolName === 'run_command'
           ? fullCommand
-          : item.toolName === 'ask_user_question' ||
-              item.toolName === 'render_chart' ||
-              item.toolName === 'render_widget'
-            ? typeof parsedArgs.title === 'string' && parsedArgs.title.trim()
-              ? parsedArgs.title.trim()
+          : item.toolName === 'check_background_task' || item.toolName === 'stop_background_task'
+            ? typeof parsedArgs.taskId === 'string' && parsedArgs.taskId.trim()
+              ? parsedArgs.taskId.trim()
               : undefined
-            : typeof parsedArgs.path === 'string'
-              ? parsedArgs.path
-              : typeof parsedArgs.pattern === 'string'
-                ? parsedArgs.pattern
-                : typeof parsedArgs.query === 'string'
-                  ? parsedArgs.query
-                  : undefined;
+            : item.toolName === 'list_background_tasks'
+              ? undefined
+              : item.toolName === 'ask_user_question' ||
+                  item.toolName === 'render_chart' ||
+                  item.toolName === 'render_widget'
+                ? typeof parsedArgs.title === 'string' && parsedArgs.title.trim()
+                  ? parsedArgs.title.trim()
+                  : undefined
+                : typeof parsedArgs.path === 'string'
+                  ? parsedArgs.path
+                  : typeof parsedArgs.pattern === 'string'
+                    ? parsedArgs.pattern
+                    : typeof parsedArgs.query === 'string'
+                      ? parsedArgs.query
+                      : undefined;
       let stepLabel = item.summaryLabel ?? `调用工具 ${item.toolName}`;
       // Retroactively add ellipsis for legacy saved records truncated without `…`
       if (
@@ -307,6 +322,9 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
           sandboxed: item.sandboxed,
           sandboxBackend: item.sandboxBackend,
           filePills: item.artifactId ? [{ label: item.artifactId, artifactId: item.artifactId }] : undefined,
+          parallelGroupId: item.parallelGroupId,
+          parallelBatchSize: item.parallelBatchSize,
+          backgroundTaskId: item.backgroundTaskId,
         },
       ];
 

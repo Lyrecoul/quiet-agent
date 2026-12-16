@@ -54,9 +54,23 @@ import {
   type DocumentExecutionContext,
   type McpExecutionContext,
   type SkillExecutionContext,
+  type ToolExecutionOutput,
   type WebSearchExecutionContext,
 } from '../tools/executor.js';
-import { MVP_WORKSPACE_TOOLS, type LocalToolDefinition, type ToolRiskLevel } from '../tools/types.js';
+import {
+  MVP_WORKSPACE_TOOLS,
+  type LocalToolDefinition,
+  type ToolConcurrencyMode,
+  type ToolRiskLevel,
+} from '../tools/types.js';
+import type { BackgroundTaskManager } from './background-tasks.js';
+import {
+  AsyncEventQueue,
+  ConcurrencySemaphore,
+  DEFAULT_MAX_PARALLEL_TOOLS,
+  partitionToolCallsByConcurrency,
+  resolveToolConcurrency,
+} from './tool-scheduler.js';
 
 export interface ApprovalGate {
   waitForDecision(approvalId: string, signal: AbortSignal): Promise<ApprovalResolution>;
@@ -131,6 +145,8 @@ export interface AgentLoopParams {
   mcp?: McpExecutionContext;
   tools?: LocalToolDefinition[];
   executor?: LocalWorkspaceToolExecutor;
+  backgroundTasks?: BackgroundTaskManager;
+  maxParallelTools?: number;
   approvalGate: ApprovalGate;
   questionGate?: UserQuestionGate;
   sessionAllowedTools?: Set<string>;
@@ -163,7 +179,17 @@ function formatApprovalTarget(toolName: string, args: Record<string, unknown>): 
     const filePart = typeof args.file === 'string' && args.file.trim() ? ` · ${args.file.trim()}` : '';
     return `use_skill · ${String(args.slug ?? '')}${filePart}`;
   }
-  if (toolName === 'run_command') return String(args.command ?? '');
+  if (toolName === 'run_command') {
+    const cmd = String(args.command ?? '');
+    return args.background === true ? `[后台] ${cmd}` : cmd;
+  }
+  if (toolName === 'list_background_tasks') return 'list_background_tasks';
+  if (toolName === 'check_background_task') {
+    return `check_background_task · ${String(args.taskId ?? '')}`;
+  }
+  if (toolName === 'stop_background_task') {
+    return `stop_background_task · ${String(args.taskId ?? '')}`;
+  }
   if (toolName === 'search_web') return `search_web · ${String(args.query ?? '')}`;
   if (toolName === 'scrape_web') return `scrape_web · ${String(args.url ?? '')}`;
   if (toolName === 'read_attachment_pages') {
@@ -318,6 +344,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     documents,
     skills,
     mcp,
+    backgroundTasks,
     approvalGate,
     questionGate,
     sandboxPolicy,
@@ -330,6 +357,8 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     onPersistItem,
     onReplaceHistory,
   } = params;
+
+  const maxParallelTools = Math.max(1, params.maxParallelTools ?? DEFAULT_MAX_PARALLEL_TOOLS);
 
   const tools = params.tools ?? MVP_WORKSPACE_TOOLS;
   const allowedToolNames = new Set(tools.map((t) => t.name));
@@ -559,6 +588,10 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     }
 
     const effectiveItems = pruneOldToolResultImages(sliceEffectiveContextItems(history));
+    const bgStatusSection = backgroundTasks?.buildAmbientStatusSection(conversationId);
+    const effectiveSystemPrompt = bgStatusSection
+      ? `${systemPrompt}\n\n${bgStatusSection}`
+      : systemPrompt;
 
     for await (const ev of adapter.stream({
       runId,
@@ -567,7 +600,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       provider,
       model,
       credentials,
-      systemPrompt,
+      systemPrompt: effectiveSystemPrompt,
       items: effectiveItems,
       tools,
       thinkingEffort,
@@ -694,90 +727,54 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
 
     const latestUserIntent = getLatestUserIntent(history);
 
-    // Execute each requested tool call with 4-tier permission, Decision Model, and Sandbox governance
-    for (const tc of pendingCalls) {
-      if (signal.aborted) {
-        for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
-          yield fev;
-        }
-        yield { type: 'run.cancelled', runId, conversationId };
-        return;
-      }
+    interface PreparedCall {
+      tc: ToolCallItem;
+      isMounted: boolean;
+      parsedArgs: Record<string, unknown> | null;
+      argsParseError: string | null;
+      commandAnalysis: ReturnType<typeof analyzeCommandRisk> | undefined;
+      riskLevel: ToolRiskLevel;
+      targetLabel: string;
+      isCommandTool: boolean;
+      sandboxPlanned: boolean;
+      sandboxNetworkAllowed: boolean;
+      canBypassSandbox: boolean;
+      bypassSandboxRequested: boolean;
+      bypassSandboxReason: string | undefined;
+      concurrency: ToolConcurrencyMode;
+      canRunParallel: boolean;
+    }
 
-      if (!allowedToolNames.has(tc.toolName)) {
-        const errMessage = `当前模式未挂载工具「${tc.toolName}」，已拒绝执行。`;
-        persist({ ...tc, status: 'rejected', summaryLabel: `未挂载 ${tc.toolName}` });
-        yield {
-          type: 'tool_call.failed',
-          runId,
-          itemId: tc.id,
-          callId: tc.callId,
-          errorMessage: errMessage,
-          summaryLabel: `未挂载 ${tc.toolName}`,
-        };
-        const unavailableResult: ToolResultItem = {
-          id: `${stepTurnId}_res_${tc.callId}`,
-          conversationId,
-          turnId: stepTurnId,
-          createdAt: new Date().toISOString(),
-          type: 'tool_result',
-          callId: tc.callId,
-          toolName: tc.toolName,
-          outputText: `${errMessage} 请不要再尝试调用未挂载的工具；如需使用本地工作区或任务工具，请提示用户切换到「自主任务」模式。`,
-          isError: true,
-        };
-        persist(unavailableResult);
-        continue;
-      }
+    type GateOutcome =
+      | { outcome: 'approved'; effectiveRiskLevel: ToolRiskLevel; bypassSandbox: boolean; approvalAudit?: ToolApprovalAudit }
+      | { outcome: 'rejected'; resultItem: ToolResultItem }
+      | { outcome: 'aborted' };
 
+    const preparedCalls: PreparedCall[] = pendingCalls.map((tc) => {
+      const isMounted = allowedToolNames.has(tc.toolName);
       let parsedArgs: Record<string, unknown> | null = null;
       let argsParseError: string | null = null;
-      try {
-        const raw = tc.argumentsJson.trim() ? (JSON.parse(tc.argumentsJson) as unknown) : {};
-        if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
-          parsedArgs = raw as Record<string, unknown>;
-        } else {
-          argsParseError = '工具参数必须是 JSON 对象（Object），不能为 null、数组或原始值。';
+      if (isMounted) {
+        try {
+          const raw = tc.argumentsJson.trim() ? (JSON.parse(tc.argumentsJson) as unknown) : {};
+          if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+            parsedArgs = raw as Record<string, unknown>;
+          } else {
+            argsParseError = '工具参数必须是 JSON 对象（Object），不能为 null、数组或原始值。';
+          }
+        } catch (e) {
+          argsParseError = `工具参数 JSON 解析失败：${e instanceof Error ? e.message : String(e)}`;
         }
-      } catch (e) {
-        argsParseError = `工具参数 JSON 解析失败：${e instanceof Error ? e.message : String(e)}`;
-      }
-
-      if (!parsedArgs || argsParseError) {
-        const errMessage = argsParseError ?? '工具参数无效';
-        persist({ ...tc, status: 'failed' });
-        yield {
-          type: 'tool_call.failed',
-          runId,
-          itemId: tc.id,
-          callId: tc.callId,
-          errorMessage: errMessage,
-        };
-        const invalidArgsResult: ToolResultItem = {
-          id: `${stepTurnId}_res_${tc.callId}`,
-          conversationId,
-          turnId: stepTurnId,
-          createdAt: new Date().toISOString(),
-          type: 'tool_result',
-          callId: tc.callId,
-          toolName: tc.toolName,
-          outputText: `${errMessage} 请修正后重新以合法 JSON 对象格式调用该工具。`,
-          isError: true,
-        };
-        persist(invalidArgsResult);
-        continue;
       }
 
       const commandAnalysis =
-        tc.toolName === 'run_command'
+        isMounted && parsedArgs && tc.toolName === 'run_command'
           ? analyzeCommandRisk(String(parsedArgs.command ?? ''))
           : undefined;
+      const toolDef = tools.find((t) => t.name === tc.toolName);
       const riskLevel: ToolRiskLevel =
-        commandAnalysis?.riskLevel ??
-        tools.find((t) => t.name === tc.toolName)?.defaultRisk ??
-        'command_sensitive';
-
-      const targetLabel = formatApprovalTarget(tc.toolName, parsedArgs);
+        commandAnalysis?.riskLevel ?? toolDef?.defaultRisk ?? 'command_sensitive';
+      const targetLabel = parsedArgs ? formatApprovalTarget(tc.toolName, parsedArgs) : tc.toolName;
       const isCommandTool = tc.toolName === 'run_command';
       const sandboxPlanned = Boolean(
         isCommandTool && sandboxPolicy?.mode === 'workspace' && sandboxCaps.available
@@ -786,18 +783,55 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       const canBypassSandbox = Boolean(
         sandboxPlanned && (sandboxPolicy?.allowBypassInApproval ?? true)
       );
-      const bypassReq = isCommandTool
-        ? extractSandboxBypassRequest(parsedArgs)
-        : { requested: false };
+      const bypassReq =
+        isCommandTool && parsedArgs ? extractSandboxBypassRequest(parsedArgs) : { requested: false };
       const bypassSandboxRequested = Boolean(sandboxPlanned && bypassReq.requested);
       const bypassSandboxReason = bypassSandboxRequested ? bypassReq.reason : undefined;
+      const concurrency = resolveToolConcurrency(toolDef, parsedArgs, riskLevel);
+      const canRunParallel = Boolean(
+        isMounted && parsedArgs && tc.toolName !== 'ask_user_question' && concurrency === 'shared'
+      );
+
+      return {
+        tc,
+        isMounted,
+        parsedArgs,
+        argsParseError,
+        commandAnalysis,
+        riskLevel,
+        targetLabel,
+        isCommandTool,
+        sandboxPlanned,
+        sandboxNetworkAllowed,
+        canBypassSandbox,
+        bypassSandboxRequested,
+        bypassSandboxReason,
+        concurrency,
+        canRunParallel,
+      };
+    });
+
+    async function* gateToolCall(item: PreparedCall): AsyncGenerator<RunEvent, GateOutcome, void> {
+      const {
+        tc,
+        parsedArgs,
+        commandAnalysis,
+        riskLevel,
+        targetLabel,
+        sandboxPlanned,
+        sandboxNetworkAllowed,
+        canBypassSandbox,
+        bypassSandboxRequested,
+        bypassSandboxReason,
+      } = item;
+      const argsObj = parsedArgs ?? {};
 
       const evaluatePolicyForPreset = (preset: PermissionPresetId): PolicyEvaluationResult =>
         evaluateToolPermission({
           preset,
           toolName: tc.toolName,
           riskLevel,
-          args: parsedArgs,
+          args: argsObj,
           commandAnalysis,
           sessionAllowedTools,
           persistentRules,
@@ -828,19 +862,20 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           callId: tc.callId,
           errorMessage: policy.reason,
         };
-        const deniedResult: ToolResultItem = {
-          id: `${stepTurnId}_res_${tc.callId}`,
-          conversationId,
-          turnId: stepTurnId,
-          createdAt: new Date().toISOString(),
-          type: 'tool_result',
-          callId: tc.callId,
-          toolName: tc.toolName,
-          outputText: `工具调用被本地安全规则拒绝：${policy.reason}`,
-          isError: true,
+        return {
+          outcome: 'rejected',
+          resultItem: {
+            id: `${stepTurnId}_res_${tc.callId}`,
+            conversationId,
+            turnId: stepTurnId,
+            createdAt: new Date().toISOString(),
+            type: 'tool_result',
+            callId: tc.callId,
+            toolName: tc.toolName,
+            outputText: `工具调用被本地安全规则拒绝：${policy.reason}`,
+            isError: true,
+          },
         };
-        persist(deniedResult);
-        continue;
       }
 
       // Case 1b: Agent requested sandbox bypass while user policy forbids bypass in approval
@@ -862,20 +897,21 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           callId: tc.callId,
           errorMessage: errMessage,
         };
-        const policyBlockedResult: ToolResultItem = {
-          id: `${stepTurnId}_res_${tc.callId}`,
-          conversationId,
-          turnId: stepTurnId,
-          createdAt: new Date().toISOString(),
-          type: 'tool_result',
-          callId: tc.callId,
-          toolName: tc.toolName,
-          outputText:
-            '工具调用被本地安全策略拒绝：当前设置已禁用「允许审批时单次绕过沙盒」，无法在沙盒外运行命令。请改用沙盒内可执行的方案，或提示用户在「设置 → 权限与安全」中开启「允许审批时单次绕过沙盒」。',
-          isError: true,
+        return {
+          outcome: 'rejected',
+          resultItem: {
+            id: `${stepTurnId}_res_${tc.callId}`,
+            conversationId,
+            turnId: stepTurnId,
+            createdAt: new Date().toISOString(),
+            type: 'tool_result',
+            callId: tc.callId,
+            toolName: tc.toolName,
+            outputText:
+              '工具调用被本地安全策略拒绝：当前设置已禁用「允许审批时单次绕过沙盒」，无法在沙盒外运行命令。请改用沙盒内可执行的方案，或提示用户在「设置 → 权限与安全」中开启「允许审批时单次绕过沙盒」。',
+            isError: true,
+          },
         };
-        persist(policyBlockedResult);
-        continue;
       }
 
       // Case 2: Allowed directly by persistent or session allow rule
@@ -951,7 +987,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
               conversationId,
               callId: tc.callId,
               toolName: tc.toolName,
-              args: parsedArgs,
+              args: argsObj,
               riskLevel: effectiveRiskLevel,
               riskFlags: policy.riskFlags ?? [],
               workspaceRoot,
@@ -967,7 +1003,10 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
               signal: dmController.signal,
             });
           } catch (err) {
-            if (signal.aborted || !dmAutoPolicy) {
+            if (signal.aborted) {
+              return { outcome: 'aborted' };
+            }
+            if (!dmAutoPolicy) {
               throw err;
             }
           } finally {
@@ -976,11 +1015,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           }
 
           if (signal.aborted) {
-            for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
-              yield fev;
-            }
-            yield { type: 'run.cancelled', runId, conversationId };
-            return;
+            return { outcome: 'aborted' };
           }
 
           const postDmPreset = resolvePermissionPreset();
@@ -1053,7 +1088,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
               riskLevel: effectiveRiskLevel,
               commandOrTarget: targetLabel,
               reason: policy.reason,
-              args: parsedArgs,
+              args: argsObj,
               workspaceRoot,
               suggestedRulePattern: policy.suggestedRulePattern,
               riskFlags: policy.riskFlags,
@@ -1094,7 +1129,10 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           try {
             resolution = await approvalGate.waitForDecision(approvalId, waitController.signal);
           } catch (err) {
-            if (signal.aborted || !waitAutoPolicy) {
+            if (signal.aborted) {
+              return { outcome: 'aborted' };
+            }
+            if (!waitAutoPolicy) {
               throw err;
             }
           } finally {
@@ -1103,11 +1141,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           }
 
           if (signal.aborted) {
-            for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
-              yield fev;
-            }
-            yield { type: 'run.cancelled', runId, conversationId };
-            return;
+            return { outcome: 'aborted' };
           }
 
           if (waitAutoPolicy) {
@@ -1141,7 +1175,6 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
               sessionAllowedTools.add(formatSessionRuleKey(tc.toolName, pattern));
             } else if (decision === 'allow_always') {
               const pattern = resolution.rulePattern ?? policy.suggestedRulePattern;
-              // Persist rule & also allow for current session immediately
               sessionAllowedTools.add(formatSessionRuleKey(tc.toolName, pattern));
               ruleAdded = {
                 id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1192,26 +1225,447 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
                 callId: tc.callId,
                 errorMessage: errMsg,
               };
-              const rejectedResult: ToolResultItem = {
-                id: `${stepTurnId}_res_${tc.callId}`,
-                conversationId,
-                turnId: stepTurnId,
-                createdAt: new Date().toISOString(),
-                type: 'tool_result',
-                callId: tc.callId,
-                toolName: tc.toolName,
-                outputText: errMsg,
-                isError: true,
+              return {
+                outcome: 'rejected',
+                resultItem: {
+                  id: `${stepTurnId}_res_${tc.callId}`,
+                  conversationId,
+                  turnId: stepTurnId,
+                  createdAt: new Date().toISOString(),
+                  type: 'tool_result',
+                  callId: tc.callId,
+                  toolName: tc.toolName,
+                  outputText: errMsg,
+                  isError: true,
+                },
               };
-              persist(rejectedResult);
-              continue;
             }
           }
         }
       }
 
+      return {
+        outcome: 'approved',
+        effectiveRiskLevel,
+        bypassSandbox,
+        approvalAudit,
+      };
+    }
+
+    async function executeWorkspaceToolCall(
+      item: PreparedCall,
+      gate: { effectiveRiskLevel: ToolRiskLevel; bypassSandbox: boolean; approvalAudit?: ToolApprovalAudit },
+      options: {
+        parallelGroupId?: string;
+        parallelBatchSize?: number;
+        emit: (ev: RunEvent) => void;
+      }
+    ): Promise<{ aborted: boolean; resultItem?: ToolResultItem }> {
+      const { tc, parsedArgs, targetLabel, isCommandTool, sandboxPlanned } = item;
+      const argsObj = parsedArgs ?? {};
+      const { effectiveRiskLevel, bypassSandbox, approvalAudit } = gate;
+
+      const willRunSandboxed = Boolean(sandboxPlanned && !bypassSandbox);
+      const startedAt = Date.now();
+      startedAtByCallId.set(tc.callId, startedAt);
+      const compactTarget = targetLabel.length > 56 ? `${targetLabel.slice(0, 56)}…` : targetLabel;
+      const runningSummaryLabel = `正在执行 ${compactTarget}`;
+      persist({
+        ...tc,
+        status: 'running',
+        summaryLabel: runningSummaryLabel,
+        riskLevel: effectiveRiskLevel,
+        sandboxed: isCommandTool ? willRunSandboxed : undefined,
+        sandboxBackend: isCommandTool ? (willRunSandboxed ? sandboxCaps.backend : 'none') : undefined,
+        approvalAudit,
+        parallelGroupId: options.parallelGroupId,
+        parallelBatchSize: options.parallelBatchSize,
+      });
+      options.emit({
+        type: 'tool_call.started',
+        runId,
+        itemId: tc.id,
+        callId: tc.callId,
+        toolName: tc.toolName,
+        summaryLabel: runningSummaryLabel,
+        fullCommand: isCommandTool ? String(argsObj.command ?? '') : undefined,
+        sandboxed: isCommandTool ? willRunSandboxed : undefined,
+        sandboxBackend: isCommandTool ? (willRunSandboxed ? sandboxCaps.backend : 'none') : undefined,
+        parallelGroupId: options.parallelGroupId,
+        parallelBatchSize: options.parallelBatchSize,
+      });
+
+      let res: ToolExecutionOutput;
+      try {
+        if (signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const execPromise = executor.execute(tc.toolName, argsObj, {
+          workspaceRoot,
+          conversationId,
+          callId: tc.callId,
+          signal,
+          sandboxPolicy,
+          sandboxCapabilities: sandboxCaps,
+          bypassSandbox,
+          backgroundTasks,
+          webSearch,
+          documents,
+          skills,
+          mcp,
+        });
+        res = await new Promise<ToolExecutionOutput>((resolve, reject) => {
+          if (signal.aborted) {
+            execPromise.catch(() => {});
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          const onAbort = () => {
+            execPromise.catch(() => {});
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          execPromise.then(
+            (val) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(val);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            }
+          );
+        });
+      } catch (err) {
+        if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          return { aborted: true };
+        }
+        res = {
+          outputText: `工具执行异常：${err instanceof Error ? err.message : String(err)}`,
+          isError: true,
+          summaryLabel: `执行失败 ${compactTarget}`,
+        };
+      }
+
+      if (signal.aborted) {
+        return { aborted: true };
+      }
+
+      startedAtByCallId.delete(tc.callId);
+      const durationMs = Date.now() - startedAt;
+
+      if (res.artifact) {
+        options.emit({
+          type: 'artifact.upserted',
+          runId,
+          artifact: res.artifact,
+          callId: tc.callId,
+          autoOpen: res.artifact.kind !== 'chart' && res.artifact.kind !== 'widget',
+        });
+      }
+
+      if (res.isError) {
+        persist({
+          ...tc,
+          status: 'failed',
+          durationMs,
+          summaryLabel: res.summaryLabel,
+          riskLevel: effectiveRiskLevel,
+          sandboxed: res.sandboxed,
+          sandboxBackend: res.sandboxBackend,
+          approvalAudit,
+          backgroundTaskId: res.backgroundTaskId,
+          parallelGroupId: options.parallelGroupId,
+          parallelBatchSize: options.parallelBatchSize,
+        });
+        options.emit({
+          type: 'tool_call.failed',
+          runId,
+          itemId: tc.id,
+          callId: tc.callId,
+          errorMessage: res.outputText,
+          summaryLabel: res.summaryLabel,
+          durationMs,
+        });
+      } else {
+        persist({
+          ...tc,
+          status: 'completed',
+          durationMs,
+          summaryLabel: res.summaryLabel,
+          artifactId: res.artifact?.id,
+          riskLevel: effectiveRiskLevel,
+          sandboxed: res.sandboxed,
+          sandboxBackend: res.sandboxBackend,
+          approvalAudit,
+          backgroundTaskId: res.backgroundTaskId,
+          parallelGroupId: options.parallelGroupId,
+          parallelBatchSize: options.parallelBatchSize,
+        });
+        const previewLimit =
+          tc.toolName === 'search_web' || tc.toolName === 'scrape_web' ? 32_000 : 8_000;
+        const outputPreview =
+          res.outputText.length > previewLimit
+            ? `${res.outputText.slice(0, previewLimit)}\n…（输出已截断）`
+            : res.outputText;
+        options.emit({
+          type: 'tool_call.completed',
+          runId,
+          itemId: tc.id,
+          callId: tc.callId,
+          durationMs,
+          outputPreview,
+          summaryLabel: res.summaryLabel,
+          artifactId: res.artifact?.id,
+          sandboxed: res.sandboxed,
+          sandboxBackend: res.sandboxBackend,
+          parallelGroupId: options.parallelGroupId,
+          parallelBatchSize: options.parallelBatchSize,
+          backgroundTaskId: res.backgroundTaskId,
+        });
+      }
+
+      return {
+        aborted: false,
+        resultItem: {
+          id: `${stepTurnId}_res_${tc.callId}`,
+          conversationId,
+          turnId: stepTurnId,
+          createdAt: new Date().toISOString(),
+          type: 'tool_result',
+          callId: tc.callId,
+          toolName: tc.toolName,
+          outputText: res.outputText,
+          isError: res.isError,
+          artifactId: res.artifact?.id,
+          images: res.images && res.images.length > 0 ? res.images : undefined,
+        },
+      };
+    }
+
+    const batches = partitionToolCallsByConcurrency(preparedCalls);
+
+    for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+      const batch = batches[batchIdx]!;
+
+      if (signal.aborted) {
+        for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+          yield fev;
+        }
+        yield { type: 'run.cancelled', runId, conversationId };
+        return;
+      }
+
+      // Parallel batch of 2+ shared, mounted, valid-args tool calls
+      if (batch.mode === 'parallel' && batch.items.length > 1) {
+        const parallelGroupId = `${stepTurnId}_pg_${batchIdx}`;
+        const parallelBatchSize = batch.items.length;
+        const semaphore = new ConcurrencySemaphore(maxParallelTools);
+        const eventQueue = new AsyncEventQueue<RunEvent>();
+        const orderedResults: Array<ToolResultItem | undefined> = new Array(batch.items.length);
+        const inFlightPromises: Promise<void>[] = [];
+        let abortedInGating = false;
+
+        for (let i = 0; i < batch.items.length; i++) {
+          if (signal.aborted) {
+            abortedInGating = true;
+            break;
+          }
+
+          const item = batch.items[i]!;
+          const gateRes = yield* gateToolCall(item);
+          for (const readyEv of eventQueue.drainReady()) {
+            yield readyEv;
+          }
+
+          if (gateRes.outcome === 'aborted') {
+            abortedInGating = true;
+            break;
+          }
+
+          if (gateRes.outcome === 'rejected') {
+            orderedResults[i] = gateRes.resultItem;
+            continue;
+          }
+
+          const slotIndex = i;
+          const workerPromise = (async () => {
+            let acquired = false;
+            try {
+              await semaphore.acquire(signal);
+              acquired = true;
+              const execOutcome = await executeWorkspaceToolCall(item, gateRes, {
+                parallelGroupId,
+                parallelBatchSize,
+                emit: (ev) => eventQueue.push(ev),
+              });
+              if (!execOutcome.aborted && execOutcome.resultItem) {
+                orderedResults[slotIndex] = execOutcome.resultItem;
+              }
+            } catch (err) {
+              if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+                return;
+              }
+              throw err;
+            } finally {
+              if (acquired) {
+                semaphore.release();
+              }
+            }
+          })();
+          inFlightPromises.push(workerPromise);
+        }
+
+        void Promise.allSettled(inFlightPromises).finally(() => {
+          eventQueue.close();
+        });
+
+        for await (const ev of eventQueue) {
+          yield ev;
+        }
+
+        const settledWorkers = await Promise.allSettled(inFlightPromises);
+        const workerError = settledWorkers.find(
+          (r): r is PromiseRejectedResult => r.status === 'rejected'
+        );
+        if (workerError && !signal.aborted) {
+          throw workerError.reason;
+        }
+
+        if (abortedInGating || signal.aborted) {
+          // Commit any already-resolved results and seal unfinished slots in strict source order
+          for (let i = 0; i < batch.items.length; i++) {
+            const existing = orderedResults[i];
+            if (existing) {
+              persist(existing);
+              continue;
+            }
+            const tc = batch.items[i]!.tc;
+            const startedAt = startedAtByCallId.get(tc.callId);
+            startedAtByCallId.delete(tc.callId);
+            const durationMs =
+              startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : tc.durationMs;
+            const summaryLabel = tc.summaryLabel
+              ? tc.summaryLabel.replace(/^正在执行\s*/, '已中断 ')
+              : `已中断 ${tc.toolName}`;
+            persist({
+              ...tc,
+              status: 'cancelled',
+              summaryLabel,
+              durationMs,
+              parallelGroupId,
+              parallelBatchSize,
+            });
+            const cancelMsg = '工具调用已被用户手动中断，未完成执行。';
+            persist({
+              id: `${stepTurnId}_res_${tc.callId}`,
+              conversationId,
+              turnId: stepTurnId,
+              createdAt: new Date().toISOString(),
+              type: 'tool_result',
+              callId: tc.callId,
+              toolName: tc.toolName,
+              outputText: cancelMsg,
+              isError: true,
+            });
+            yield {
+              type: 'tool_call.failed',
+              runId,
+              itemId: tc.id,
+              callId: tc.callId,
+              errorMessage: cancelMsg,
+              summaryLabel,
+              durationMs,
+            };
+          }
+          for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+            yield fev;
+          }
+          yield { type: 'run.cancelled', runId, conversationId };
+          return;
+        }
+
+        // Persist all tool_result items in strict original assistant order
+        for (let i = 0; i < batch.items.length; i++) {
+          if (orderedResults[i]) {
+            persist(orderedResults[i]!);
+          }
+        }
+        continue;
+      }
+
+      // Serial barrier batch (single tool call, exclusive tool, or unmounted/invalid call)
+      const item = batch.items[0]!;
+      const tc = item.tc;
+
+      if (!item.isMounted) {
+        const errMessage = `当前模式未挂载工具「${tc.toolName}」，已拒绝执行。`;
+        persist({ ...tc, status: 'rejected', summaryLabel: `未挂载 ${tc.toolName}` });
+        yield {
+          type: 'tool_call.failed',
+          runId,
+          itemId: tc.id,
+          callId: tc.callId,
+          errorMessage: errMessage,
+          summaryLabel: `未挂载 ${tc.toolName}`,
+        };
+        const unavailableResult: ToolResultItem = {
+          id: `${stepTurnId}_res_${tc.callId}`,
+          conversationId,
+          turnId: stepTurnId,
+          createdAt: new Date().toISOString(),
+          type: 'tool_result',
+          callId: tc.callId,
+          toolName: tc.toolName,
+          outputText: `${errMessage} 请不要再尝试调用未挂载的工具；如需使用本地工作区或任务工具，请提示用户切换到「自主任务」模式。`,
+          isError: true,
+        };
+        persist(unavailableResult);
+        continue;
+      }
+
+      if (!item.parsedArgs || item.argsParseError) {
+        const errMessage = item.argsParseError ?? '工具参数无效';
+        persist({ ...tc, status: 'failed' });
+        yield {
+          type: 'tool_call.failed',
+          runId,
+          itemId: tc.id,
+          callId: tc.callId,
+          errorMessage: errMessage,
+        };
+        const invalidArgsResult: ToolResultItem = {
+          id: `${stepTurnId}_res_${tc.callId}`,
+          conversationId,
+          turnId: stepTurnId,
+          createdAt: new Date().toISOString(),
+          type: 'tool_result',
+          callId: tc.callId,
+          toolName: tc.toolName,
+          outputText: `${errMessage} 请修正后重新以合法 JSON 对象格式调用该工具。`,
+          isError: true,
+        };
+        persist(invalidArgsResult);
+        continue;
+      }
+
+      const gateRes = yield* gateToolCall(item);
+      if (gateRes.outcome === 'aborted') {
+        for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+          yield fev;
+        }
+        yield { type: 'run.cancelled', runId, conversationId };
+        return;
+      }
+      if (gateRes.outcome === 'rejected') {
+        persist(gateRes.resultItem);
+        continue;
+      }
+
+      const { effectiveRiskLevel, approvalAudit } = gateRes;
+
       if (tc.toolName === 'ask_user_question') {
-        const norm = normalizeAskQuestionSpec(parsedArgs);
+        const norm = normalizeAskQuestionSpec(item.parsedArgs);
         if (!norm.ok || !questionGate) {
           const errMessage = !norm.ok
             ? norm.error
@@ -1354,172 +1808,28 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         continue;
       }
 
-      const willRunSandboxed = Boolean(sandboxPlanned && !bypassSandbox);
-      const startedAt = Date.now();
-      startedAtByCallId.set(tc.callId, startedAt);
-      const compactTarget = targetLabel.length > 56 ? `${targetLabel.slice(0, 56)}…` : targetLabel;
-      const runningSummaryLabel = `正在执行 ${compactTarget}`;
-      persist({
-        ...tc,
-        status: 'running',
-        summaryLabel: runningSummaryLabel,
-        riskLevel: effectiveRiskLevel,
-        sandboxed: isCommandTool ? willRunSandboxed : undefined,
-        sandboxBackend: isCommandTool ? (willRunSandboxed ? sandboxCaps.backend : 'none') : undefined,
-        approvalAudit,
+      const serialQueue = new AsyncEventQueue<RunEvent>();
+      const serialPromise = executeWorkspaceToolCall(item, gateRes, {
+        emit: (ev) => serialQueue.push(ev),
+      }).finally(() => {
+        serialQueue.close();
       });
-      yield {
-        type: 'tool_call.started',
-        runId,
-        itemId: tc.id,
-        callId: tc.callId,
-        toolName: tc.toolName,
-        summaryLabel: runningSummaryLabel,
-        fullCommand: isCommandTool ? String(parsedArgs.command ?? '') : undefined,
-        sandboxed: isCommandTool ? willRunSandboxed : undefined,
-        sandboxBackend: isCommandTool ? (willRunSandboxed ? sandboxCaps.backend : 'none') : undefined,
-      };
 
-      let res: Awaited<ReturnType<LocalWorkspaceToolExecutor['execute']>>;
-      try {
-        if (signal.aborted) {
-          throw new DOMException('Aborted', 'AbortError');
-        }
-        const execPromise = executor.execute(tc.toolName, parsedArgs, {
-          workspaceRoot,
-          conversationId,
-          callId: tc.callId,
-          signal,
-          sandboxPolicy,
-          sandboxCapabilities: sandboxCaps,
-          bypassSandbox,
-          webSearch,
-          documents,
-          skills,
-          mcp,
-        });
-        res = await new Promise((resolve, reject) => {
-          if (signal.aborted) {
-            execPromise.catch(() => {});
-            reject(new DOMException('Aborted', 'AbortError'));
-            return;
-          }
-          const onAbort = () => {
-            execPromise.catch(() => {});
-            reject(new DOMException('Aborted', 'AbortError'));
-          };
-          signal.addEventListener('abort', onAbort, { once: true });
-          execPromise.then(
-            (val) => {
-              signal.removeEventListener('abort', onAbort);
-              resolve(val);
-            },
-            (err) => {
-              signal.removeEventListener('abort', onAbort);
-              reject(err);
-            }
-          );
-        });
-      } catch (err) {
-        if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-          for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
-            yield fev;
-          }
-          yield { type: 'run.cancelled', runId, conversationId };
-          return;
-        }
-        res = {
-          outputText: `工具执行异常：${err instanceof Error ? err.message : String(err)}`,
-          isError: true,
-          summaryLabel: `执行失败 ${compactTarget}`,
-        };
+      for await (const ev of serialQueue) {
+        yield ev;
       }
-      if (signal.aborted) {
+
+      const execOutcome = await serialPromise;
+      if (execOutcome.aborted || signal.aborted) {
         for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
           yield fev;
         }
         yield { type: 'run.cancelled', runId, conversationId };
         return;
       }
-      startedAtByCallId.delete(tc.callId);
-      const durationMs = Date.now() - startedAt;
-
-      if (res.artifact) {
-        yield {
-          type: 'artifact.upserted',
-          runId,
-          artifact: res.artifact,
-          callId: tc.callId,
-          autoOpen: res.artifact.kind !== 'chart' && res.artifact.kind !== 'widget',
-        };
+      if (execOutcome.resultItem) {
+        persist(execOutcome.resultItem);
       }
-
-      if (res.isError) {
-        persist({
-          ...tc,
-          status: 'failed',
-          durationMs,
-          summaryLabel: res.summaryLabel,
-          riskLevel: effectiveRiskLevel,
-          sandboxed: res.sandboxed,
-          sandboxBackend: res.sandboxBackend,
-          approvalAudit,
-        });
-        yield {
-          type: 'tool_call.failed',
-          runId,
-          itemId: tc.id,
-          callId: tc.callId,
-          errorMessage: res.outputText,
-          summaryLabel: res.summaryLabel,
-          durationMs,
-        };
-      } else {
-        persist({
-          ...tc,
-          status: 'completed',
-          durationMs,
-          summaryLabel: res.summaryLabel,
-          artifactId: res.artifact?.id,
-          riskLevel: effectiveRiskLevel,
-          sandboxed: res.sandboxed,
-          sandboxBackend: res.sandboxBackend,
-          approvalAudit,
-        });
-        const previewLimit =
-          tc.toolName === 'search_web' || tc.toolName === 'scrape_web' ? 32_000 : 8_000;
-        const outputPreview =
-          res.outputText.length > previewLimit
-            ? `${res.outputText.slice(0, previewLimit)}\n…（输出已截断）`
-            : res.outputText;
-        yield {
-          type: 'tool_call.completed',
-          runId,
-          itemId: tc.id,
-          callId: tc.callId,
-          durationMs,
-          outputPreview,
-          summaryLabel: res.summaryLabel,
-          artifactId: res.artifact?.id,
-          sandboxed: res.sandboxed,
-          sandboxBackend: res.sandboxBackend,
-        };
-      }
-
-      const toolResultItem: ToolResultItem = {
-        id: `${stepTurnId}_res_${tc.callId}`,
-        conversationId,
-        turnId: stepTurnId,
-        createdAt: new Date().toISOString(),
-        type: 'tool_result',
-        callId: tc.callId,
-        toolName: tc.toolName,
-        outputText: res.outputText,
-        isError: res.isError,
-        artifactId: res.artifact?.id,
-        images: res.images && res.images.length > 0 ? res.images : undefined,
-      };
-      persist(toolResultItem);
     }
   }
 

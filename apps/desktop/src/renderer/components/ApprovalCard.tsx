@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   BarChart3,
   Check,
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   FolderOpen,
   Globe,
   HelpCircle,
+  ListTodo,
   MessageSquare,
   Search,
   ShieldAlert,
@@ -17,6 +19,7 @@ import {
   ShieldOff,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Terminal,
   X,
 } from 'lucide-react';
@@ -50,6 +53,9 @@ const TOOL_META: Record<string, { label: string; shortVerb: string; icon: typeof
   ask_user_question: { label: '向用户提问', shortVerb: '提问', icon: HelpCircle },
   render_chart: { label: '生成交互图表', shortVerb: '绘图', icon: BarChart3 },
   render_widget: { label: '生成交互微件', shortVerb: '微件', icon: SlidersHorizontal },
+  list_background_tasks: { label: '列出后台任务', shortVerb: '后台列表', icon: ListTodo },
+  check_background_task: { label: '查看后台输出', shortVerb: '查看后台', icon: Activity },
+  stop_background_task: { label: '停止后台任务', shortVerb: '停止后台', icon: Square },
 };
 
 const RISK_META: Record<ToolRiskLevel, { label: string; tone: 'neutral' | 'warn' | 'danger' }> = {
@@ -911,6 +917,9 @@ export const ApprovalCard = memo(function ApprovalCard({
             <ToolIcon size={14.5} strokeWidth={1.7} />
           </span>
           <span className="approval-head-title">{meta.label}</span>
+          {approval.toolName === 'run_command' && approval.args?.background === true && (
+            <span className="approval-pill neutral">后台任务</span>
+          )}
           <span className={`approval-pill ${risk.tone}`}>{risk.label}</span>
           {queueLabel && <span className="approval-pill neutral mono">{queueLabel}</span>}
         </div>

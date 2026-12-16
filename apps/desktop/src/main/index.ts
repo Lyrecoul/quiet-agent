@@ -6,6 +6,9 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, shell } from 'electron';
 import {
+  BackgroundTaskManager,
+  type BackgroundTaskOutputSnapshot,
+  type BackgroundTaskSnapshot,
   buildContextUsageSnapshot,
   buildInteractiveToolsPromptSection,
   buildMcpPromptSection,
@@ -172,6 +175,16 @@ function resolveAgentModeConfig(
         ? 'Mode transition notice: The user switched this conversation to Conversational Chat Mode (纯对话). Tools referenced in earlier historical tool notes (such as local workspace file/terminal tools or task-only MCP tools) are NO LONGER mounted and cannot be invoked in this turn. Answer directly from context and currently mounted tools; if local workspace actions are needed, advise the user to switch back to 「自主任务」 mode.'
         : undefined;
 
+  const parallelAndBgGuidance =
+    mode === 'task'
+      ? [
+          '<parallel_and_background_execution>',
+          '- Parallel tool calling: You can emit multiple independent read-only/search/inspection tool calls (e.g. `read_file`, `list_dir`, `grep_search`, `search_web`, `read_attachment_pages`, `check_background_task`) in a single assistant turn and they will run concurrently. File edits/writes and non-readonly shell commands act as sequential barriers.',
+          '- Background tasks: For long-running builds, tests, watchers, dev servers, or multi-step scripts, invoke `run_command` with `background: true` (and an optional `label`). It returns a `taskId` promptly so you can keep working, call `check_background_task(taskId, waitSeconds=..., onlyNew=true, waitForPattern=..., filter=...)` periodically to inspect progress, and call `stop_background_task(taskId)` to clean up long-lived processes when finished.',
+          '</parallel_and_background_execution>',
+        ].join('\n')
+      : undefined;
+
   const extraTools: LocalToolDefinition[] = [
     ...INTERACTIVE_TOOLS,
     ...(hasWebSearch ? webSearch!.tools : []),
@@ -192,6 +205,7 @@ function resolveAgentModeConfig(
       mcpSection,
       sandboxGuidance,
       runtimeEnvGuidance,
+      parallelAndBgGuidance,
     ],
   });
 
@@ -230,6 +244,7 @@ let storage: LocalHarnessStorage;
 let documentStore: LocalDocumentStore;
 let skillsManager: LocalSkillsManager;
 let mcpManager: McpServerManager;
+let backgroundTaskManager: BackgroundTaskManager;
 
 let assetGcQueue: Promise<void> = Promise.resolve();
 let assetGcTimer: ReturnType<typeof setTimeout> | null = null;
@@ -341,6 +356,11 @@ function broadcastMcpStatusUpdated(): void {
   if (!storage || !mcpManager) return;
   const snapshots = mcpManager.getSnapshots(storage.listMcpServers());
   broadcastToWindows('mcp:statusUpdated', snapshots);
+}
+
+function broadcastBackgroundTasksUpdated(): void {
+  if (!backgroundTaskManager) return;
+  broadcastToWindows('bgTasks:updated', backgroundTaskManager.listTasks());
 }
 
 function resolveProjectRootById(projectId?: string): string | undefined {
@@ -1430,6 +1450,7 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('conversations:delete', (_e, conversationId: string) => {
     abortActiveRunForConversation(conversationId);
+    void backgroundTaskManager?.stopAllForConversation(conversationId);
     bumpTitleVersionAndAbort(conversationId);
     titleVersionByConv.delete(conversationId);
     const removed = storage.deleteConversation(conversationId);
@@ -1446,6 +1467,7 @@ function registerIpcHandlers(): void {
     if (uniqueIds.length === 0) return;
     for (const id of uniqueIds) {
       abortActiveRunForConversation(id);
+      void backgroundTaskManager?.stopAllForConversation(id);
       bumpTitleVersionAndAbort(id);
       titleVersionByConv.delete(id);
       sessionAllowedByConv.delete(id);
@@ -1663,6 +1685,24 @@ function registerIpcHandlers(): void {
   ipcMain.handle('approval:clearSessionRules', (_e, conversationId: string) => {
     sessionAllowedByConv.delete(conversationId);
   });
+
+  ipcMain.handle(
+    'bgTasks:list',
+    (_e, conversationId?: string): BackgroundTaskSnapshot[] =>
+      backgroundTaskManager.listTasks(conversationId)
+  );
+  ipcMain.handle(
+    'bgTasks:getOutput',
+    (_e, taskId: string, tailLines?: number): BackgroundTaskOutputSnapshot | null =>
+      backgroundTaskManager.getOutputSnapshot(taskId, tailLines)
+  );
+  ipcMain.handle('bgTasks:stop', async (_e, taskId: string) => {
+    const res = await backgroundTaskManager.stopTask(undefined, taskId);
+    return res.ok ? { ok: true, snapshot: res.snapshot } : { ok: false, error: res.error };
+  });
+  ipcMain.handle('bgTasks:remove', (_e, taskId: string) =>
+    backgroundTaskManager.removeTask(taskId)
+  );
   ipcMain.handle('shell:openExternal', async (_e, rawUrl: string) => {
     try {
       const parsed = new URL(String(rawUrl ?? '').trim());
@@ -1893,6 +1933,7 @@ function registerIpcHandlers(): void {
                   }
                 : undefined,
             mcp: mcpTools.length > 0 ? { manager: mcpManager } : undefined,
+            backgroundTasks: backgroundTaskManager,
             tools: modeCfg.tools,
             maxSteps: modeCfg.maxSteps,
             approvalGate,
@@ -2015,6 +2056,9 @@ app.whenReady()
       secretResolver: (serverId) => storage.getMcpServerSecrets(serverId),
       onStateChanged: () => broadcastMcpStatusUpdated(),
     });
+    backgroundTaskManager = new BackgroundTaskManager({
+      onChanged: () => broadcastBackgroundTasksUpdated(),
+    });
     registerIpcHandlers();
     createWindow();
 
@@ -2074,6 +2118,16 @@ app.on('before-quit', (event) => {
   }
 
   const shutdown = async () => {
+    try {
+      if (backgroundTaskManager) {
+        await Promise.race([
+          backgroundTaskManager.disposeAll(),
+          new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+        ]);
+      }
+    } catch (err) {
+      console.error('[quit] backgroundTaskManager.disposeAll failed:', err);
+    }
     try {
       if (mcpManager) {
         await Promise.race([

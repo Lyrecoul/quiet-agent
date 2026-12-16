@@ -9,5 +9,7 @@ export * from './skills/manager.js';
 export * from './mcp/client.js';
 export * from './mcp/manager.js';
 export * from './tools/executor.js';
+export * from './runtime/process-tree.js';
+export * from './runtime/background-tasks.js';
 export * from './runtime/agent-loop.js';
 export * from './storage/workspace-history-store.js';

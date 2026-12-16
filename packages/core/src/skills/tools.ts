@@ -10,6 +10,7 @@ export const SKILL_TOOLS: LocalToolDefinition[] = [
     description:
       'Load the full instructions (SKILL.md) or a specific companion reference file for an enabled Agent Skill listed in <available_skills>.',
     defaultRisk: 'read',
+    concurrency: 'shared',
     parameters: {
       type: 'object',
       properties: {

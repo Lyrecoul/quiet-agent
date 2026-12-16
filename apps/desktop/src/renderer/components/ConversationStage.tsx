@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react';
 import {
+  Activity,
   BarChart3,
   BookOpen,
   ChevronDown,
@@ -21,6 +22,7 @@ import {
   Globe,
   HelpCircle,
   Lightbulb,
+  ListTodo,
   Minimize2,
   Paperclip,
   Pencil,
@@ -29,6 +31,7 @@ import {
   Shield,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Terminal,
 } from 'lucide-react';
 import type {
@@ -195,7 +198,13 @@ function describeTraceStep(step: TraceStepItem): {
       toolName = 'render_chart';
     } else if (cleanLabel.startsWith('render_widget') || cleanLabel.startsWith('生成交互微件')) {
       toolName = 'render_widget';
-    } else if (step.fullCommand || cleanLabel.startsWith('执行命令 ') || cleanLabel.startsWith('run_command')) {
+    } else if (cleanLabel.startsWith('list_background_tasks') || cleanLabel.startsWith('后台任务列表')) {
+      toolName = 'list_background_tasks';
+    } else if (cleanLabel.startsWith('check_background_task') || cleanLabel.startsWith('查看后台')) {
+      toolName = 'check_background_task';
+    } else if (cleanLabel.startsWith('stop_background_task') || cleanLabel.startsWith('停止后台任务')) {
+      toolName = 'stop_background_task';
+    } else if (step.fullCommand || cleanLabel.startsWith('执行命令 ') || cleanLabel.startsWith('run_command') || cleanLabel.startsWith('后台运行 ') || cleanLabel.startsWith('后台任务')) {
       toolName = 'run_command';
     }
   }
@@ -268,6 +277,33 @@ function describeTraceStep(step: TraceStepItem): {
       return { isReasoning: false, icon: BookOpen, verb: `${runningPrefix}阅读文档`, target, targetAsPill: true, exitNote };
     case 'search_attachment_document':
       return { isReasoning: false, icon: Search, verb: `${runningPrefix}检索文档`, target, targetAsPill: true, exitNote };
+    case 'list_background_tasks':
+      return {
+        isReasoning: false,
+        icon: ListTodo,
+        verb: step.status === 'running' ? '正在查看后台任务' : '后台任务列表',
+        target,
+        targetAsPill: false,
+        exitNote,
+      };
+    case 'check_background_task':
+      return {
+        isReasoning: false,
+        icon: Activity,
+        verb: step.status === 'running' ? '正在查看后台输出' : '查看后台',
+        target,
+        targetAsPill: true,
+        exitNote,
+      };
+    case 'stop_background_task':
+      return {
+        isReasoning: false,
+        icon: Square,
+        verb: step.status === 'running' ? '正在停止后台任务' : '停止后台',
+        target,
+        targetAsPill: true,
+        exitNote,
+      };
     case 'run_command':
       return { isReasoning: false, icon: Terminal, verb: step.status === 'running' ? '正在运行' : '运行', target, targetAsPill: false, exitNote };
     default:
@@ -346,6 +382,22 @@ const TraceStepRow = memo(function TraceStepRow({
               {desc.target}
             </span>
           ))}
+        {step.parallelBatchSize && step.parallelBatchSize > 1 && (
+          <span
+            className="trace-meta-pill"
+            title={`与同批 ${step.parallelBatchSize} 个只读工具并行执行`}
+          >
+            并行
+          </span>
+        )}
+        {step.backgroundTaskId && (
+          <span
+            className="trace-meta-pill mono"
+            title={`关联后台任务 ${step.backgroundTaskId}`}
+          >
+            后台 · {step.backgroundTaskId}
+          </span>
+        )}
         {step.sandboxed && (
           <span
             className="trace-shield-ico"

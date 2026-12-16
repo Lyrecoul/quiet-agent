@@ -6,6 +6,7 @@ export const INTERACTIVE_TOOLS: LocalToolDefinition[] = [
     description:
       'Ask the user 1 to 6 structured clarifying or decision questions (single-select, multi-select, or free-text) with an inline paper card, pausing the agent run until the user submits or skips. Use when requirements are ambiguous, design/implementation choices need user confirmation, or interactive Q&A improves the outcome.',
     defaultRisk: 'interactive',
+    concurrency: 'exclusive',
     parameters: {
       type: 'object',
       properties: {
@@ -88,6 +89,7 @@ export const INTERACTIVE_TOOLS: LocalToolDefinition[] = [
     description:
       'Render a rich interactive SVG data chart inline in the conversation (and expandable to the split pane) with hover tooltips, legend series toggling, chart-type switching, data table view, CSV copy, and SVG export. Use whenever structured numerical trends, comparisons, distributions, correlations, or multi-axis metrics are clearer visually than plain Markdown tables.',
     defaultRisk: 'interactive',
+    concurrency: 'shared',
     parameters: {
       type: 'object',
       properties: {
@@ -189,6 +191,7 @@ export const INTERACTIVE_TOOLS: LocalToolDefinition[] = [
     description:
       'Render a self-contained interactive HTML/CSS/SVG/JS widget inside a sandboxed inline canvas (calculators, parameter sliders, algorithm/physics simulations, interactive checklists, or custom visual explainers). The host automatically injects Quiet Agent theme CSS variables into :root and syncs theme changes live.',
     defaultRisk: 'interactive',
+    concurrency: 'shared',
     parameters: {
       type: 'object',
       properties: {

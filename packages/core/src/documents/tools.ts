@@ -26,6 +26,7 @@ export const DOCUMENT_ATTACHMENT_TOOLS: LocalToolDefinition[] = [
     description:
       'Read specific page ranges of an attached PDF, DOCX, PPTX, or XLSX document on demand without overflowing context. Use mode="auto" (default) to get text plus rendered page images for complex pages (images/math/scanned/diagrams) when vision is available, mode="text" for pure text (up to 8 pages per call), or mode="vision" to render specific pages as images (up to 3 pages per call).',
     defaultRisk: 'read',
+    concurrency: 'shared',
     parameters: {
       type: 'object',
       properties: {
@@ -56,6 +57,7 @@ export const DOCUMENT_ATTACHMENT_TOOLS: LocalToolDefinition[] = [
     description:
       'Search keywords or phrases across all pages of an attached PDF, DOCX, PPTX, or XLSX document to quickly locate relevant page numbers before calling read_attachment_pages.',
     defaultRisk: 'read',
+    concurrency: 'shared',
     parameters: {
       type: 'object',
       properties: {

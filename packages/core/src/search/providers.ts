@@ -408,6 +408,7 @@ export function buildWebSearchTools(
         'When citing search results in your answer, include standard Markdown links `[Source Title](url)` so the user can verify primary sources.',
       ].join(' '),
       defaultRisk: 'read',
+      concurrency: 'shared',
       parameters: getSearchToolParameters(config),
     },
   ];
@@ -420,6 +421,7 @@ export function buildWebSearchTools(
         'Use this when the user requests content from a specific page, when search snippets are insufficient, ' +
         'or when a current claim needs verification against a primary source.',
       defaultRisk: 'read',
+      concurrency: 'shared',
       parameters: scrapeParams,
     });
   }

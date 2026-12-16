@@ -5,6 +5,7 @@ import {
   type ApprovalRule,
   type DecisionModelConfig,
   type PermissionPresetId,
+  type SandboxBackend,
   type SandboxPolicyConfig,
   type ThinkingEffort,
 } from './models.js';
@@ -323,3 +324,37 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   canvasBackground: DEFAULT_CANVAS_BACKGROUND_SETTINGS,
   skills: DEFAULT_SKILLS_SETTINGS,
 };
+
+export type BackgroundTaskStatus = 'running' | 'completed' | 'failed' | 'stopped';
+
+export interface BackgroundTaskSnapshot {
+  taskId: string;
+  conversationId: string;
+  command: string;
+  label: string;
+  cwd: string;
+  status: BackgroundTaskStatus;
+  pid?: number;
+  startedAt: string;
+  endedAt?: string;
+  durationMs: number;
+  exitCode: number | null;
+  signal: string | null;
+  sandboxed: boolean;
+  sandboxBackend: SandboxBackend;
+  totalOutputChars: number;
+  lineCount: number;
+  tailPreview: string;
+  unreadChars: number;
+}
+
+export interface BackgroundTaskOutputSnapshot {
+  taskId: string;
+  status: BackgroundTaskStatus;
+  outputText: string;
+  totalOutputChars: number;
+  lineCount: number;
+  truncated: boolean;
+  durationMs: number;
+  exitCode: number | null;
+}

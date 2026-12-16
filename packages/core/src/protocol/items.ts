@@ -91,6 +91,9 @@ export interface ToolCallItem extends BaseConversationItem {
   sandboxed?: boolean;
   sandboxBackend?: SandboxBackend;
   approvalAudit?: ToolApprovalAudit;
+  backgroundTaskId?: string;
+  parallelGroupId?: string;
+  parallelBatchSize?: number;
 }
 
 export interface ToolResultImage {

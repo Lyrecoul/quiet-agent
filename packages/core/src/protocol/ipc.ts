@@ -1,6 +1,8 @@
 import type {
   ArtifactDoc,
   AttachmentItem,
+  BackgroundTaskOutputSnapshot,
+  BackgroundTaskSnapshot,
   ContextUsageSnapshot,
   Conversation,
   ConversationTitleSource,
@@ -286,6 +288,20 @@ export interface QuietAgentBridge {
   listSessionAllowRules(conversationId: string): Promise<string[]>;
   clearSessionAllowRules(conversationId: string): Promise<void>;
   openExternalUrl(url: string): Promise<{ ok: boolean; error?: string }>;
+
+  // Managed Background Tasks
+  listBackgroundTasks?(conversationId?: string): Promise<BackgroundTaskSnapshot[]>;
+  getBackgroundTaskOutput?(
+    taskId: string,
+    tailLines?: number
+  ): Promise<BackgroundTaskOutputSnapshot | null>;
+  stopBackgroundTask?(taskId: string): Promise<{
+    ok: boolean;
+    snapshot?: BackgroundTaskSnapshot;
+    error?: string;
+  }>;
+  removeBackgroundTask?(taskId: string): Promise<boolean>;
+  onBackgroundTasksUpdated?(listener: (tasks: BackgroundTaskSnapshot[]) => void): () => void;
 
   // Agent Run Lifecycle & Streaming
   startRun(input: StartRunInput): Promise<StartRunResult>;

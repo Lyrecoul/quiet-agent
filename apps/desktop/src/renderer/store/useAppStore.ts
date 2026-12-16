@@ -26,6 +26,7 @@ import {
   type ApprovalRule,
   type ArtifactDoc,
   type AttachmentItem,
+  type BackgroundTaskSnapshot,
   type CanvasBackgroundAsset,
   type CanvasBackgroundSettings,
   type ChartSpec,
@@ -100,6 +101,7 @@ export type ActivePopover =
   | 'permission'
   | 'search'
   | 'context'
+  | 'bgTasks'
   | 'more';
 
 export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search' | 'prompts' | 'skills' | 'mcp';
@@ -457,6 +459,7 @@ interface AppState {
   generatingTitleConvIds: Record<string, boolean>;
   sandboxCapabilities: SandboxCapabilities | null;
   sessionAllowRulesByConv: Record<string, string[]>;
+  backgroundTasks: BackgroundTaskSnapshot[];
 
   // Actions
   hydrateFromDesktop: () => Promise<void>;
@@ -615,6 +618,9 @@ interface AppState {
     resolution: UserQuestionResolution
   ) => void;
   toggleTurnTrace: (convId: string, turnId: string) => void;
+  applyBackgroundTasks: (tasks: BackgroundTaskSnapshot[]) => void;
+  stopBackgroundTask: (taskId: string) => Promise<void>;
+  removeBackgroundTask: (taskId: string) => Promise<void>;
 
   openArtifact: (artifactId: string) => void;
   closeArtifact: (artifactId: string) => void;
@@ -698,6 +704,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   generatingTitleConvIds: {},
   sandboxCapabilities: null,
   sessionAllowRulesByConv: {},
+  backgroundTasks: [],
 
   hydrateFromDesktop: async () => {
     const bridge = window.quietAgent;
@@ -720,6 +727,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           skills,
           skillScanRoots,
           mcpServers,
+          backgroundTasks,
         ] = await Promise.all([
           bridge.getSettings?.(),
           bridge.listProviders?.(),
@@ -732,6 +740,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           bridge.listSkills?.(prevActiveProjectId),
           bridge.listSkillScanRoots?.(prevActiveProjectId),
           bridge.listMcpServers?.(),
+          bridge.listBackgroundTasks?.(),
         ]);
         set((s) => {
           const baseModels = remoteModels && remoteModels.length > 0 ? remoteModels : s.models;
@@ -813,6 +822,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             skills: Array.isArray(skills) ? skills : s.skills,
             skillScanRoots: Array.isArray(skillScanRoots) ? skillScanRoots : s.skillScanRoots,
             mcpServers: Array.isArray(mcpServers) ? mcpServers : s.mcpServers,
+            backgroundTasks: Array.isArray(backgroundTasks) ? backgroundTasks : s.backgroundTasks,
             modelsDevPresets:
               presetsPayload?.presets && presetsPayload.presets.length > 0
                 ? presetsPayload.presets
@@ -2844,6 +2854,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       },
     })),
 
+  applyBackgroundTasks: (backgroundTasks) => set({ backgroundTasks }),
+
+  stopBackgroundTask: async (taskId) => {
+    const res = await window.quietAgent?.stopBackgroundTask?.(taskId);
+    if (res && !res.ok && res.error) {
+      get().showToast(res.error);
+    }
+  },
+
+  removeBackgroundTask: async (taskId) => {
+    const removed = await window.quietAgent?.removeBackgroundTask?.(taskId);
+    if (removed) {
+      set((s) => ({
+        backgroundTasks: s.backgroundTasks.filter((t) => t.taskId !== taskId),
+      }));
+    }
+  },
+
   openArtifact: (artifactId) =>
     set((s) => {
       if (!s.artifacts[artifactId]) return s;
@@ -3241,106 +3269,143 @@ export const useAppStore = create<AppState>((set, get) => ({
                 ? '正在生成交互微件…'
                 : ev.toolName === 'run_command'
                   ? '正在运行命令…'
-                  : ev.toolName === 'read_file'
-                    ? '正在读取文件…'
-                    : ev.toolName === 'edit_file'
-                      ? '正在编辑文件…'
-                      : ev.toolName === 'write_file'
-                        ? '正在写入文件…'
-                        : ev.toolName === 'list_dir'
-                          ? '正在查看目录…'
-                          : ev.toolName === 'grep_search'
-                            ? '正在检索工作区…'
-                            : ev.toolName === 'search_web'
-                              ? '正在联网搜索…'
-                              : ev.toolName === 'scrape_web'
-                                ? '正在抓取网页…'
-                                : ev.toolName === 'read_attachment_pages'
-                                  ? '正在阅读文档页面…'
-                                  : ev.toolName === 'search_attachment_document'
-                                    ? '正在检索文档内容…'
-                                    : ev.summaryLabel;
-        patchTurn((t) => ({
-          ...t,
-          traceRunning: true,
-          traceOpen: true,
-          traceSummary: runningHeadline,
-          traceSteps: [
+                  : ev.toolName === 'list_background_tasks'
+                    ? '正在查看后台任务列表…'
+                    : ev.toolName === 'check_background_task'
+                      ? '正在查看后台任务输出…'
+                      : ev.toolName === 'stop_background_task'
+                        ? '正在停止后台任务…'
+                        : ev.toolName === 'read_file'
+                          ? '正在读取文件…'
+                          : ev.toolName === 'edit_file'
+                            ? '正在编辑文件…'
+                            : ev.toolName === 'write_file'
+                              ? '正在写入文件…'
+                              : ev.toolName === 'list_dir'
+                                ? '正在查看目录…'
+                                : ev.toolName === 'grep_search'
+                                  ? '正在检索工作区…'
+                                  : ev.toolName === 'search_web'
+                                    ? '正在联网搜索…'
+                                    : ev.toolName === 'scrape_web'
+                                      ? '正在抓取网页…'
+                                      : ev.toolName === 'read_attachment_pages'
+                                        ? '正在阅读文档页面…'
+                                        : ev.toolName === 'search_attachment_document'
+                                          ? '正在检索文档内容…'
+                                          : ev.summaryLabel;
+        patchTurn((t) => {
+          const nextSteps = [
             ...(t.traceSteps ?? []),
             {
               id: ev.callId,
-              kind: 'tool',
+              kind: 'tool' as const,
               toolName: ev.toolName,
               label: ev.summaryLabel,
               fullCommand: ev.fullCommand,
-              status: 'running',
+              status: 'running' as const,
               sandboxed: ev.sandboxed,
               sandboxBackend: ev.sandboxBackend,
+              parallelGroupId: ev.parallelGroupId,
+              parallelBatchSize: ev.parallelBatchSize,
+              backgroundTaskId: ev.backgroundTaskId,
             },
-          ],
-        }));
+          ];
+          const activeToolCount = nextSteps.filter(
+            (st) => st.kind === 'tool' && st.status === 'running'
+          ).length;
+          return {
+            ...t,
+            traceRunning: true,
+            traceOpen: true,
+            traceSummary:
+              activeToolCount >= 2 ? `正在并行执行 ${activeToolCount} 个工具…` : runningHeadline,
+            traceSteps: nextSteps,
+          };
+        });
         break;
       }
       case 'tool_call.completed':
-        patchTurn((t) => ({
-          ...t,
-          traceSteps: (t.traceSteps ?? []).map((st) =>
+        patchTurn((t) => {
+          const nextSteps = (t.traceSteps ?? []).map((st) =>
             st.id === ev.callId
               ? {
                   ...st,
-                  kind: 'tool',
+                  kind: 'tool' as const,
                   label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '已执行 '),
-                  status: 'done',
+                  status: 'done' as const,
                   detail: ev.outputPreview,
                   durationMs: ev.durationMs,
                   durationLabel: formatCompactDuration(ev.durationMs),
                   sandboxed: ev.sandboxed ?? st.sandboxed,
                   sandboxBackend: ev.sandboxBackend ?? st.sandboxBackend,
+                  parallelGroupId: ev.parallelGroupId ?? st.parallelGroupId,
+                  parallelBatchSize: ev.parallelBatchSize ?? st.parallelBatchSize,
+                  backgroundTaskId: ev.backgroundTaskId ?? st.backgroundTaskId,
                   filePills: ev.artifactId
                     ? [{ label: get().artifacts[ev.artifactId]?.title ?? ev.artifactId, artifactId: ev.artifactId }]
                     : st.filePills,
                 }
               : st
-          ),
-        }));
+          );
+          const remainingRunning = nextSteps.filter(
+            (st) => st.kind === 'tool' && st.status === 'running'
+          );
+          return {
+            ...t,
+            traceSteps: nextSteps,
+            traceSummary:
+              t.traceRunning && remainingRunning.length >= 2
+                ? `正在并行执行 ${remainingRunning.length} 个工具…`
+                : t.traceRunning && remainingRunning.length === 1
+                  ? remainingRunning[0]!.label
+                  : t.traceSummary,
+          };
+        });
         break;
       case 'tool_call.failed':
         patchTurn((t) => {
           const steps = t.traceSteps ? [...t.traceSteps] : [];
           const hasStep = steps.some((st) => st.id === ev.callId);
           const dur = formatCompactDuration(ev.durationMs);
-          if (hasStep) {
-            return {
-              ...t,
-              traceSteps: steps.map((st) =>
+          const nextSteps = hasStep
+            ? steps.map((st) =>
                 st.id === ev.callId
                   ? {
                       ...st,
-                      kind: 'tool',
+                      kind: 'tool' as const,
                       label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '执行失败 '),
-                      status: 'error',
+                      status: 'error' as const,
                       detail: ev.errorMessage,
                       durationMs: ev.durationMs ?? st.durationMs,
                       durationLabel: dur ?? st.durationLabel,
                     }
                   : st
-              ),
-            };
-          }
+              )
+            : [
+                ...steps,
+                {
+                  id: ev.callId,
+                  kind: 'tool' as const,
+                  label: ev.summaryLabel ?? '工具调用未执行',
+                  status: 'error' as const,
+                  detail: ev.errorMessage,
+                  durationMs: ev.durationMs,
+                  durationLabel: dur,
+                },
+              ];
+          const remainingRunning = nextSteps.filter(
+            (st) => st.kind === 'tool' && st.status === 'running'
+          );
           return {
             ...t,
-            traceSteps: [
-              ...steps,
-              {
-                id: ev.callId,
-                kind: 'tool',
-                label: ev.summaryLabel ?? '工具调用未执行',
-                status: 'error',
-                detail: ev.errorMessage,
-                durationMs: ev.durationMs,
-                durationLabel: dur,
-              },
-            ],
+            traceSteps: nextSteps,
+            traceSummary:
+              t.traceRunning && remainingRunning.length >= 2
+                ? `正在并行执行 ${remainingRunning.length} 个工具…`
+                : t.traceRunning && remainingRunning.length === 1
+                  ? remainingRunning[0]!.label
+                  : t.traceSummary,
           };
         });
         break;

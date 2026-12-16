@@ -17,6 +17,8 @@ import type { ArtifactDoc } from '../protocol/domain.js';
 import type { ToolResultImage } from '../protocol/items.js';
 import { normalizeChartSpec, normalizeWidgetSpec } from '../interactive/normalize.js';
 import type { SandboxBackend, SandboxCapabilities, SandboxPolicyConfig } from '../protocol/models.js';
+import type { BackgroundTaskManager } from '../runtime/background-tasks.js';
+import { killProcessTree } from '../runtime/process-tree.js';
 import {
   buildCommandSpawnSpec,
   isLikelySandboxRestrictionError,
@@ -64,6 +66,7 @@ export interface ToolExecutionContext {
   sandboxPolicy?: SandboxPolicyConfig;
   sandboxCapabilities?: SandboxCapabilities;
   bypassSandbox?: boolean;
+  backgroundTasks?: BackgroundTaskManager;
   webSearch?: WebSearchExecutionContext;
   documents?: DocumentExecutionContext;
   skills?: SkillExecutionContext;
@@ -78,6 +81,7 @@ export interface ToolExecutionOutput {
   images?: ToolResultImage[];
   sandboxed?: boolean;
   sandboxBackend?: SandboxBackend;
+  backgroundTaskId?: string;
 }
 
 const IGNORED_DIRS = new Set([
@@ -334,43 +338,12 @@ function runShellCommand(
     const stdoutDecoder = new StringDecoder('utf-8');
     const stderrDecoder = new StringDecoder('utf-8');
 
-    const killTree = (sig: NodeJS.Signals) => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      try {
-        if (isPosix && child.pid) {
-          process.kill(-child.pid, sig);
-          return;
-        }
-        if (!isPosix && child.pid) {
-          const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-            windowsHide: true,
-            stdio: 'ignore',
-          });
-          killer.on('error', () => {
-            try {
-              child.kill(sig);
-            } catch {
-              // Ignore already-exited child
-            }
-          });
-          return;
-        }
-      } catch {
-        // Fallback to direct child signal
-      }
-      try {
-        child.kill(sig);
-      } catch {
-        // Ignore already-exited child
-      }
-    };
-
     const scheduleForceKill = (delayMs = 2_000) => {
       if (killEscalationTimer) return;
       killEscalationTimer = setTimeout(() => {
         killEscalationTimer = null;
         if (child.exitCode === null && child.signalCode === null) {
-          killTree('SIGKILL');
+          killProcessTree(child, 'SIGKILL');
         }
       }, delayMs);
       killEscalationTimer.unref?.();
@@ -391,20 +364,20 @@ function runShellCommand(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killTree('SIGTERM');
+      killProcessTree(child, 'SIGTERM');
       scheduleForceKill(2_000);
     }, timeoutMs);
 
     const onAbort = () => {
       aborted = true;
-      killTree('SIGTERM');
+      killProcessTree(child, 'SIGTERM');
       scheduleForceKill(500);
       if (!abortSettleTimer) {
         abortSettleTimer = setTimeout(() => {
           abortSettleTimer = null;
           if (settled) return;
           settled = true;
-          killTree('SIGKILL');
+          killProcessTree(child, 'SIGKILL');
           try {
             child.stdout?.destroy();
             child.stderr?.destroy();
@@ -714,6 +687,130 @@ export class LocalWorkspaceToolExecutor {
       };
     }
 
+    if (
+      toolName === 'list_background_tasks' ||
+      toolName === 'check_background_task' ||
+      toolName === 'stop_background_task'
+    ) {
+      if (!ctx.backgroundTasks) {
+        return {
+          isError: true,
+          summaryLabel: '后台任务服务不可用',
+          outputText: '当前运行环境未挂载后台任务管理器。',
+        };
+      }
+
+      if (toolName === 'list_background_tasks') {
+        const includeCompleted = args.includeCompleted !== false;
+        const tasks = ctx.backgroundTasks.listTasks(ctx.conversationId, includeCompleted);
+        if (tasks.length === 0) {
+          return {
+            isError: false,
+            summaryLabel: '后台任务列表（0 项）',
+            outputText: includeCompleted
+              ? '当前会话暂无后台任务。'
+              : '当前会话暂无运行中的后台任务。',
+          };
+        }
+        const lines = tasks.map((t) => {
+          const dur =
+            t.durationMs < 1000
+              ? `${t.durationMs}ms`
+              : `${(t.durationMs / 1000).toFixed(1)}s`;
+          const exitPart = t.exitCode !== null ? ` · exit=${t.exitCode}` : '';
+          const unreadPart = t.unreadChars > 0 ? ` · unread=${t.unreadChars} chars` : '';
+          const tailPart = t.tailPreview ? `\n  tail: ${t.tailPreview}` : '';
+          return `- [${t.taskId}] ${t.status}${exitPart} · ${dur} · "${t.label}" (lines=${t.lineCount}${unreadPart})\n  cmd: ${t.command}${tailPart}`;
+        });
+        return {
+          isError: false,
+          summaryLabel: `后台任务列表（${tasks.length} 项）`,
+          outputText: lines.join('\n'),
+        };
+      }
+
+      if (toolName === 'check_background_task') {
+        const taskId = String(args.taskId ?? '').trim();
+        if (!taskId) {
+          return {
+            isError: true,
+            summaryLabel: '缺少 taskId',
+            outputText: '请提供要查询的后台任务 ID（taskId）。',
+          };
+        }
+        const res = await ctx.backgroundTasks.checkTask({
+          conversationId: ctx.conversationId,
+          taskId,
+          waitSeconds: typeof args.waitSeconds === 'number' ? args.waitSeconds : undefined,
+          waitForPattern: typeof args.waitForPattern === 'string' ? args.waitForPattern : undefined,
+          onlyNew: args.onlyNew === true,
+          tailLines: typeof args.tailLines === 'number' ? args.tailLines : undefined,
+          filter: typeof args.filter === 'string' ? args.filter : undefined,
+          signal: ctx.signal,
+        });
+        if (!res.ok) {
+          return {
+            isError: true,
+            summaryLabel: `查看后台任务 ${taskId} 失败`,
+            outputText: res.error,
+          };
+        }
+        const snap = res.snapshot;
+        const dur =
+          snap.durationMs < 1000
+            ? `${snap.durationMs}ms`
+            : `${(snap.durationMs / 1000).toFixed(1)}s`;
+        const exitPart = snap.exitCode !== null ? ` · exit=${snap.exitCode}` : '';
+        const newPart = res.newChars > 0 ? ` (+${res.newChars} new chars)` : '';
+        const waitPart = res.waitedMs >= 50 ? ` · waited ${(res.waitedMs / 1000).toFixed(1)}s` : '';
+        const patternPart = res.matchedPattern ? ' · matched pattern' : '';
+        const evictedPart =
+          res.evictedChars > 0
+            ? `\n[注意：有 ${res.evictedChars} 字符的更早输出因超过环形缓冲区上限已被覆盖]`
+            : '';
+        const header = `[${snap.taskId}] ${snap.status}${exitPart} · ${dur} · lines=${snap.lineCount}${newPart}${waitPart}${patternPart}\ncmd: ${snap.command}`;
+        const body = res.outputText.trim()
+          ? res.outputText
+          : res.newChars === 0 && args.onlyNew === true
+            ? '(暂无新增输出)'
+            : '(暂无输出)';
+        return {
+          isError: snap.status === 'failed',
+          summaryLabel: `查看后台 ${snap.taskId}（${snap.status}）`,
+          outputText: `${header}${evictedPart}\n\n${body}${res.sandboxHint ?? ''}`,
+          sandboxed: snap.sandboxed,
+          sandboxBackend: snap.sandboxBackend,
+          backgroundTaskId: snap.taskId,
+        };
+      }
+
+      // stop_background_task
+      const taskId = String(args.taskId ?? '').trim();
+      if (!taskId) {
+        return {
+          isError: true,
+          summaryLabel: '缺少 taskId',
+          outputText: '请提供要停止的后台任务 ID（taskId）。',
+        };
+      }
+      const stopRes = await ctx.backgroundTasks.stopTask(ctx.conversationId, taskId);
+      if (!stopRes.ok) {
+        return {
+          isError: true,
+          summaryLabel: `停止后台任务 ${taskId} 失败`,
+          outputText: stopRes.error,
+        };
+      }
+      const snap = stopRes.snapshot;
+      const tailSection = stopRes.tailOutput.trim() ? `\n\n[tail output]\n${stopRes.tailOutput}` : '';
+      return {
+        isError: false,
+        summaryLabel: `停止后台任务 ${snap.taskId}`,
+        outputText: `[${snap.taskId}] status=${snap.status}${stopRes.wasRunning ? '（已终止运行）' : '（此前已结束）'}${tailSection}`,
+        backgroundTaskId: snap.taskId,
+      };
+    }
+
     if (!ctx.workspaceRoot) {
       return {
         isError: true,
@@ -908,7 +1005,68 @@ export class LocalWorkspaceToolExecutor {
           if (!command) {
             return { isError: true, summaryLabel: '命令为空', outputText: 'command 不能为空' };
           }
-          const timeoutMs = DEFAULT_CMD_TIMEOUT_MS;
+
+          if (args.background === true) {
+            if (!ctx.backgroundTasks) {
+              return {
+                isError: true,
+                summaryLabel: '后台任务服务不可用',
+                outputText: '当前运行环境未挂载后台任务管理器，无法以 background: true 运行命令。',
+              };
+            }
+            const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : undefined;
+            const waitSeconds =
+              typeof args.waitSeconds === 'number' && Number.isFinite(args.waitSeconds)
+                ? args.waitSeconds
+                : undefined;
+            const started = await ctx.backgroundTasks.startTask({
+              conversationId: ctx.conversationId,
+              command,
+              label,
+              workspaceRoot: ctx.workspaceRoot,
+              waitSeconds,
+              sandboxPolicy: ctx.sandboxPolicy,
+              sandboxCapabilities: ctx.sandboxCapabilities,
+              bypassSandbox: ctx.bypassSandbox,
+              signal: ctx.signal,
+            });
+            if (!started.ok) {
+              return {
+                isError: true,
+                summaryLabel: '启动后台任务失败',
+                outputText: started.error,
+              };
+            }
+            const snap = started.snapshot;
+            const labelOrCmd = label || (command.length > 48 ? `${command.slice(0, 48)}…` : command);
+            const summaryLabel =
+              snap.status === 'running'
+                ? `后台运行 ${labelOrCmd}`
+                : snap.status === 'completed'
+                  ? `后台任务已完成 ${labelOrCmd}`
+                  : `后台任务失败 ${labelOrCmd}`;
+            const outputSection = started.initialOutput.trim()
+              ? `\n\n[initial output]\n${started.initialOutput.trim()}`
+              : '\n\n[initial output]\n(暂无输出)';
+            const guidance =
+              snap.status === 'running'
+                ? `\n\n提示：可使用 check_background_task(taskId="${snap.taskId}", waitSeconds=..., onlyNew=true) 定期查看输出进度，或使用 stop_background_task(taskId="${snap.taskId}") 停止任务。`
+                : '';
+            return {
+              isError: snap.status === 'failed',
+              summaryLabel,
+              outputText: `[${snap.taskId}] status=${snap.status}${snap.exitCode !== null ? ` · exit=${snap.exitCode}` : ''} · label="${snap.label}"\ncmd: ${snap.command}${outputSection}${guidance}`,
+              sandboxed: snap.sandboxed,
+              sandboxBackend: snap.sandboxBackend,
+              backgroundTaskId: snap.taskId,
+            };
+          }
+
+          const rawTimeoutSec =
+            typeof args.timeoutSeconds === 'number' && Number.isFinite(args.timeoutSeconds)
+              ? Math.max(5, Math.min(300, args.timeoutSeconds))
+              : DEFAULT_CMD_TIMEOUT_MS / 1000;
+          const timeoutMs = Math.round(rawTimeoutSec * 1000);
           const res = await runShellCommand(command, ctx.workspaceRoot, ctx.signal, {
             timeoutMs,
             sandboxPolicy: ctx.sandboxPolicy,
@@ -919,7 +1077,9 @@ export class LocalWorkspaceToolExecutor {
           const parts = [
             res.stdout.trim() ? `[stdout]\n${res.stdout.trim()}` : '',
             res.stderr.trim() ? `[stderr]\n${res.stderr.trim()}` : '',
-            res.timedOut ? `[timed out after ${Math.round(timeoutMs / 1000)}s]` : '',
+            res.timedOut
+              ? `[timed out after ${Math.round(timeoutMs / 1000)}s — 如需长时间运行并持续查看输出，可改用 run_command(background: true)]`
+              : '',
           ].filter(Boolean);
 
           const rawCombined = parts.join('\n\n');

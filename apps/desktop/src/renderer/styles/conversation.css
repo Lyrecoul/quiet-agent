@@ -703,6 +703,19 @@ body.sticky-prompt-mode .user-bubble-actions {
   opacity: 0.78;
   flex-shrink: 0;
 }
+.trace-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .trace-exit-note {
   font-size: 11.5px;
   color: var(--status-danger);

@@ -150,6 +150,9 @@ export type RunEvent =
       fullCommand?: string;
       sandboxed?: boolean;
       sandboxBackend?: SandboxBackend;
+      parallelGroupId?: string;
+      parallelBatchSize?: number;
+      backgroundTaskId?: string;
     }
   | {
       type: 'tool_call.completed';
@@ -162,6 +165,9 @@ export type RunEvent =
       artifactId?: string;
       sandboxed?: boolean;
       sandboxBackend?: SandboxBackend;
+      parallelGroupId?: string;
+      parallelBatchSize?: number;
+      backgroundTaskId?: string;
     }
   | {
       type: 'tool_call.failed';
