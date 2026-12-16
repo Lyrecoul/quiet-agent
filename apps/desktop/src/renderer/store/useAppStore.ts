@@ -16,6 +16,7 @@ import {
   isSearchProviderReady,
   MVP_WORKSPACE_TOOLS,
   normalizeCanvasBackgroundSettings,
+  normalizeSkillsSettings,
   normalizeSystemPromptSettings,
   shouldAutoGenerateTitle,
   type AgentMode,
@@ -60,6 +61,8 @@ import {
   type SkillInstallResult,
   type SkillRecord,
   type SkillRemoveResult,
+  type SkillScanRootInfo,
+  type SkillsSettings,
   type SkillUpdateAllResult,
   type SkillUpdateResult,
   type SkillUserState,
@@ -397,6 +400,7 @@ interface AppState {
   providers: ProviderConfig[];
   searchProviders: SearchProviderConfig[];
   skills: SkillRecord[];
+  skillScanRoots: SkillScanRootInfo[];
   mcpServers: McpServerSnapshot[];
   modelsDevPresets: ModelsDevProviderPreset[];
   modelsDevFetchedAt: string | null;
@@ -546,6 +550,7 @@ interface AppState {
   testSearchProvider: (providerId: string, query?: string) => Promise<SearchTestResult>;
 
   refreshSkills: (projectId?: string) => Promise<SkillRecord[]>;
+  updateSkillsSettings: (patch: Partial<SkillsSettings>) => Promise<void>;
   installSkill: (input: InstallSkillInput) => Promise<SkillInstallResult>;
   updateSkill: (skillId: string) => Promise<SkillUpdateResult>;
   updateAllSkills: () => Promise<SkillUpdateAllResult>;
@@ -553,6 +558,7 @@ interface AppState {
   saveSkillMarkdown: (skillId: string, rawMarkdown: string) => Promise<SkillInstallResult>;
   removeSkill: (skillId: string) => Promise<SkillRemoveResult>;
   pickSkillSource: (mode: 'directory' | 'file') => Promise<string | null>;
+  openSkillPath: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
   insertSkillIntoComposer: (slug: string) => void;
 
   refreshMcpServers: () => Promise<McpServerSnapshot[]>;
@@ -625,6 +631,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   providers: INITIAL_PROVIDERS,
   searchProviders: DEFAULT_BUILTIN_SEARCH_PROVIDERS,
   skills: [],
+  skillScanRoots: [],
   mcpServers: [],
   modelsDevPresets: CURATED_PROVIDER_PRESETS,
   modelsDevFetchedAt: null,
@@ -669,6 +676,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     hydrateInFlight = (async () => {
       try {
+        const prevActiveProjectId = get().activeProjectId;
         const [
           settings,
           providers,
@@ -679,6 +687,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           conversations,
           sandboxCaps,
           skills,
+          skillScanRoots,
           mcpServers,
         ] = await Promise.all([
           bridge.getSettings?.(),
@@ -689,7 +698,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           bridge.listProjects?.(),
           bridge.listConversations?.(),
           bridge.getSandboxCapabilities?.(),
-          bridge.listSkills?.(get().activeProjectId),
+          bridge.listSkills?.(prevActiveProjectId),
+          bridge.listSkillScanRoots?.(prevActiveProjectId),
           bridge.listMcpServers?.(),
         ]);
         set((s) => {
@@ -732,6 +742,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 },
                 systemPrompts: normalizeSystemPromptSettings(settings.systemPrompts),
                 canvasBackground: normalizeCanvasBackgroundSettings(settings.canvasBackground),
+                skills: normalizeSkillsSettings(settings.skills),
                 activeModelId: validModel,
                 activeThinkingEffort:
                   settings.activeThinkingEffort !== undefined
@@ -769,6 +780,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             searchProviders:
               searchProviders && searchProviders.length > 0 ? searchProviders : s.searchProviders,
             skills: Array.isArray(skills) ? skills : s.skills,
+            skillScanRoots: Array.isArray(skillScanRoots) ? skillScanRoots : s.skillScanRoots,
             mcpServers: Array.isArray(mcpServers) ? mcpServers : s.mcpServers,
             modelsDevPresets:
               presetsPayload?.presets && presetsPayload.presets.length > 0
@@ -780,6 +792,10 @@ export const useAppStore = create<AppState>((set, get) => ({
             conversations: nextConvs,
           };
         });
+
+        if (get().activeProjectId !== prevActiveProjectId) {
+          void get().refreshSkills(get().activeProjectId);
+        }
 
         // Load managed paper wallpaper asset asynchronously if configured
         const bgCfg = get().settings.canvasBackground;
@@ -2355,9 +2371,35 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!window.quietAgent?.listSkills) {
       return get().skills;
     }
-    const list = await window.quietAgent.listSkills(targetProj);
-    set({ skills: list });
+    const [list, roots] = await Promise.all([
+      window.quietAgent.listSkills(targetProj),
+      window.quietAgent.listSkillScanRoots?.(targetProj),
+    ]);
+    set((s) => ({
+      skills: list,
+      skillScanRoots: Array.isArray(roots) ? roots : s.skillScanRoots,
+    }));
     return list;
+  },
+
+  updateSkillsSettings: async (patch) => {
+    const current = normalizeSkillsSettings(get().settings.skills);
+    const next = normalizeSkillsSettings({
+      ...current,
+      ...patch,
+      customScanDirs:
+        patch.customScanDirs !== undefined ? patch.customScanDirs : current.customScanDirs,
+    });
+    set((s) => ({
+      settings: {
+        ...s.settings,
+        skills: next,
+      },
+    }));
+    if (window.quietAgent?.updateSettings) {
+      await window.quietAgent.updateSettings({ skills: next });
+      await get().refreshSkills();
+    }
   },
 
   installSkill: async (input) => {
@@ -2439,6 +2481,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   pickSkillSource: async (mode) => {
     if (!window.quietAgent?.pickSkillSource) return null;
     return window.quietAgent.pickSkillSource(mode);
+  },
+
+  openSkillPath: async (targetPath) => {
+    if (!window.quietAgent?.openSkillPath) {
+      return { ok: false, error: '请在桌面端环境中打开目录' };
+    }
+    return window.quietAgent.openSkillPath(targetPath);
   },
 
   insertSkillIntoComposer: (slug) => {

@@ -3,8 +3,10 @@ import {
   BookOpen,
   Check,
   Download,
+  ExternalLink,
   FileCode2,
   FolderOpen,
+  FolderSearch,
   Globe,
   Play,
   Plus,
@@ -16,6 +18,7 @@ import {
 import {
   CURATED_SKILL_TEMPLATES,
   estimateTextTokens,
+  normalizeSkillsSettings,
   sanitizeSkillSlug,
   type SkillActivationMode,
   type SkillRecord,
@@ -26,6 +29,7 @@ import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { GlisseSegmented } from './GlisseSegmented';
 
 type InstallTabMode = 'templates' | 'url' | 'local' | 'manual';
+type SkillsViewMode = 'detail' | 'install' | 'sources';
 
 const SOURCE_LABELS: Record<SkillSourceType, string> = {
   builtin: '内置模板',
@@ -33,6 +37,7 @@ const SOURCE_LABELS: Record<SkillSourceType, string> = {
   url: '远程链接',
   local: '本地导入',
   manual: '手动创建',
+  user: '全局共享',
   workspace: '工作区发现',
 };
 
@@ -45,7 +50,10 @@ function formatShortDate(iso?: string): string {
 
 export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
   const skills = useAppStore((s) => s.skills);
+  const skillScanRoots = useAppStore((s) => s.skillScanRoots);
+  const skillsSettings = normalizeSkillsSettings(useAppStore((s) => s.settings.skills));
   const refreshSkills = useAppStore((s) => s.refreshSkills);
+  const updateSkillsSettings = useAppStore((s) => s.updateSkillsSettings);
   const installSkill = useAppStore((s) => s.installSkill);
   const updateSkill = useAppStore((s) => s.updateSkill);
   const updateAllSkills = useAppStore((s) => s.updateAllSkills);
@@ -53,12 +61,14 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
   const saveSkillMarkdown = useAppStore((s) => s.saveSkillMarkdown);
   const removeSkill = useAppStore((s) => s.removeSkill);
   const pickSkillSource = useAppStore((s) => s.pickSkillSource);
+  const openSkillPath = useAppStore((s) => s.openSkillPath);
   const insertSkillIntoComposer = useAppStore((s) => s.insertSkillIntoComposer);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [filterText, setFilterText] = useState('');
-  const [installingView, setInstallingView] = useState(false);
+  const [viewMode, setViewMode] = useState<SkillsViewMode>('detail');
   const [installMode, setInstallMode] = useState<InstallTabMode>('templates');
+  const [customDirDraft, setCustomDirDraft] = useState('');
 
   // Install drafts
   const [urlDraft, setUrlDraft] = useState('');
@@ -95,7 +105,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
   });
   useSmoothWheelScroll(detailScrollRef, {
     isSidebarFade: true,
-    rebindKey: `skills-detail-${settingsOpen}-${installingView}-${installMode}-${selectedId}`,
+    rebindKey: `skills-detail-${settingsOpen}-${viewMode}-${installMode}-${selectedId}-${skillScanRoots.length}`,
   });
 
   const filteredSkills = useMemo(() => {
@@ -163,7 +173,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
       flashNotice(res.ok, res.message);
       if (res.ok && res.skill) {
         setSelectedId(res.skill.id);
-        setInstallingView(false);
+        setViewMode('detail');
       }
     } finally {
       setBusyAction(null);
@@ -185,7 +195,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
         setUrlDraft('');
         setUrlSlugDraft('');
         setSelectedId(res.skill.id);
-        setInstallingView(false);
+        setViewMode('detail');
       }
     } finally {
       setBusyAction(null);
@@ -207,7 +217,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
         setLocalPathDraft('');
         setLocalSlugDraft('');
         setSelectedId(res.skill.id);
-        setInstallingView(false);
+        setViewMode('detail');
       }
     } finally {
       setBusyAction(null);
@@ -240,7 +250,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
         setManualTags('');
         setManualBody('');
         setSelectedId(res.skill.id);
-        setInstallingView(false);
+        setViewMode('detail');
       }
     } finally {
       setBusyAction(null);
@@ -305,6 +315,45 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
     }
   };
 
+  const handleRescanSkills = async () => {
+    if (busyAction) return;
+    setBusyAction('rescan');
+    setNotice(null);
+    try {
+      const latest = await refreshSkills();
+      flashNotice(true, `已重新扫描技能目录，当前共发现 ${latest.length} 个 Skill`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAddCustomScanDir = async () => {
+    const clean = customDirDraft.trim();
+    if (!clean || busyAction) return;
+    if (skillsSettings.customScanDirs.some((d) => d.path === clean)) {
+      flashNotice(false, '该目录已在扫描列表中');
+      return;
+    }
+    setBusyAction('add-dir');
+    setNotice(null);
+    try {
+      await updateSkillsSettings({
+        customScanDirs: [...skillsSettings.customScanDirs, { path: clean, enabled: true }],
+      });
+      setCustomDirDraft('');
+      flashNotice(true, `已添加扫描目录：${clean}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleOpenDirectory = async (targetPath: string) => {
+    const res = await openSkillPath(targetPath);
+    if (!res.ok && res.error) {
+      flashNotice(false, res.error);
+    }
+  };
+
   const canUpdateSelected = Boolean(
     activeSkill &&
       activeSkill.scope === 'managed' &&
@@ -313,17 +362,37 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
         activeSkill.sourceType === 'local' ||
         activeSkill.sourceType === 'builtin')
   );
+  const hasUpdatableSkills = useMemo(
+    () => skills.some((s) => s.scope === 'managed' && s.sourceType !== 'manual'),
+    [skills]
+  );
   const markdownDirty = Boolean(activeSkill && markdownDraft !== activeSkill.rawMarkdown);
 
   return (
     <div className="pm-layout">
-      {/* Left Column: Installed & Workspace-Discovered Skills */}
+      {/* Left Column: Installed & Auto-Discovered Skills */}
       <div className="pm-list-col">
         <div className="pm-list-head">
           <span>已安装 Skills</span>
-          <span className="mono">
-            {enabledCount}/{skills.length} 启用
-          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span className="mono">
+              {enabledCount}/{skills.length} 启用
+            </span>
+            <button
+              type="button"
+              className="btn-ghost"
+              title="重新扫描 ~/.agents/skills 与工作区技能目录"
+              disabled={busyAction !== null}
+              style={{ width: 22, height: 22, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+              onClick={() => void handleRescanSkills()}
+            >
+              <RefreshCw
+                size={11.5}
+                strokeWidth={1.7}
+                className={busyAction === 'rescan' ? 'ctx-ico-spin' : undefined}
+              />
+            </button>
+          </div>
         </div>
 
         <div className="search-list-filter">
@@ -347,14 +416,14 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
               </div>
             ) : (
               filteredSkills.map((sk) => {
-                const selected = !installingView && activeSkill?.id === sk.id;
+                const selected = viewMode === 'detail' && activeSkill?.id === sk.id;
                 return (
                   <button
                     key={sk.id}
                     type="button"
                     className={`pm-provider-item${selected ? ' active' : ''}`}
                     onClick={() => {
-                      setInstallingView(false);
+                      setViewMode('detail');
                       setSelectedId(sk.id);
                       if (detailScrollRef.current) detailScrollRef.current.scrollTop = 0;
                     }}
@@ -366,7 +435,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div className="pm-provider-name truncate">{sk.name}</div>
                         <div className="pm-provider-sub truncate">
-                          /{sk.slug} · {sk.activationMode === 'always' ? '始终' : SOURCE_LABELS[sk.sourceType]}
+                          /{sk.slug} · {sk.activationMode === 'always' ? '始终' : sk.sourceLabel ?? SOURCE_LABELS[sk.sourceType]}
                         </div>
                       </div>
                     </div>
@@ -385,29 +454,43 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
             type="button"
             className="btn-subtle pm-add-btn"
             onClick={() => {
-              setInstallingView(true);
+              setViewMode('install');
               setNotice(null);
             }}
           >
             <Plus size={13.5} strokeWidth={1.8} />
             <span>安装 / 新建 Skill</span>
           </button>
-          {skills.length > 0 && (
+          <div className="skill-footer-row">
             <button
               type="button"
-              className="btn-ghost pm-add-btn"
-              disabled={busyAction !== null}
-              style={{ fontSize: 12 }}
-              onClick={() => void handleUpdateAll()}
+              className={`btn-ghost pm-add-btn${viewMode === 'sources' ? ' active' : ''}`}
+              style={{ fontSize: 12, flex: 1 }}
+              onClick={() => {
+                setViewMode(viewMode === 'sources' && activeSkill ? 'detail' : 'sources');
+                setNotice(null);
+              }}
             >
-              <RefreshCw
-                size={12}
-                strokeWidth={1.6}
-                className={busyAction === 'upd-all' ? 'ctx-ico-spin' : undefined}
-              />
-              <span>{busyAction === 'upd-all' ? '检查更新中…' : '检查全部更新'}</span>
+              <FolderSearch size={12.5} strokeWidth={1.6} />
+              <span>扫描目录</span>
             </button>
-          )}
+            {hasUpdatableSkills && (
+              <button
+                type="button"
+                className="btn-ghost pm-add-btn"
+                disabled={busyAction !== null}
+                style={{ fontSize: 12, flex: 1 }}
+                onClick={() => void handleUpdateAll()}
+              >
+                <RefreshCw
+                  size={12}
+                  strokeWidth={1.6}
+                  className={busyAction === 'upd-all' ? 'ctx-ico-spin' : undefined}
+                />
+                <span>{busyAction === 'upd-all' ? '检查中…' : '检查更新'}</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -427,7 +510,218 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
             </div>
           </div>
 
-        {installingView || !activeSkill ? (
+        {viewMode === 'sources' ? (
+          <>
+            <div className="pm-detail-header">
+              <div className="pm-detail-title">
+                <span className="ext-detail-icon">
+                  <FolderSearch size={15} strokeWidth={1.5} />
+                </span>
+                <div style={{ minWidth: 0 }}>
+                  <h4>技能自动发现目录</h4>
+                  <span className="ext-detail-sub">
+                    实时扫描共享 Skill 目录（支持符号链接目录），无需逐个复制导入；同名时优先级为「工作区 &gt; 应用托管 &gt; 全局共享」。
+                  </span>
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  disabled={busyAction !== null}
+                  style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  onClick={() => void handleRescanSkills()}
+                >
+                  <RefreshCw
+                    size={12}
+                    strokeWidth={1.6}
+                    className={busyAction === 'rescan' ? 'ctx-ico-spin' : undefined}
+                  />
+                  <span>立即刷新</span>
+                </button>
+                {activeSkill && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ fontSize: 12 }}
+                    onClick={() => setViewMode('detail')}
+                  >
+                    返回列表
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <section className="pm-section">
+              <div className="setting-row" style={{ borderTop: 'none', padding: '2px 0 8px' }}>
+                <div>
+                  <div className="setting-row-title">
+                    自动发现全局共享目录（<code className="mono">~/.agents/skills</code>）
+                  </div>
+                  <div className="setting-row-desc">
+                    直接读取标准跨 Agent 技能目录，其他 Agent 更新或安装的技能会实时生效
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={skillsSettings.discoverUserGlobalDirs}
+                  className={`quiet-switch${skillsSettings.discoverUserGlobalDirs ? ' on' : ''}`}
+                  onClick={() =>
+                    void updateSkillsSettings({
+                      discoverUserGlobalDirs: !skillsSettings.discoverUserGlobalDirs,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="setting-row" style={{ padding: '8px 0 2px' }}>
+                <div>
+                  <div className="setting-row-title">
+                    兼容其他 Agent 全局目录（<code className="mono">~/.claude/skills</code> / <code className="mono">~/.codex/skills</code>）
+                  </div>
+                  <div className="setting-row-desc">
+                    按路径去重并跟随符号链接，避免同一技能在多个目录中重复出现
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={!skillsSettings.discoverUserGlobalDirs}
+                  aria-checked={skillsSettings.discoverUserGlobalDirs && skillsSettings.discoverThirdPartyAgentDirs}
+                  className={`quiet-switch${skillsSettings.discoverUserGlobalDirs && skillsSettings.discoverThirdPartyAgentDirs ? ' on' : ''}`}
+                  onClick={() =>
+                    void updateSkillsSettings({
+                      discoverThirdPartyAgentDirs: !skillsSettings.discoverThirdPartyAgentDirs,
+                    })
+                  }
+                />
+              </div>
+            </section>
+
+            <section className="pm-section">
+              <div className="pm-section-head">
+                <span className="pm-step-title">当前生效的扫描路径（按覆盖优先级排列）</span>
+              </div>
+              <div className="skill-scan-list">
+                {skillScanRoots.map((root) => (
+                  <div key={`${root.kind}:${root.path}`} className="skill-scan-row">
+                    <div className="skill-scan-meta">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className="skill-scan-label">{root.label}</span>
+                        <span className="provider-protocol-tag">
+                          {root.scope === 'workspace'
+                            ? '工作区'
+                            : root.scope === 'managed'
+                              ? '应用托管'
+                              : '全局共享'}
+                        </span>
+                        <span className={`provider-protocol-tag${!root.enabled || !root.exists ? ' warn' : ''}`}>
+                          {!root.enabled
+                            ? '已停用'
+                            : root.exists
+                              ? `发现 ${root.skillCount} 个`
+                              : '目录不存在'}
+                        </span>
+                      </div>
+                      <div className="mono skill-scan-path truncate" title={root.path}>
+                        {root.displayPath}
+                      </div>
+                    </div>
+                    <div className="skill-scan-actions">
+                      {root.exists && (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          title="在文件管理器中打开"
+                          style={{ fontSize: 12, padding: '4px 8px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                          onClick={() => void handleOpenDirectory(root.path)}
+                        >
+                          <ExternalLink size={12} strokeWidth={1.6} />
+                          <span>打开</span>
+                        </button>
+                      )}
+                      {root.kind === 'custom' && (
+                        <>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={root.enabled}
+                            className={`quiet-switch${root.enabled ? ' on' : ''}`}
+                            onClick={() =>
+                              void updateSkillsSettings({
+                                customScanDirs: skillsSettings.customScanDirs.map((d) =>
+                                  d.path === root.path || d.path === root.displayPath
+                                    ? { ...d, enabled: !d.enabled }
+                                    : d
+                                ),
+                              })
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            title="移除自定义目录"
+                            style={{ padding: '4px 6px' }}
+                            onClick={() =>
+                              void updateSkillsSettings({
+                                customScanDirs: skillsSettings.customScanDirs.filter(
+                                  (d) => d.path !== root.path && d.path !== root.displayPath
+                                ),
+                              })
+                            }
+                          >
+                            <Trash2 size={12.5} strokeWidth={1.5} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="pm-section">
+              <div className="pm-section-head">
+                <span className="pm-step-title">添加自定义扫描目录</span>
+              </div>
+              <div className="ext-inline-row">
+                <input
+                  type="text"
+                  className="provider-input mono"
+                  style={{ flex: 1 }}
+                  placeholder="例如：~/my-skills 或 /opt/team-skills"
+                  value={customDirDraft}
+                  onChange={(e) => setCustomDirDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleAddCustomScanDir();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  onClick={async () => {
+                    const picked = await pickSkillSource('directory');
+                    if (picked) setCustomDirDraft(picked);
+                  }}
+                >
+                  选择文件夹
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!customDirDraft.trim() || busyAction !== null}
+                  onClick={() => void handleAddCustomScanDir()}
+                >
+                  添加
+                </button>
+              </div>
+            </section>
+          </>
+        ) : viewMode === 'install' || !activeSkill ? (
           <>
             <div className="pm-detail-header">
               <div className="pm-detail-title">
@@ -446,7 +740,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                   type="button"
                   className="btn-ghost"
                   style={{ fontSize: 12 }}
-                  onClick={() => setInstallingView(false)}
+                  onClick={() => setViewMode('detail')}
                 >
                   返回列表
                 </button>
@@ -560,13 +854,13 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                   </span>
                 </div>
                 <div className="provider-field">
-                  <label>本地路径（包含 SKILL.md 的文件夹，或单个 .md 文件）</label>
+                  <label>本地路径（单个 Skill 目录、包含多个 Skill 子目录的父目录，或 .md 文件）</label>
                   <div className="ext-inline-row">
                     <input
                       type="text"
                       className="provider-input mono"
                       style={{ flex: 1 }}
-                      placeholder="/path/to/my-skill 或 /path/to/SKILL.md"
+                      placeholder="/path/to/my-skill 或 /path/to/skills-collection"
                       value={localPathDraft}
                       onChange={(e) => setLocalPathDraft(e.target.value)}
                     />
@@ -593,7 +887,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                   </div>
                 </div>
                 <div className="provider-field">
-                  <label>自定义 /slug 标识（可选，留空使用目录或文件名）</label>
+                  <label>自定义 /slug 标识（可选，单个导入时生效，留空使用目录或文件名）</label>
                   <input
                     type="text"
                     className="provider-input mono"
@@ -604,7 +898,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                 </div>
                 <div className="ext-editor-actions">
                   <span className="ext-editor-hint">
-                    项目根目录的 <code className="mono">.agents/skills/</code> 也会被自动发现，无需重复导入
+                    <code className="mono">~/.agents/skills/</code> 与项目根目录 <code className="mono">.agents/skills/</code> 会自动发现，无需手动复制导入
                   </span>
                   <button
                     type="button"
@@ -711,7 +1005,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                       <span className="provider-protocol-tag">v{activeSkill.version}</span>
                     )}
                     <span className="provider-protocol-tag">
-                      {SOURCE_LABELS[activeSkill.sourceType]}
+                      {activeSkill.sourceLabel || SOURCE_LABELS[activeSkill.sourceType]}
                     </span>
                   </div>
                   <span className="ext-detail-sub">{activeSkill.description}</span>
@@ -782,6 +1076,16 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                    title={activeSkill.installDir}
+                    onClick={() => void handleOpenDirectory(activeSkill.installDir)}
+                  >
+                    <ExternalLink size={12} strokeWidth={1.6} />
+                    <span>打开目录</span>
+                  </button>
                   {canUpdateSelected && (
                     <button
                       type="button"
@@ -850,7 +1154,12 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
             <section className="pm-section">
               <div className="pm-section-head">
                 <span className="pm-step-title">
-                  SKILL.md {activeSkill.readOnly ? '（工作区只读）' : '内容编辑'}
+                  SKILL.md{' '}
+                  {activeSkill.scope === 'workspace'
+                    ? '（工作区只读）'
+                    : activeSkill.scope === 'user'
+                      ? '（全局共享只读）'
+                      : '内容编辑'}
                 </span>
                 <span className="mono ext-token-count">
                   在输入框键入 /{activeSkill.slug} 可直接调用
@@ -871,7 +1180,7 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                 }}
               />
 
-              {!activeSkill.readOnly && (
+              {!activeSkill.readOnly ? (
                 <div className="ext-editor-actions">
                   <span className="ext-editor-hint">
                     支持 YAML Frontmatter（name / description / version / tags）与 Markdown 正文
@@ -884,6 +1193,12 @@ export function SkillsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                   >
                     {busyAction === 'save' ? '保存中…' : '保存 SKILL.md'}
                   </button>
+                </div>
+              ) : (
+                <div className="ext-editor-actions">
+                  <span className="ext-editor-hint mono truncate" title={activeSkill.installDir}>
+                    来源目录：{activeSkill.installDir}
+                  </span>
                 </div>
               )}
             </section>

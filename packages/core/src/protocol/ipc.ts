@@ -26,6 +26,7 @@ import type {
   SkillInstallResult,
   SkillRecord,
   SkillRemoveResult,
+  SkillScanRootInfo,
   SkillUpdateAllResult,
   SkillUpdateResult,
   SkillUserState,
@@ -206,8 +207,9 @@ export interface QuietAgentBridge {
   deleteSearchProviderSecret(providerId: string): Promise<SearchProviderConfig | null>;
   testSearchProvider(providerId: string, query?: string): Promise<SearchTestResult>;
 
-  // Agent Skills (managed local + workspace-discovered SKILL.md)
+  // Agent Skills (managed local + user global + workspace-discovered SKILL.md)
   listSkills(projectId?: string): Promise<SkillRecord[]>;
+  listSkillScanRoots?(projectId?: string): Promise<SkillScanRootInfo[]>;
   installSkill(input: InstallSkillInput): Promise<SkillInstallResult>;
   updateSkill(skillId: string): Promise<SkillUpdateResult>;
   updateAllSkills(): Promise<SkillUpdateAllResult>;
@@ -219,6 +221,7 @@ export interface QuietAgentBridge {
   saveSkillMarkdown(skillId: string, rawMarkdown: string): Promise<SkillInstallResult>;
   removeSkill(skillId: string): Promise<SkillRemoveResult>;
   pickSkillSource(mode: 'directory' | 'file'): Promise<string | null>;
+  openSkillPath?(targetPath: string): Promise<{ ok: boolean; error?: string }>;
 
   // MCP (Model Context Protocol) servers & tool discovery
   listMcpServers(): Promise<McpServerSnapshot[]>;

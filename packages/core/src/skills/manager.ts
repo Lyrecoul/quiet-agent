@@ -13,6 +13,7 @@ import {
   writeFileSync,
   type Dirent,
 } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fetchWithTimeout } from '../shared/http.js';
 import {
@@ -22,15 +23,19 @@ import {
   serializeSkillMarkdown,
 } from './parser.js';
 import { CURATED_SKILL_TEMPLATES } from './templates.js';
-import type {
-  InstallSkillInput,
-  SkillInstallResult,
-  SkillRecord,
-  SkillRemoveResult,
-  SkillSourceType,
-  SkillUpdateAllResult,
-  SkillUpdateResult,
-  SkillUserState,
+import {
+  normalizeSkillsSettings,
+  type InstallSkillInput,
+  type SkillInstallResult,
+  type SkillRecord,
+  type SkillRemoveResult,
+  type SkillScanRootInfo,
+  type SkillScope,
+  type SkillSourceType,
+  type SkillsSettings,
+  type SkillUpdateAllResult,
+  type SkillUpdateResult,
+  type SkillUserState,
 } from './types.js';
 
 export type SkillFetchImpl = typeof fetch;
@@ -104,13 +109,41 @@ function findSkillMarkdownFile(dir: string): string | null {
   return null;
 }
 
+function isPathInsideRoot(canonicalRoot: string, target: string): boolean {
+  const normalizeForCompare = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rootCmp = normalizeForCompare(canonicalRoot);
+  const rootPrefix = rootCmp.endsWith(sep) ? rootCmp : `${rootCmp}${sep}`;
+  const targetCmp = normalizeForCompare(target);
+  return targetCmp === rootCmp || targetCmp.startsWith(rootPrefix);
+}
+
+function isDirectoryFollowingSymlinks(parentDir: string, ent: Dirent): boolean {
+  if (ent.isDirectory()) return true;
+  if (ent.isSymbolicLink()) {
+    try {
+      return statSync(join(parentDir, ent.name)).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function listCompanionFiles(skillDir: string): string[] {
   if (!existsSync(skillDir)) return [];
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(skillDir);
+  } catch {
+    canonicalRoot = resolve(skillDir);
+  }
+
   const results: string[] = [];
+  const visitedDirs = new Set<string>([canonicalRoot]);
 
   const walk = (dir: string, depth: number) => {
     if (depth > 4 || results.length >= 60) return;
-    let entries;
+    let entries: Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -120,8 +153,40 @@ function listCompanionFiles(skillDir: string): string[] {
       if (IGNORED_COPY_ENTRIES.has(ent.name)) continue;
       if (ent.name.startsWith('.')) continue;
       const full = join(dir, ent.name);
+
+      if (ent.isSymbolicLink()) {
+        try {
+          const realTarget = realpathSync(full);
+          if (!isPathInsideRoot(canonicalRoot, realTarget)) continue;
+          const st = statSync(realTarget);
+          if (st.isDirectory()) {
+            if (!visitedDirs.has(realTarget)) {
+              visitedDirs.add(realTarget);
+              walk(full, depth + 1);
+            }
+          } else if (st.isFile()) {
+            const rel = relative(skillDir, full).replace(/\\/g, '/');
+            if (rel.toLowerCase() !== 'skill.md') {
+              results.push(rel);
+            }
+          }
+        } catch {
+          // Ignore broken or inaccessible symlinks
+        }
+        continue;
+      }
+
       if (ent.isDirectory()) {
-        walk(full, depth + 1);
+        let dirReal = full;
+        try {
+          dirReal = realpathSync(full);
+        } catch {
+          // Keep logical path if realpath fails
+        }
+        if (!visitedDirs.has(dirReal)) {
+          visitedDirs.add(dirReal);
+          walk(full, depth + 1);
+        }
       } else if (ent.isFile()) {
         const rel = relative(skillDir, full).replace(/\\/g, '/');
         if (rel.toLowerCase() === 'skill.md') continue;
@@ -174,13 +239,7 @@ function resolveInsideSkillDir(skillDir: string, rawRelPath: string, depth = 0):
   }
   const canonicalRoot = existsSync(skillDir) ? realpathSync(skillDir) : resolve(skillDir);
   const candidate = resolve(canonicalRoot, rawRelPath);
-  const normalizeForCompare = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
-  const rootCmp = normalizeForCompare(canonicalRoot);
-  const rootPrefix = rootCmp.endsWith(sep) ? rootCmp : `${rootCmp}${sep}`;
-  const isInside = (target: string) => {
-    const t = normalizeForCompare(target);
-    return t === rootCmp || t.startsWith(rootPrefix);
-  };
+  const isInside = (target: string) => isPathInsideRoot(canonicalRoot, target);
 
   if (!isInside(candidate)) {
     throw new Error(`路径越界：拒绝读取 Skill 目录外部文件 "${rawRelPath}"`);
@@ -244,27 +303,173 @@ interface GitHubContentEntry {
   size?: number;
 }
 
+const SCOPE_PRIORITY: Record<SkillScope, number> = {
+  workspace: 0,
+  managed: 1,
+  user: 2,
+};
+
+function expandHomePath(rawPath: string, homeDir: string | null): string {
+  const trimmed = rawPath.trim();
+  if (homeDir && (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\'))) {
+    const sub = trimmed.slice(2);
+    return resolve(sub ? join(homeDir, sub) : homeDir);
+  }
+  return resolve(trimmed);
+}
+
+function formatDisplayPath(absPath: string, homeDir: string | null): string {
+  if (!homeDir) return absPath;
+  const homeAbs = resolve(homeDir);
+  const cmp = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const normHome = cmp(homeAbs);
+  const normAbs = cmp(absPath);
+  if (normAbs === normHome) return '~';
+  const prefix = normHome.endsWith(sep) ? normHome : `${normHome}${sep}`;
+  if (normAbs.startsWith(prefix)) {
+    const tail = absPath.slice(homeAbs.length).replace(/^[\\/]+/, '').replace(/\\/g, '/');
+    return tail ? `~/${tail}` : '~';
+  }
+  return absPath;
+}
+
+interface ConfiguredSkillRoot {
+  path: string;
+  displayPath: string;
+  scope: SkillScope;
+  kind: SkillScanRootInfo['kind'];
+  label: string;
+  enabled: boolean;
+}
+
 /**
  * Pure Node.js local-first Agent Skills manager (zero Electron imports).
- * Handles discovery (managed + workspace), installation (templates / URL / GitHub / local / manual),
+ * Handles discovery (workspace + managed + user global shared directories),
+ * installation (templates / URL / GitHub / local / manual),
  * hash-based updates, inline SKILL.md editing, and safe `use_skill` tool execution.
  */
 export class LocalSkillsManager {
   private readonly managedDir: string;
   private readonly statePath: string;
   private readonly fetchImpl: SkillFetchImpl;
+  private readonly homeDir: string | null;
+  private readonly getDiscoverySettings?: () => SkillsSettings;
+  private readonly discoverySettings?: SkillsSettings;
   private stateMap: Record<string, SkillUserState>;
 
   constructor(options: {
     managedDir: string;
     statePath: string;
     fetchImpl?: SkillFetchImpl;
+    /** Home directory for resolving `~/.agents/skills`, etc. Pass `null` to disable home dir discovery. Defaults to `os.homedir()`. */
+    homeDir?: string | null;
+    getDiscoverySettings?: () => SkillsSettings;
+    discoverySettings?: SkillsSettings;
   }) {
     this.managedDir = options.managedDir;
     this.statePath = options.statePath;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.homeDir = options.homeDir === undefined ? homedir() : options.homeDir;
+    this.getDiscoverySettings = options.getDiscoverySettings;
+    this.discoverySettings = options.discoverySettings;
     mkdirSync(this.managedDir, { recursive: true });
     this.stateMap = readJsonSafe<Record<string, SkillUserState>>(this.statePath, {});
+  }
+
+  private resolveDiscoverySettings(): SkillsSettings {
+    return normalizeSkillsSettings(this.getDiscoverySettings?.() ?? this.discoverySettings);
+  }
+
+  private resolveConfiguredRoots(workspaceRoot?: string): ConfiguredSkillRoot[] {
+    const cfg = this.resolveDiscoverySettings();
+    const roots: ConfiguredSkillRoot[] = [];
+    const seenPaths = new Set<string>();
+    const addRoot = (root: ConfiguredSkillRoot) => {
+      const abs = resolve(root.path);
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (seenPaths.has(key)) return;
+      seenPaths.add(key);
+      roots.push({ ...root, path: abs });
+    };
+
+    // 1. Workspace-level skills (highest priority)
+    if (workspaceRoot && existsSync(workspaceRoot)) {
+      const workspaceRoots: Array<{ sub: string[]; label: string }> = [
+        { sub: ['.quiet-agent', 'skills'], label: '工作区 .quiet-agent/skills' },
+        { sub: ['.agents', 'skills'], label: '工作区 .agents/skills' },
+        { sub: ['.claude', 'skills'], label: '工作区 .claude/skills' },
+      ];
+      for (const item of workspaceRoots) {
+        const abs = join(workspaceRoot, ...item.sub);
+        addRoot({
+          path: abs,
+          displayPath: formatDisplayPath(abs, this.homeDir),
+          scope: 'workspace',
+          kind: 'workspace',
+          label: item.label,
+          enabled: true,
+        });
+      }
+    }
+
+    // 2. App-managed skills
+    addRoot({
+      path: this.managedDir,
+      displayPath: formatDisplayPath(this.managedDir, this.homeDir),
+      scope: 'managed',
+      kind: 'managed',
+      label: '应用托管目录',
+      enabled: true,
+    });
+
+    // 3. User-level global shared skills (~/.agents/skills, ~/.claude/skills, ~/.codex/skills)
+    if (this.homeDir) {
+      const agentsGlobal = join(this.homeDir, '.agents', 'skills');
+      addRoot({
+        path: agentsGlobal,
+        displayPath: '~/.agents/skills',
+        scope: 'user',
+        kind: 'user_agents',
+        label: '~/.agents/skills',
+        enabled: cfg.discoverUserGlobalDirs,
+      });
+
+      const claudeGlobal = join(this.homeDir, '.claude', 'skills');
+      addRoot({
+        path: claudeGlobal,
+        displayPath: '~/.claude/skills',
+        scope: 'user',
+        kind: 'user_claude',
+        label: '~/.claude/skills',
+        enabled: cfg.discoverUserGlobalDirs && cfg.discoverThirdPartyAgentDirs,
+      });
+
+      const codexGlobal = join(this.homeDir, '.codex', 'skills');
+      addRoot({
+        path: codexGlobal,
+        displayPath: '~/.codex/skills',
+        scope: 'user',
+        kind: 'user_codex',
+        label: '~/.codex/skills',
+        enabled: cfg.discoverUserGlobalDirs && cfg.discoverThirdPartyAgentDirs,
+      });
+    }
+
+    // 4. User-configured custom scan directories
+    for (const entry of cfg.customScanDirs) {
+      const abs = expandHomePath(entry.path, this.homeDir);
+      const displayPath = formatDisplayPath(abs, this.homeDir);
+      addRoot({
+        path: abs,
+        displayPath,
+        scope: 'user',
+        kind: 'custom',
+        label: displayPath,
+        enabled: entry.enabled,
+      });
+    }
+
+    return roots;
   }
 
   private saveState(): void {
@@ -281,8 +486,9 @@ export class LocalSkillsManager {
 
   private loadSkillFromDir(
     skillDir: string,
-    scope: 'managed' | 'workspace',
-    fallbackSlug: string
+    scope: SkillScope,
+    fallbackSlug: string,
+    sourceMeta?: { sourceRoot?: string; sourceLabel?: string }
   ): SkillRecord | null {
     const skillMdPath = findSkillMarkdownFile(skillDir);
     if (!skillMdPath) return null;
@@ -326,8 +532,12 @@ export class LocalSkillsManager {
       sourceType:
         scope === 'workspace'
           ? 'workspace'
-          : meta.sourceType ?? 'manual',
+          : scope === 'user'
+            ? 'user'
+            : meta.sourceType ?? 'manual',
       sourceLocation: meta.sourceLocation,
+      sourceRoot: sourceMeta?.sourceRoot,
+      sourceLabel: sourceMeta?.sourceLabel,
       installDir: skillDir,
       enabled: userState.enabled,
       activationMode: userState.activationMode,
@@ -335,61 +545,122 @@ export class LocalSkillsManager {
       installedAt: meta.installedAt ?? mtimeIso,
       updatedAt: meta.updatedAt ?? mtimeIso,
       templateId: meta.templateId,
-      readOnly: scope === 'workspace',
+      readOnly: scope !== 'managed',
     };
   }
 
   listSkills(workspaceRoot?: string): SkillRecord[] {
     const records: SkillRecord[] = [];
-    const seenIds = new Set<string>();
+    const seenSlugs = new Set<string>();
+    const seenRealDirs = new Set<string>();
 
-    // 1. Managed skills (`<userData>/quiet-agent-data/skills/<slug>/SKILL.md`)
-    if (existsSync(this.managedDir)) {
+    const tryPushSkillDir = (
+      skillDir: string,
+      scope: SkillScope,
+      fallbackSlug: string,
+      sourceRoot: string,
+      sourceLabel: string
+    ) => {
+      if (!findSkillMarkdownFile(skillDir)) return;
+      let realDir = resolve(skillDir);
+      try {
+        realDir = realpathSync(skillDir);
+      } catch {
+        // Keep logical path if realpath fails
+      }
+      const realKey = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+      if (seenRealDirs.has(realKey)) return;
+
+      const rec = this.loadSkillFromDir(skillDir, scope, fallbackSlug, {
+        sourceRoot,
+        sourceLabel,
+      });
+      if (!rec) return;
+
+      const slugKey = rec.slug.toLowerCase();
+      if (seenSlugs.has(slugKey)) return;
+
+      seenSlugs.add(slugKey);
+      seenRealDirs.add(realKey);
+      records.push(rec);
+    };
+
+    for (const root of this.resolveConfiguredRoots(workspaceRoot)) {
+      if (!root.enabled || !existsSync(root.path)) continue;
+
+      if (root.kind === 'custom' && findSkillMarkdownFile(root.path)) {
+        tryPushSkillDir(root.path, root.scope, basename(root.path), root.path, root.label);
+        continue;
+      }
+
       let entries: Dirent[] = [];
       try {
-        entries = readdirSync(this.managedDir, { withFileTypes: true });
+        entries = readdirSync(root.path, { withFileTypes: true });
       } catch {
-        entries = [];
+        continue;
       }
       for (const ent of entries) {
-        if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
-        const rec = this.loadSkillFromDir(join(this.managedDir, ent.name), 'managed', ent.name);
-        if (rec && !seenIds.has(rec.id)) {
-          seenIds.add(rec.id);
-          records.push(rec);
-        }
-      }
-    }
-
-    // 2. Workspace-discovered skills (`.agents/skills` & `.quiet-agent/skills`)
-    if (workspaceRoot && existsSync(workspaceRoot)) {
-      const workspaceSkillRoots = [
-        join(workspaceRoot, '.agents', 'skills'),
-        join(workspaceRoot, '.quiet-agent', 'skills'),
-      ];
-      for (const root of workspaceSkillRoots) {
-        if (!existsSync(root)) continue;
-        let entries;
-        try {
-          entries = readdirSync(root, { withFileTypes: true });
-        } catch {
-          continue;
-        }
-        for (const ent of entries) {
-          if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
-          const rec = this.loadSkillFromDir(join(root, ent.name), 'workspace', ent.name);
-          if (rec && !seenIds.has(rec.id)) {
-            seenIds.add(rec.id);
-            records.push(rec);
-          }
-        }
+        if (ent.name.startsWith('.')) continue;
+        if (!isDirectoryFollowingSymlinks(root.path, ent)) continue;
+        tryPushSkillDir(
+          join(root.path, ent.name),
+          root.scope,
+          ent.name,
+          root.path,
+          root.label
+        );
       }
     }
 
     return records.sort((a, b) => {
       if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
-      if (a.scope !== b.scope) return a.scope === 'managed' ? -1 : 1;
+      if (a.scope !== b.scope) return SCOPE_PRIORITY[a.scope] - SCOPE_PRIORITY[b.scope];
       return a.name.localeCompare(b.name, 'zh-CN');
+    });
+  }
+
+  listScanRoots(workspaceRoot?: string): SkillScanRootInfo[] {
+    return this.resolveConfiguredRoots(workspaceRoot).map((root) => {
+      let exists = false;
+      let skillCount = 0;
+
+      if (existsSync(root.path)) {
+        try {
+          exists = statSync(root.path).isDirectory();
+        } catch {
+          exists = false;
+        }
+      }
+
+      if (exists) {
+        if (root.kind === 'custom' && findSkillMarkdownFile(root.path)) {
+          skillCount = 1;
+        } else {
+          try {
+            const entries = readdirSync(root.path, { withFileTypes: true });
+            for (const ent of entries) {
+              if (ent.name.startsWith('.')) continue;
+              if (!isDirectoryFollowingSymlinks(root.path, ent)) continue;
+              if (findSkillMarkdownFile(join(root.path, ent.name))) {
+                skillCount += 1;
+              }
+            }
+          } catch {
+            skillCount = 0;
+          }
+        }
+      }
+
+      return {
+        path: root.path,
+        displayPath: root.displayPath,
+        scope: root.scope,
+        kind: root.kind,
+        label: root.label,
+        enabled: root.enabled,
+        exists,
+        skillCount,
+      };
     });
   }
 
@@ -403,7 +674,7 @@ export class LocalSkillsManager {
       activationMode: patch.activationMode ?? current.activationMode,
     };
     this.saveState();
-    return this.loadSkillFromDir(existing.installDir, existing.scope, existing.slug) ?? existing;
+    return this.listSkills(workspaceRoot).find((s) => s.id === skillId) ?? existing;
   }
 
   saveSkillMarkdown(skillId: string, rawMarkdown: string): SkillInstallResult {
@@ -412,7 +683,13 @@ export class LocalSkillsManager {
       return { ok: false, message: '未找到对应的 Skill' };
     }
     if (existing.scope !== 'managed' || existing.readOnly) {
-      return { ok: false, message: '工作区自动发现的 Skill 为只读，请在项目仓库中直接编辑其 SKILL.md' };
+      return {
+        ok: false,
+        message:
+          existing.scope === 'user'
+            ? '全局共享目录发现的 Skill 为只读（避免影响其他 Agent），请直接在原目录编辑其 SKILL.md'
+            : '工作区自动发现的 Skill 为只读，请在项目仓库中直接编辑其 SKILL.md',
+      };
     }
     if (!rawMarkdown.trim()) {
       return { ok: false, message: 'SKILL.md 内容不能为空' };
@@ -452,7 +729,13 @@ export class LocalSkillsManager {
       return { ok: false, message: '未找到要卸载的 Skill' };
     }
     if (existing.scope !== 'managed') {
-      return { ok: false, message: '工作区发现的 Skill 不能直接删除，可通过开关禁用' };
+      return {
+        ok: false,
+        message:
+          existing.scope === 'user'
+            ? '全局共享目录发现的 Skill 不能在应用内直接删除，可通过开关禁用或前往原目录移除'
+            : '工作区发现的 Skill 不能直接删除，可通过开关禁用',
+      };
     }
 
     rmSync(existing.installDir, { recursive: true, force: true });
@@ -818,7 +1101,57 @@ export class LocalSkillsManager {
       }
 
       if (input.kind === 'local') {
-        const loaded = this.readLocalSkillSource(input.localPath);
+        const abs = expandHomePath(input.localPath, this.homeDir);
+        if (existsSync(abs) && statSync(abs).isDirectory() && !findSkillMarkdownFile(abs)) {
+          let entries: Dirent[] = [];
+          try {
+            entries = readdirSync(abs, { withFileTypes: true });
+          } catch {
+            entries = [];
+          }
+          const childSkillDirs = entries
+            .filter(
+              (ent) =>
+                !ent.name.startsWith('.') &&
+                isDirectoryFollowingSymlinks(abs, ent) &&
+                Boolean(findSkillMarkdownFile(join(abs, ent.name)))
+            )
+            .map((ent) => join(abs, ent.name));
+
+          if (childSkillDirs.length > 0) {
+            const imported: SkillRecord[] = [];
+            for (const dirPath of childSkillDirs) {
+              const loaded = this.readLocalSkillSource(dirPath);
+              const parsed = parseSkillMarkdown(loaded.rawMarkdown, loaded.slugHint);
+              const slug = sanitizeSkillSlug(
+                (childSkillDirs.length === 1 ? input.slugOverride : undefined) ||
+                  loaded.slugHint ||
+                  parsed.name
+              );
+              imported.push(
+                this.writeManagedSkillFiles({
+                  slug,
+                  rawMarkdown: loaded.rawMarkdown,
+                  companions: loaded.companions,
+                  sourceType: 'local',
+                  sourceLocation: loaded.normalizedPath,
+                })
+              );
+            }
+            return {
+              ok: true,
+              skill: imported[0],
+              skills: imported,
+              installedCount: imported.length,
+              message:
+                imported.length === 1
+                  ? `已从本地导入技能「${imported[0]!.name}」`
+                  : `已从本地目录批量导入 ${imported.length} 个技能`,
+            };
+          }
+        }
+
+        const loaded = this.readLocalSkillSource(abs);
         const parsed = parseSkillMarkdown(loaded.rawMarkdown, loaded.slugHint);
         const slug = sanitizeSkillSlug(input.slugOverride || loaded.slugHint || parsed.name);
         const skill = this.writeManagedSkillFiles({
@@ -875,7 +1208,10 @@ export class LocalSkillsManager {
         skillId,
         slug: existing.slug,
         status: 'skipped',
-        message: '工作区 Skill 直接随项目目录实时读取，无需手动更新',
+        message:
+          existing.scope === 'user'
+            ? '全局共享目录 Skill 直接实时读取，无需手动更新'
+            : '工作区 Skill 直接随项目目录实时读取，无需手动更新',
         skill: existing,
       };
     }
@@ -1028,8 +1364,9 @@ export class LocalSkillsManager {
     file?: string;
     workspaceRoot?: string;
   }): { isError: boolean; summaryLabel: string; outputText: string } {
-    const targetSlug = params.slug.trim().toLowerCase();
-    if (!targetSlug) {
+    const cleanedInput = params.slug.trim().replace(/^\/+/, '');
+    const targetLower = cleanedInput.toLowerCase();
+    if (!targetLower) {
       return {
         isError: true,
         summaryLabel: '读取 Skill 参数为空',
@@ -1037,11 +1374,24 @@ export class LocalSkillsManager {
       };
     }
 
-    const enabledSkills = this.listSkills(params.workspaceRoot).filter((s) => s.enabled);
-    const skill = enabledSkills.find(
-      (s) => s.slug.toLowerCase() === targetSlug || s.name.toLowerCase() === targetSlug
-    );
+    const normalizedTarget = sanitizeSkillSlug(targetLower, '');
+    const matchesSkill = (s: SkillRecord) =>
+      s.slug.toLowerCase() === targetLower ||
+      s.name.toLowerCase() === targetLower ||
+      (Boolean(normalizedTarget) && s.slug.toLowerCase() === normalizedTarget);
+
+    const allSkills = this.listSkills(params.workspaceRoot);
+    const enabledSkills = allSkills.filter((s) => s.enabled);
+    const skill = enabledSkills.find(matchesSkill);
     if (!skill) {
+      const disabledMatch = allSkills.find((s) => !s.enabled && matchesSkill(s));
+      if (disabledMatch) {
+        return {
+          isError: true,
+          summaryLabel: `Skill "${params.slug}" 未启用`,
+          outputText: `Skill "${disabledMatch.slug}" 当前处于禁用状态，请先在「设置 → Skills」中启用。`,
+        };
+      }
       const available = enabledSkills.map((s) => s.slug).join(', ');
       return {
         isError: true,

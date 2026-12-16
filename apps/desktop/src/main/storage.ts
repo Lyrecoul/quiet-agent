@@ -23,12 +23,14 @@ import {
   DEFAULT_MODEL_CATALOG,
   DEFAULT_SANDBOX_POLICY,
   DEFAULT_SEARCH_COMMON_OPTIONS,
+  DEFAULT_SKILLS_SETTINGS,
   DEFAULT_SYSTEM_PROMPT_SETTINGS,
   DEFAULT_TITLE_GENERATION_CONFIG,
   DEFAULT_USER_SETTINGS,
   DEFAULT_WEB_SEARCH_SETTINGS,
   enrichModelWithModelsDev,
   normalizeCanvasBackgroundSettings,
+  normalizeSkillsSettings,
   normalizeSystemPromptSettings,
   sanitizeMcpSlug,
   WorkspaceHistoryStore,
@@ -284,6 +286,7 @@ export class LocalHarnessStorage {
       },
       systemPrompts: normalizeSystemPromptSettings(storedSettings.systemPrompts),
       canvasBackground: normalizeCanvasBackgroundSettings(storedSettings.canvasBackground),
+      skills: normalizeSkillsSettings(storedSettings.skills),
     };
     this.secrets = readJsonSafe<Record<string, SecretEnvelope>>(
       this.secretsPath,
@@ -440,6 +443,17 @@ export class LocalHarnessStorage {
             ...patch.canvasBackground,
           })
         : this.settings.canvasBackground,
+      skills: patch.skills
+        ? normalizeSkillsSettings({
+            ...DEFAULT_SKILLS_SETTINGS,
+            ...this.settings.skills,
+            ...patch.skills,
+            customScanDirs:
+              patch.skills.customScanDirs !== undefined
+                ? patch.skills.customScanDirs
+                : this.settings.skills.customScanDirs,
+          })
+        : this.settings.skills,
     };
     atomicWriteJson(this.settingsPath, this.settings);
     return this.settings;

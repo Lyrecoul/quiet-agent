@@ -13,6 +13,7 @@ import {
   DEFAULT_SYSTEM_PROMPT_SETTINGS,
   type SystemPromptSettings,
 } from '../prompts/system-prompts.js';
+import { DEFAULT_SKILLS_SETTINGS, type SkillsSettings } from '../skills/types.js';
 
 export type ThemeId = 'default' | 'warm' | 'xuan' | 'bamboo' | 'mist' | 'ink';
 export type ProseFontId = 'serif' | 'sans' | 'mono';
@@ -293,6 +294,7 @@ export interface UserSettings {
   titleGeneration: TitleGenerationConfig;
   systemPrompts: SystemPromptSettings;
   canvasBackground: CanvasBackgroundSettings;
+  skills: SkillsSettings;
 }
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
@@ -319,4 +321,5 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   titleGeneration: DEFAULT_TITLE_GENERATION_CONFIG,
   systemPrompts: DEFAULT_SYSTEM_PROMPT_SETTINGS,
   canvasBackground: DEFAULT_CANVAS_BACKGROUND_SETTINGS,
+  skills: DEFAULT_SKILLS_SETTINGS,
 };

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { unlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { tmpdir, homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, shell } from 'electron';
 import {
@@ -1140,6 +1140,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('skills:list', (_e, projectId?: string) =>
     skillsManager.listSkills(resolveProjectRootById(projectId))
   );
+  ipcMain.handle('skills:listScanRoots', (_e, projectId?: string) =>
+    skillsManager.listScanRoots(resolveProjectRootById(projectId))
+  );
   ipcMain.handle('skills:install', (_e, input: InstallSkillInput) =>
     skillsManager.installSkill(input)
   );
@@ -1171,6 +1174,36 @@ function registerIpcHandlers(): void {
       ? await dialog.showOpenDialog(owner, openOpts)
       : await dialog.showOpenDialog(openOpts);
     return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+  ipcMain.handle('skills:openPath', async (_e, targetPath: string) => {
+    const raw = typeof targetPath === 'string' ? targetPath.trim() : '';
+    if (!raw) {
+      return { ok: false, error: '无效路径' };
+    }
+    const resolved = resolve(raw);
+    const allowedPaths = new Set<string>();
+    const collectAllowedForRoot = (workspaceRoot?: string) => {
+      for (const root of skillsManager.listScanRoots(workspaceRoot)) {
+        allowedPaths.add(resolve(root.path));
+      }
+      for (const sk of skillsManager.listSkills(workspaceRoot)) {
+        allowedPaths.add(resolve(sk.installDir));
+      }
+    };
+    collectAllowedForRoot(undefined);
+    for (const proj of storage.listProjects()) {
+      if (proj.rootPath) {
+        collectAllowedForRoot(proj.rootPath);
+      }
+    }
+    if (!allowedPaths.has(resolved)) {
+      return { ok: false, error: '仅允许打开已注册的 Skill 目录' };
+    }
+    if (!existsSync(resolved)) {
+      return { ok: false, error: '目录不存在' };
+    }
+    const err = await shell.openPath(resolved);
+    return { ok: !err, error: err || undefined };
   });
 
   ipcMain.handle('mcp:list', () => mcpManager.getSnapshots(storage.listMcpServers()));
@@ -1316,6 +1349,36 @@ function registerIpcHandlers(): void {
       ? await dialog.showOpenDialog(owner, openOpts)
       : await dialog.showOpenDialog(openOpts);
     return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+  ipcMain.handle('skills:openPath', async (_e, targetPath: string) => {
+    const raw = typeof targetPath === 'string' ? targetPath.trim() : '';
+    if (!raw) {
+      return { ok: false, error: '无效路径' };
+    }
+    const resolved = resolve(raw);
+    const allowedPaths = new Set<string>();
+    const collectAllowedForRoot = (workspaceRoot?: string) => {
+      for (const root of skillsManager.listScanRoots(workspaceRoot)) {
+        allowedPaths.add(resolve(root.path));
+      }
+      for (const sk of skillsManager.listSkills(workspaceRoot)) {
+        allowedPaths.add(resolve(sk.installDir));
+      }
+    };
+    collectAllowedForRoot(undefined);
+    for (const proj of storage.listProjects()) {
+      if (proj.rootPath) {
+        collectAllowedForRoot(proj.rootPath);
+      }
+    }
+    if (!allowedPaths.has(resolved)) {
+      return { ok: false, error: '仅允许打开已注册的 Skill 目录' };
+    }
+    if (!existsSync(resolved)) {
+      return { ok: false, error: '目录不存在' };
+    }
+    const err = await shell.openPath(resolved);
+    return { ok: !err, error: err || undefined };
   });
   ipcMain.handle('workspace:listFiles', async (_e, projectId: string, query?: string) => {
     const root = storage.getProjectRootById(projectId);
@@ -1925,6 +1988,8 @@ app.whenReady()
     skillsManager = new LocalSkillsManager({
       managedDir: join(app.getPath('userData'), 'quiet-agent-data', 'skills'),
       statePath: join(app.getPath('userData'), 'quiet-agent-data', 'skills-state.json'),
+      homeDir: homedir(),
+      getDiscoverySettings: () => storage.getSettings().skills,
     });
     mcpManager = new McpServerManager({
       secretResolver: (serverId) => storage.getMcpServerSecrets(serverId),

@@ -334,9 +334,13 @@ export function buildSkillsPromptSection(params: {
   }
 
   if (onDemand.length > 0) {
-    const lines = onDemand.map((s) => `- ${s.slug} (${s.name}): ${s.description}`);
+    const lines = onDemand.map((s) =>
+      s.name.toLowerCase() === s.slug.toLowerCase()
+        ? `- ${s.slug}: ${s.description}`
+        : `- ${s.slug} (${s.name}): ${s.description}`
+    );
     sections.push(
-      `<available_skills>\nThe user has enabled the following reusable skills. If a skill clearly applies to the user's request, call the \`use_skill\` tool with its \`slug\` before proceeding so you follow its exact workflow:\n${lines.join('\n')}\n</available_skills>`
+      `<available_skills>\nThe user has enabled the following reusable skills. If a skill clearly applies to the user's request—or if an already-loaded skill instructs you to invoke another skill—call the \`use_skill\` tool with its \`slug\` before proceeding so you follow its exact workflow:\n${lines.join('\n')}\n</available_skills>`
     );
   }
 

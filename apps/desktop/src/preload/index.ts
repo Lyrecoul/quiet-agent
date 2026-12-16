@@ -80,6 +80,7 @@ const bridge: QuietAgentBridge = {
     ipcRenderer.invoke('searchProviders:test', providerId, query),
 
   listSkills: (projectId?: string) => ipcRenderer.invoke('skills:list', projectId),
+  listSkillScanRoots: (projectId?: string) => ipcRenderer.invoke('skills:listScanRoots', projectId),
   installSkill: (input: InstallSkillInput) => ipcRenderer.invoke('skills:install', input),
   updateSkill: (skillId: string) => ipcRenderer.invoke('skills:update', skillId),
   updateAllSkills: () => ipcRenderer.invoke('skills:updateAll'),
@@ -89,6 +90,7 @@ const bridge: QuietAgentBridge = {
     ipcRenderer.invoke('skills:saveMarkdown', skillId, rawMarkdown),
   removeSkill: (skillId: string) => ipcRenderer.invoke('skills:remove', skillId),
   pickSkillSource: (mode: 'directory' | 'file') => ipcRenderer.invoke('skills:pickSource', mode),
+  openSkillPath: (targetPath: string) => ipcRenderer.invoke('skills:openPath', targetPath),
 
   listMcpServers: () => ipcRenderer.invoke('mcp:list'),
   saveMcpServer: (input: SaveMcpServerInput, options?: { connect?: boolean }) =>
