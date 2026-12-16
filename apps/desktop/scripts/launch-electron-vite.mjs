@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -51,6 +52,109 @@ const waylandOptOut =
 
 const subcommand = viteArgs.find((arg) => !arg.startsWith('-'));
 const spawnsElectron = subcommand !== 'build';
+
+function resolveElectronPlatformPath() {
+  switch (process.platform) {
+    case 'darwin':
+      return 'Electron.app/Contents/MacOS/Electron';
+    case 'win32':
+      return 'electron.exe';
+    default:
+      return 'electron';
+  }
+}
+
+function findCachedElectronZip(version, targetZipName) {
+  const roots = [];
+  if (env.electron_config_cache) roots.push(env.electron_config_cache);
+  if (process.platform === 'linux') {
+    if (env.XDG_CACHE_HOME) roots.push(join(env.XDG_CACHE_HOME, 'electron'));
+    roots.push(join(homedir(), '.cache', 'electron'));
+  } else if (process.platform === 'darwin') {
+    roots.push(join(homedir(), 'Library', 'Caches', 'electron'));
+  } else if (process.platform === 'win32') {
+    if (env.LOCALAPPDATA) roots.push(join(env.LOCALAPPDATA, 'electron', 'Cache'));
+  }
+
+  for (const root of roots) {
+    if (!root || !existsSync(root)) continue;
+    const direct = join(root, targetZipName);
+    if (existsSync(direct)) return direct;
+    let entries;
+    try {
+      entries = readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const nested = join(root, ent.name, targetZipName);
+      if (existsSync(nested)) return nested;
+    }
+  }
+  return null;
+}
+
+/**
+ * Self-heals `electron/dist` & `path.txt` from `@electron/get`'s local cache when Node's
+ * postinstall `extract-zip` exited early without finishing extraction (e.g. under Node 26).
+ */
+function ensureElectronBinaryInstalled() {
+  try {
+    const electronLink = resolve(desktopRoot, 'node_modules', 'electron');
+    if (!existsSync(electronLink)) return;
+    const electronPkgDir = realpathSync(electronLink);
+    const platformPath = resolveElectronPlatformPath();
+    const pathTxtPath = join(electronPkgDir, 'path.txt');
+    const distDir = join(electronPkgDir, 'dist');
+    const binaryPath = join(distDir, platformPath);
+
+    let recordedPath = '';
+    try {
+      recordedPath = readFileSync(pathTxtPath, 'utf-8').trim();
+    } catch {
+      // missing path.txt
+    }
+    if (recordedPath === platformPath && existsSync(binaryPath)) {
+      return;
+    }
+
+    const pkg = JSON.parse(readFileSync(join(electronPkgDir, 'package.json'), 'utf-8'));
+    const version = pkg?.version;
+    if (!version) return;
+
+    const targetZipName = `electron-v${version}-${process.platform}-${process.arch}.zip`;
+    const zipPath = findCachedElectronZip(version, targetZipName);
+    if (!zipPath) {
+      console.warn(
+        `[launch-electron-vite] Electron v${version} binary is missing and no cached archive (${targetZipName}) was found.`
+      );
+      return;
+    }
+
+    mkdirSync(distDir, { recursive: true });
+    const extractRes =
+      process.platform === 'win32'
+        ? spawnSync('tar', ['-xf', zipPath, '-C', distDir], { stdio: 'inherit', windowsHide: true })
+        : spawnSync('unzip', ['-oq', zipPath, '-d', distDir], { stdio: 'inherit' });
+
+    if (extractRes.status !== 0 || !existsSync(binaryPath)) {
+      console.warn(
+        `[launch-electron-vite] Failed to extract cached Electron archive (${zipPath}); status=${extractRes.status}.`
+      );
+      return;
+    }
+
+    writeFileSync(pathTxtPath, platformPath, 'utf-8');
+    console.log(`[launch-electron-vite] Repaired missing Electron v${version} binary from local cache.`);
+  } catch (err) {
+    console.warn('[launch-electron-vite] Electron binary self-heal check failed:', err);
+  }
+}
+
+if (spawnsElectron) {
+  ensureElectronBinaryInstalled();
+}
 
 if (isLinuxWayland && !waylandOptOut && spawnsElectron) {
   // Must be set BEFORE Electron's C++ Ozone layer boots so Chromium uses native Wayland
