@@ -8,6 +8,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, shell 
 import {
   buildContextUsageSnapshot,
   buildMcpPromptSection,
+  buildSandboxPromptGuidance,
   buildSkillsPromptSection,
   buildWebSearchTools,
   collectConversationDocumentIds,
@@ -58,9 +59,11 @@ import {
   type ModelsDevRefreshResult,
   type ParseDocumentInput,
   type ParseDocumentResult,
+  type PermissionPresetId,
   type ProviderConfig,
   type ProviderId,
   type RunEvent,
+  type SandboxCapabilities,
   type SaveCanvasBackgroundInput,
   type SaveMcpServerInput,
   type SaveSearchProviderInput,
@@ -127,6 +130,7 @@ function resolveAgentModeConfig(
     mcpTools?: readonly LocalToolDefinition[];
     mcpSnapshots?: readonly McpServerSnapshot[];
     hasUnmountedHistoricalTools?: boolean;
+    sandboxCapabilities?: SandboxCapabilities;
   }
 ): ResolvedAgentModeConfig {
   const webSearch = options?.webSearch;
@@ -148,6 +152,10 @@ function resolveAgentModeConfig(
   const mcpSection = options?.mcpSnapshots
     ? buildMcpPromptSection(options.mcpSnapshots, mode)
     : undefined;
+  const sandboxGuidance =
+    mode === 'task'
+      ? buildSandboxPromptGuidance(settings.sandbox, options?.sandboxCapabilities)
+      : undefined;
 
   const runtimeEnvGuidance =
     mode === 'task'
@@ -170,7 +178,14 @@ function resolveAgentModeConfig(
   const systemPrompt = composeAgentSystemPrompt({
     mode,
     settings: settings.systemPrompts,
-    dynamicSections: [webSearchGuidance, docGuidance, skillsSection, mcpSection, runtimeEnvGuidance],
+    dynamicSections: [
+      webSearchGuidance,
+      docGuidance,
+      skillsSection,
+      mcpSection,
+      sandboxGuidance,
+      runtimeEnvGuidance,
+    ],
   });
 
   if (mode === 'task') {
@@ -200,6 +215,7 @@ const approvalGate = new PendingApprovalRegistry();
 const activeRuns = new Map<string, ActiveRunEntry>();
 const activeRunByConv = new Map<string, string>();
 const sessionAllowedByConv = new Map<string, Set<string>>();
+const permissionPresetListeners = new Set<(preset: PermissionPresetId) => void>();
 const activeTitleJobs = new Map<string, AbortController>();
 const titleVersionByConv = new Map<string, number>();
 let storage: LocalHarnessStorage;
@@ -968,6 +984,15 @@ function registerIpcHandlers(): void {
     if (patch.theme !== undefined) {
       syncNativeThemeChrome(updated.theme);
     }
+    if (patch.permissionPreset !== undefined) {
+      for (const listener of Array.from(permissionPresetListeners)) {
+        try {
+          listener(updated.permissionPreset);
+        } catch {
+          // Ignore individual run listener failures
+        }
+      }
+    }
     return updated;
   });
 
@@ -1383,7 +1408,7 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('artifacts:list', (_e, conversationId: string) => storage.listArtifacts(conversationId));
 
-  ipcMain.handle('context:usage', (_e, conversationId: string, requestedModelId?: string) => {
+  ipcMain.handle('context:usage', async (_e, conversationId: string, requestedModelId?: string) => {
     const settings = storage.getSettings();
     const conv = conversationId
       ? storage.listConversations().find((c) => c.id === conversationId)
@@ -1394,11 +1419,13 @@ function registerIpcHandlers(): void {
     const mcpConfigs = storage.listMcpServers();
     const mcpSnapshots = mcpManager.getSnapshots(mcpConfigs);
     const mcpTools = mcpManager.getActiveTools(mcpConfigs, settings.activeAgentMode);
+    const sandboxCaps = await detectSandboxCapabilitiesAsync();
     const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, {
       webSearch: webSearchRuntime,
       skills,
       mcpTools,
       mcpSnapshots,
+      sandboxCapabilities: sandboxCaps,
     });
     const allModels = storage.listModels();
     const targetModelId = requestedModelId ?? settings.activeModelId;
@@ -1427,11 +1454,13 @@ function registerIpcHandlers(): void {
     const mcpConfigs = storage.listMcpServers();
     const mcpSnapshots = mcpManager.getSnapshots(mcpConfigs);
     const mcpTools = mcpManager.getActiveTools(mcpConfigs, settings.activeAgentMode);
+    const sandboxCaps = await detectSandboxCapabilitiesAsync();
     const modeCfg = resolveAgentModeConfig(settings.activeAgentMode, settings, {
       webSearch: webSearchRuntime,
       skills,
       mcpTools,
       mcpSnapshots,
+      sandboxCapabilities: sandboxCaps,
     });
     const allModels = storage.listModels();
     const model =
@@ -1649,6 +1678,19 @@ function registerIpcHandlers(): void {
     // never observes a synchronous `run.error` before registering `runId`.
     setImmediate(() => {
       void (async () => {
+        let livePermissionPreset: PermissionPresetId = input.permissionPreset;
+        const runPresetSubscribers = new Set<(preset: PermissionPresetId) => void>();
+        const onPresetChanged = (nextPreset: PermissionPresetId) => {
+          livePermissionPreset = nextPreset;
+          for (const sub of Array.from(runPresetSubscribers)) {
+            try {
+              sub(nextPreset);
+            } catch {
+              // Ignore subscriber error
+            }
+          }
+        };
+        permissionPresetListeners.add(onPresetChanged);
         try {
           if (controller.signal.aborted) {
             emit({ type: 'run.cancelled', runId, conversationId: input.conversationId });
@@ -1736,6 +1778,7 @@ function registerIpcHandlers(): void {
             mcpTools,
             mcpSnapshots,
             hasUnmountedHistoricalTools,
+            sandboxCapabilities: sandboxCaps,
           });
 
           let runCompletedCleanly = false;
@@ -1753,6 +1796,13 @@ function registerIpcHandlers(): void {
             initialHistory,
             thinkingEffort: input.thinkingEffort,
             permissionPreset: input.permissionPreset,
+            getPermissionPreset: () => livePermissionPreset,
+            subscribePermissionPreset: (listener) => {
+              runPresetSubscribers.add(listener);
+              return () => {
+                runPresetSubscribers.delete(listener);
+              };
+            },
             workspaceRoot: input.agentMode === 'task' ? workspaceRoot : undefined,
             webSearch: webSearchRuntime?.context,
             documents:
@@ -1827,6 +1877,8 @@ function registerIpcHandlers(): void {
             });
           }
         } finally {
+          permissionPresetListeners.delete(onPresetChanged);
+          runPresetSubscribers.clear();
           activeRuns.delete(runId);
           if (activeRunByConv.get(input.conversationId) === runId) {
             activeRunByConv.delete(input.conversationId);

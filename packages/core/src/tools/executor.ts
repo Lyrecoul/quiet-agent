@@ -866,7 +866,9 @@ export class LocalWorkspaceToolExecutor {
           const rawCombined = parts.join('\n\n');
           const sandboxHint =
             isError && res.sandboxed && isLikelySandboxRestrictionError(rawCombined)
-              ? '\n\n[sandbox] 该命令在隔离沙盒内受限（只读文件系统或已禁用网络）。如需访问宿主机或外网，可在审批时勾选「沙盒外执行」。'
+              ? ctx.sandboxPolicy?.allowBypassInApproval !== false
+                ? '\n\n[sandbox] 该命令在隔离沙盒内受限（只读文件系统、家目录隔离或已禁用网络）。如确需访问宿主机或外网，可在调用 run_command 时设置 bypassSandbox: true 并填写 bypassReason 向用户申请沙盒外运行。'
+                : '\n\n[sandbox] 该命令在隔离沙盒内受限（只读文件系统、家目录隔离或已禁用网络）。当前安全设置已禁用「允许审批时单次绕过沙盒」，无法申请在沙盒外运行。'
               : '';
 
           const cmdPreview = command.length > 56 ? `${command.slice(0, 56)}…` : command;

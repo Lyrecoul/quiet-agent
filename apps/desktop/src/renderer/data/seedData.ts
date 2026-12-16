@@ -64,11 +64,13 @@ export interface ApprovalItemState {
   sandboxBackend?: SandboxBackend;
   sandboxNetworkAllowed?: boolean;
   canBypassSandbox?: boolean;
+  bypassSandboxRequested?: boolean;
+  bypassSandboxReason?: string;
   decisionModel?: DecisionModelAssessment;
   phase: 'evaluating' | 'pending' | 'resolved' | 'auto_approved';
   evaluatingModelName?: string;
   decision?: ApprovalDecision | 'auto_approved';
-  resolutionSource?: 'user' | 'decision_model' | 'rule';
+  resolutionSource?: 'user' | 'decision_model' | 'rule' | 'policy';
   feedback?: string;
   bypassSandbox?: boolean;
 }
@@ -285,10 +287,11 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
             sandboxBackend: item.sandboxBackend,
             phase: isAuto ? 'auto_approved' : 'resolved',
             decision: item.approvalAudit.decision,
-            resolutionSource:
-              item.approvalAudit.source === 'policy' ? 'rule' : item.approvalAudit.source,
+            resolutionSource: item.approvalAudit.source,
             feedback: item.approvalAudit.feedback,
             bypassSandbox: item.approvalAudit.bypassSandbox,
+            bypassSandboxRequested: item.approvalAudit.bypassSandboxRequested,
+            bypassSandboxReason: item.approvalAudit.bypassSandboxReason,
             decisionModel:
               item.approvalAudit.modelName !== undefined
                 ? {

@@ -97,12 +97,23 @@ export const MVP_WORKSPACE_TOOLS: LocalToolDefinition[] = [
   },
   {
     name: 'run_command',
-    description: 'Execute a shell command in the workspace root directory.',
+    description:
+      'Execute a shell command in the workspace root directory. When OS sandbox isolation is active, commands run inside the workspace sandbox by default; set bypassSandbox: true (with an optional concise bypassReason) only when host execution outside the sandbox is strictly required (always requires explicit user approval).',
     defaultRisk: 'command_sensitive',
     parameters: {
       type: 'object',
       properties: {
         command: { type: 'string', description: 'Shell command string.' },
+        bypassSandbox: {
+          type: 'boolean',
+          description:
+            'Optional. Request running this command outside the OS sandbox on the host when network access, host toolchains/sockets, or paths outside the workspace are strictly required. Always requires explicit user approval.',
+        },
+        bypassReason: {
+          type: 'string',
+          description:
+            'Optional concise reason explaining why this command must run outside the sandbox (displayed in the user approval prompt).',
+        },
       },
       required: ['command'],
     },

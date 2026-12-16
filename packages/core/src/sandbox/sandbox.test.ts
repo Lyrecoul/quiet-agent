@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildBwrapArgs,
   buildCommandSpawnSpec,
+  buildSandboxPromptGuidance,
   buildSanitizedEnv,
   buildSeatbeltProfile,
   isLikelySandboxRestrictionError,
@@ -214,5 +215,78 @@ describe('OS command sandbox engine', () => {
     expect(isLikelySandboxRestrictionError('Access is denied.')).toBe(true);
     expect(isLikelySandboxRestrictionError('拒绝访问。')).toBe(true);
     expect(isLikelySandboxRestrictionError('EPERM: operation not permitted')).toBe(true);
+  });
+
+  it('builds sandbox prompt guidance accurately for active, restricted, and disabled configurations', () => {
+    const activeCaps: SandboxCapabilities = {
+      platform: 'linux',
+      backend: 'bwrap',
+      available: true,
+      supportsNetworkIsolation: true,
+      supportsPidIsolation: true,
+      supportsReadIsolation: true,
+      binaryPath: '/usr/bin/bwrap',
+      detail: 'ready',
+    };
+    const unavailableCaps: SandboxCapabilities = {
+      platform: 'linux',
+      backend: 'none',
+      available: false,
+      supportsNetworkIsolation: false,
+      supportsPidIsolation: false,
+      supportsReadIsolation: false,
+      detail: 'none',
+    };
+
+    const allowBypassGuidance = buildSandboxPromptGuidance(
+      {
+        mode: 'workspace',
+        allowNetwork: false,
+        allowBypassInApproval: true,
+        stripSensitiveEnv: true,
+      },
+      activeCaps
+    );
+    expect(allowBypassGuidance).toContain('OS Sandbox Isolation (bwrap)');
+    expect(allowBypassGuidance).toContain('outbound network is blocked');
+    expect(allowBypassGuidance).toContain('bypassSandbox: true');
+    expect(allowBypassGuidance).toContain('bypassReason');
+
+    const disallowBypassGuidance = buildSandboxPromptGuidance(
+      {
+        mode: 'workspace',
+        allowNetwork: true,
+        allowBypassInApproval: false,
+        stripSensitiveEnv: false,
+      },
+      activeCaps
+    );
+    expect(disallowBypassGuidance).toContain('outbound network is allowed');
+    expect(disallowBypassGuidance).toContain('disabled by user security settings');
+    expect(disallowBypassGuidance).toContain('do NOT set `bypassSandbox: true`');
+
+    expect(
+      buildSandboxPromptGuidance(
+        {
+          mode: 'off',
+          allowNetwork: false,
+          allowBypassInApproval: true,
+          stripSensitiveEnv: true,
+        },
+        activeCaps
+      )
+    ).toBeUndefined();
+
+    expect(
+      buildSandboxPromptGuidance(
+        {
+          mode: 'workspace',
+          allowNetwork: false,
+          allowBypassInApproval: true,
+          stripSensitiveEnv: true,
+        },
+        unavailableCaps
+      )
+    ).toBeUndefined();
   });
 });

@@ -156,4 +156,54 @@ describe('Decision Model auto-approval evaluator', () => {
     expect(errRes.fallback).toBe(true);
     expect(errRes.reason).toContain('429');
   });
+
+  it('includes sandbox bypass request warning and agent bypassReason in the prompt sent to Decision Model', async () => {
+    let capturedPrompt = '';
+    const adapter = createMockDecisionAdapter(async function* (req) {
+      const userItem = req.items[0];
+      capturedPrompt = userItem?.type === 'user_message' ? userItem.text : '';
+      yield {
+        type: 'text.delta',
+        runId: req.runId,
+        itemId: 'dm_bypass',
+        delta: '{"verdict":"ask","confidence":0.75,"riskCategory":"package_or_network","reason":"申请沙盒外运行，建议人工确认"}',
+      };
+      yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+    });
+
+    const res = await evaluateWithDecisionModel({
+      runId: 'r4',
+      conversationId: 'c1',
+      callId: 'call_4',
+      toolName: 'run_command',
+      args: {
+        command: 'pnpm install',
+        bypassSandbox: true,
+        bypassReason: '需要访问 npm registry 拉取依赖',
+      },
+      riskLevel: 'network',
+      riskFlags: ['network', 'sandbox_bypass_requested'],
+      workspaceRoot: '/tmp/ws',
+      latestUserIntent: '安装新依赖',
+      sandboxPlanned: true,
+      sandboxBackend: 'bwrap',
+      sandboxNetworkAllowed: false,
+      bypassSandboxRequested: true,
+      bypassSandboxReason: '需要访问 npm registry 拉取依赖',
+      config: { mode: 'auto_approve', modelId: 'follow_active', minConfidence: 0.8, timeoutMs: 5_000 },
+      target: {
+        provider: baseProvider,
+        model: baseModel,
+        credentials: { mode: 'api_key', apiKey: 'test' },
+        adapter,
+      },
+      signal: new AbortController().signal,
+    });
+
+    expect(res.verdict).toBe('ask');
+    expect(capturedPrompt).toContain('BYPASS REQUESTED by agent');
+    expect(capturedPrompt).toContain('outside bwrap sandbox');
+    expect(capturedPrompt).toContain('需要访问 npm registry 拉取依赖');
+    expect(capturedPrompt).toContain('"bypassSandbox":true');
+  });
 });

@@ -356,8 +356,9 @@ export function evaluateToolPermission(input: {
   commandAnalysis?: CommandRiskAnalysis;
   sessionAllowedTools?: ReadonlySet<string>;
   persistentRules?: readonly ApprovalRule[];
+  bypassSandboxRequested?: boolean;
 }): PolicyEvaluationResult {
-  const { preset, toolName, riskLevel, args, sessionAllowedTools, persistentRules } = input;
+  const { preset, toolName, riskLevel, args, sessionAllowedTools, persistentRules, bypassSandboxRequested } = input;
   const analysis =
     input.commandAnalysis ??
     (toolName === 'run_command' ? analyzeCommandRisk(String(args?.command ?? '')) : undefined);
@@ -380,6 +381,24 @@ export function evaluateToolPermission(input: {
       riskFlags,
       matchedRuleId: matchedDeny.id,
       matchedBy: 'persistent_rule',
+    };
+  }
+
+  // 1b. Sandbox bypass requests ALWAYS escalate to explicit manual confirmation (never auto-approved by presets or rules).
+  if (bypassSandboxRequested && toolName === 'run_command') {
+    const escalatedFlags = riskFlags.includes('sandbox_bypass_requested')
+      ? riskFlags
+      : [...riskFlags, 'sandbox_bypass_requested'];
+    return {
+      action: 'ask',
+      riskLevel: riskLevel === 'command_safe' ? 'command_sensitive' : riskLevel,
+      reason: hardBlocked
+        ? 'Agent 申请在沙盒外执行高危指令，受硬安全规则保护，必须人工确认'
+        : 'Agent 申请在沙盒外（宿主机）运行此命令，需要人工确认',
+      eligibleForDecisionModel: !hardBlocked,
+      riskFlags: escalatedFlags,
+      suggestedRulePattern: undefined,
+      matchedBy: 'preset',
     };
   }
 

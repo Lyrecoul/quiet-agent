@@ -206,4 +206,78 @@ describe('permission policy engine', () => {
     expect(classifyCommandRisk('where node')).toBe('command_safe');
     expect(classifyCommandRisk('Get-ChildItem -Path C:\\projects')).toBe('command_safe');
   });
+
+  it('always escalates sandbox bypass requests to manual approval across presets and allow rules while keeping deny rules highest priority', () => {
+    const allowAndDenyRules: ApprovalRule[] = [
+      {
+        id: 'r_allow_pnpm',
+        action: 'allow',
+        toolName: 'run_command',
+        pattern: 'pnpm',
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'r_deny_push',
+        action: 'deny',
+        toolName: 'run_command',
+        pattern: 'git push',
+        createdAt: new Date().toISOString(),
+      },
+    ];
+    const sessionRules = new Set<string>([formatSessionRuleKey('run_command', 'ls')]);
+
+    // 1. Escalates even in turbo, bumps command_safe -> command_sensitive, clears suggestedRulePattern
+    const turboBypass = evaluateToolPermission({
+      preset: 'turbo',
+      toolName: 'run_command',
+      riskLevel: 'command_safe',
+      args: { command: 'ls -la', bypassSandbox: true },
+      sessionAllowedTools: sessionRules,
+      bypassSandboxRequested: true,
+    });
+    expect(turboBypass.action).toBe('ask');
+    expect(turboBypass.riskLevel).toBe('command_sensitive');
+    expect(turboBypass.riskFlags).toContain('sandbox_bypass_requested');
+    expect(turboBypass.suggestedRulePattern).toBeUndefined();
+    expect(turboBypass.eligibleForDecisionModel).toBe(true);
+
+    // 2. Escalates in auto, default, and review even when persistent/session allow rules match
+    for (const preset of ['auto', 'default', 'review'] as const) {
+      const res = evaluateToolPermission({
+        preset,
+        toolName: 'run_command',
+        riskLevel: 'network',
+        args: { command: 'pnpm install', bypassSandbox: true },
+        persistentRules: allowAndDenyRules,
+        bypassSandboxRequested: true,
+      });
+      expect(res.action).toBe('ask');
+      expect(res.riskLevel).toBe('network');
+      expect(res.riskFlags).toContain('sandbox_bypass_requested');
+      expect(res.suggestedRulePattern).toBeUndefined();
+    }
+
+    // 3. Hard-blocked destructive bypass requests remain ineligible for Decision Model
+    const hardBlockedBypass = evaluateToolPermission({
+      preset: 'auto',
+      toolName: 'run_command',
+      riskLevel: 'command_sensitive',
+      args: { command: 'rm -rf /tmp/something', bypassSandbox: true },
+      bypassSandboxRequested: true,
+    });
+    expect(hardBlockedBypass.action).toBe('ask');
+    expect(hardBlockedBypass.eligibleForDecisionModel).toBe(false);
+    expect(hardBlockedBypass.riskFlags).toContain('sandbox_bypass_requested');
+
+    // 4. Persistent deny rule ALWAYS wins even when bypassSandboxRequested is true
+    const deniedBypass = evaluateToolPermission({
+      preset: 'turbo',
+      toolName: 'run_command',
+      riskLevel: 'network',
+      args: { command: 'git push origin main', bypassSandbox: true },
+      persistentRules: allowAndDenyRules,
+      bypassSandboxRequested: true,
+    });
+    expect(deniedBypass.action).toBe('deny');
+  });
 });

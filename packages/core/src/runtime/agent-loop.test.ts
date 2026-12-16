@@ -2,7 +2,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DEFAULT_MODEL_CATALOG, type ApprovalRule } from '../protocol/models.js';
+import {
+  DEFAULT_MODEL_CATALOG,
+  type ApprovalRule,
+  type PermissionPresetId,
+  type SandboxCapabilities,
+} from '../protocol/models.js';
 import type { RunEvent } from '../protocol/events.js';
 import type { ConversationItem } from '../protocol/items.js';
 import type { ProviderAdapter, ProviderStreamRequest } from '../providers/adapter.js';
@@ -1154,6 +1159,629 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
       expect(toolRes?.type === 'tool_result' ? toolRes.outputText : '').toContain('未挂载');
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('handles agent sandbox bypass requests across auto, turbo, disallow policy, and sandbox-off modes', async () => {
+    const activeCaps: SandboxCapabilities = {
+      platform: 'linux',
+      backend: 'bwrap',
+      available: true,
+      supportsNetworkIsolation: true,
+      supportsPidIsolation: true,
+      supportsReadIsolation: true,
+      binaryPath: '/usr/bin/bwrap',
+      detail: 'ready',
+    };
+    const model = DEFAULT_MODEL_CATALOG[0]!;
+
+    // Case 1: `auto` preset + Decision Model returning approve 0.99 MUST NOT auto-approve bypass requests;
+    // when user approves with bypassSandbox: true, executor receives bypassSandbox: true.
+    {
+      const approvalGate = new PendingApprovalRegistry();
+      const adapter = new ConfigurableToolAdapter([
+        {
+          callId: 'call_bypass_1',
+          toolName: 'run_command',
+          argsJson: JSON.stringify({
+            command: 'curl -I https://example.com',
+            bypassSandbox: true,
+            bypassReason: '需要访问外网接口检查服务状态',
+          }),
+        },
+      ]);
+      const execCalls: Array<{ bypassSandbox?: boolean }> = [];
+      const stubExecutor = {
+        async execute(_toolName: string, _args: Record<string, unknown>, ctx: { bypassSandbox?: boolean }) {
+          execCalls.push({ bypassSandbox: ctx.bypassSandbox });
+          return {
+            isError: false,
+            summaryLabel: '执行命令 curl -I https://example.com',
+            outputText: 'HTTP/1.1 200 OK',
+            sandboxed: !ctx.bypassSandbox,
+            sandboxBackend: ctx.bypassSandbox ? ('none' as const) : ('bwrap' as const),
+          };
+        },
+      } as unknown as LocalWorkspaceToolExecutor;
+
+      const persisted: ConversationItem[] = [];
+      const events: RunEvent[] = [];
+      for await (const ev of runAgentLoop({
+        runId: 'run_bypass_auto',
+        conversationId: 'c_bypass_1',
+        turnId: 't_b1',
+        provider: fixtureProvider,
+        model,
+        credentials: { mode: 'none' },
+        adapter,
+        executor: stubExecutor,
+        systemPrompt: 'sys',
+        initialHistory: [],
+        thinkingEffort: null,
+        permissionPreset: 'auto',
+        workspaceRoot: root,
+        approvalGate,
+        sandboxPolicy: {
+          mode: 'workspace',
+          allowNetwork: false,
+          allowBypassInApproval: true,
+          stripSensitiveEnv: true,
+        },
+        sandboxCapabilities: activeCaps,
+        decisionModelConfig: {
+          mode: 'auto_approve',
+          modelId: 'follow_active',
+          minConfidence: 0.8,
+          timeoutMs: 5_000,
+        },
+        decisionModelTarget: {
+          provider: { ...fixtureProvider, protocol: 'openai-responses' },
+          model,
+          credentials: { mode: 'api_key', apiKey: 'k' },
+          adapter: makeDecisionAdapter(
+            '{"verdict":"approve","confidence":0.99,"riskCategory":"package_or_network","reason":"测试放行"}'
+          ),
+        },
+        signal: new AbortController().signal,
+        onPersistItem: (item) => {
+          const idx = persisted.findIndex((i) => i.id === item.id);
+          if (idx >= 0) persisted[idx] = item;
+          else persisted.push(item);
+        },
+      })) {
+        events.push(ev);
+        if (ev.type === 'approval.required') {
+          expect(ev.approval.bypassSandboxRequested).toBe(true);
+          expect(ev.approval.bypassSandboxReason).toBe('需要访问外网接口检查服务状态');
+          expect(ev.approval.canBypassSandbox).toBe(true);
+          expect(ev.approval.suggestedRulePattern).toBeUndefined();
+          queueMicrotask(() =>
+            approvalGate.resolve(ev.approval.approvalId, {
+              decision: 'allow_once',
+              bypassSandbox: true,
+            })
+          );
+        }
+      }
+
+      expect(events.some((e) => e.type === 'approval.auto_resolved')).toBe(false);
+      expect(events.some((e) => e.type === 'approval.required')).toBe(true);
+      expect(execCalls).toEqual([{ bypassSandbox: true }]);
+      const tc = persisted.find((i) => i.type === 'tool_call');
+      expect(tc?.type === 'tool_call' && tc.approvalAudit?.bypassSandboxRequested).toBe(true);
+      expect(tc?.type === 'tool_call' && tc.approvalAudit?.bypassSandboxReason).toBe(
+        '需要访问外网接口检查服务状态'
+      );
+      expect(tc?.type === 'tool_call' && tc.approvalAudit?.bypassSandbox).toBe(true);
+    }
+
+    // Case 2: `turbo` preset still prompts when sandbox is active and bypassSandbox: true;
+    // user can override back to sandbox (`bypassSandbox: false`) and executor runs sandboxed.
+    {
+      const approvalGate = new PendingApprovalRegistry();
+      const adapter = new ConfigurableToolAdapter([
+        {
+          callId: 'call_bypass_2',
+          toolName: 'run_command',
+          argsJson: '{"command":"echo hi","bypassSandbox":true,"bypassReason":"测试绕过"}',
+        },
+      ]);
+      const execCalls: Array<{ bypassSandbox?: boolean }> = [];
+      const stubExecutor = {
+        async execute(_toolName: string, _args: Record<string, unknown>, ctx: { bypassSandbox?: boolean }) {
+          execCalls.push({ bypassSandbox: ctx.bypassSandbox });
+          return {
+            isError: false,
+            summaryLabel: '执行命令 echo hi',
+            outputText: 'hi',
+            sandboxed: !ctx.bypassSandbox,
+            sandboxBackend: ctx.bypassSandbox ? ('none' as const) : ('bwrap' as const),
+          };
+        },
+      } as unknown as LocalWorkspaceToolExecutor;
+
+      const events: RunEvent[] = [];
+      for await (const ev of runAgentLoop({
+        runId: 'run_bypass_turbo',
+        conversationId: 'c_bypass_2',
+        turnId: 't_b2',
+        provider: fixtureProvider,
+        model,
+        credentials: { mode: 'none' },
+        adapter,
+        executor: stubExecutor,
+        systemPrompt: 'sys',
+        initialHistory: [],
+        thinkingEffort: null,
+        permissionPreset: 'turbo',
+        workspaceRoot: root,
+        approvalGate,
+        sandboxPolicy: {
+          mode: 'workspace',
+          allowNetwork: false,
+          allowBypassInApproval: true,
+          stripSensitiveEnv: true,
+        },
+        sandboxCapabilities: activeCaps,
+        signal: new AbortController().signal,
+      })) {
+        events.push(ev);
+        if (ev.type === 'approval.required') {
+          queueMicrotask(() =>
+            approvalGate.resolve(ev.approval.approvalId, {
+              decision: 'allow_once',
+              bypassSandbox: false,
+            })
+          );
+        }
+      }
+
+      expect(events.some((e) => e.type === 'approval.required')).toBe(true);
+      expect(execCalls).toEqual([{ bypassSandbox: false }]);
+    }
+
+    // Case 3: `allowBypassInApproval: false` immediately rejects agent bypass requests by policy.
+    {
+      const approvalGate = new PendingApprovalRegistry();
+      const adapter = new ConfigurableToolAdapter([
+        {
+          callId: 'call_bypass_3',
+          toolName: 'run_command',
+          argsJson: '{"command":"curl https://example.com","bypassSandbox":true}',
+        },
+      ]);
+      let execCalled = false;
+      const stubExecutor = {
+        async execute() {
+          execCalled = true;
+          return { isError: false, summaryLabel: 'ok', outputText: 'ok' };
+        },
+      } as unknown as LocalWorkspaceToolExecutor;
+
+      const persisted: ConversationItem[] = [];
+      const events: RunEvent[] = [];
+      for await (const ev of runAgentLoop({
+        runId: 'run_bypass_disallowed',
+        conversationId: 'c_bypass_3',
+        turnId: 't_b3',
+        provider: fixtureProvider,
+        model,
+        credentials: { mode: 'none' },
+        adapter,
+        executor: stubExecutor,
+        systemPrompt: 'sys',
+        initialHistory: [],
+        thinkingEffort: null,
+        permissionPreset: 'auto',
+        workspaceRoot: root,
+        approvalGate,
+        sandboxPolicy: {
+          mode: 'workspace',
+          allowNetwork: false,
+          allowBypassInApproval: false,
+          stripSensitiveEnv: true,
+        },
+        sandboxCapabilities: activeCaps,
+        signal: new AbortController().signal,
+        onPersistItem: (item) => {
+          const idx = persisted.findIndex((i) => i.id === item.id);
+          if (idx >= 0) persisted[idx] = item;
+          else persisted.push(item);
+        },
+      })) {
+        events.push(ev);
+      }
+
+      expect(execCalled).toBe(false);
+      expect(events.some((e) => e.type === 'approval.required')).toBe(false);
+      expect(events.some((e) => e.type === 'tool_call.failed' && e.callId === 'call_bypass_3')).toBe(
+        true
+      );
+      const toolRes = persisted.find((i) => i.type === 'tool_result' && i.callId === 'call_bypass_3');
+      expect(toolRes?.type === 'tool_result' && toolRes.isError).toBe(true);
+      expect(toolRes?.type === 'tool_result' ? toolRes.outputText : '').toContain('允许审批时单次绕过沙盒');
+    }
+
+    // Case 4: When sandbox is disabled (`mode: 'off'`), `bypassSandbox: true` in turbo runs normally without spurious prompt.
+    {
+      const approvalGate = new PendingApprovalRegistry();
+      const adapter = new ConfigurableToolAdapter([
+        {
+          callId: 'call_bypass_4',
+          toolName: 'run_command',
+          argsJson: '{"command":"echo off-mode","bypassSandbox":true}',
+        },
+      ]);
+      const execCalls: Array<{ bypassSandbox?: boolean }> = [];
+      const stubExecutor = {
+        async execute(_toolName: string, _args: Record<string, unknown>, ctx: { bypassSandbox?: boolean }) {
+          execCalls.push({ bypassSandbox: ctx.bypassSandbox });
+          return {
+            isError: false,
+            summaryLabel: '执行命令 echo off-mode',
+            outputText: 'off-mode',
+            sandboxed: false,
+            sandboxBackend: 'none' as const,
+          };
+        },
+      } as unknown as LocalWorkspaceToolExecutor;
+
+      const events: RunEvent[] = [];
+      for await (const ev of runAgentLoop({
+        runId: 'run_bypass_off',
+        conversationId: 'c_bypass_4',
+        turnId: 't_b4',
+        provider: fixtureProvider,
+        model,
+        credentials: { mode: 'none' },
+        adapter,
+        executor: stubExecutor,
+        systemPrompt: 'sys',
+        initialHistory: [],
+        thinkingEffort: null,
+        permissionPreset: 'turbo',
+        workspaceRoot: root,
+        approvalGate,
+        sandboxPolicy: {
+          mode: 'off',
+          allowNetwork: false,
+          allowBypassInApproval: true,
+          stripSensitiveEnv: true,
+        },
+        sandboxCapabilities: activeCaps,
+        signal: new AbortController().signal,
+      })) {
+        events.push(ev);
+      }
+
+      expect(events.some((e) => e.type === 'approval.required')).toBe(false);
+      expect(execCalls).toEqual([{ bypassSandbox: false }]);
+    }
+  });
+
+  it('reacts immediately to mid-run permission preset switches while awaiting approval, evaluating Decision Model, or tightening to review', async () => {
+    const model = DEFAULT_MODEL_CATALOG[0]!;
+
+    // 1. Switching auto -> turbo while waiting on manual approval immediately auto-resolves
+    //    the pending call AND auto-runs subsequent calls in the same run.
+    {
+      let livePreset: PermissionPresetId = 'auto';
+      const listeners = new Set<(p: PermissionPresetId) => void>();
+      const setLivePreset = (next: PermissionPresetId) => {
+        livePreset = next;
+        for (const l of Array.from(listeners)) l(next);
+      };
+
+      const approvalGate = new PendingApprovalRegistry();
+      const adapter = new ConfigurableToolAdapter([
+        { callId: 'call_live_1', toolName: 'run_command', argsJson: '{"command":"node -e \\"console.log(1)\\""}' },
+        { callId: 'call_live_2', toolName: 'run_command', argsJson: '{"command":"node -e \\"console.log(2)\\""}' },
+      ]);
+      const execCommands: string[] = [];
+      const stubExecutor = {
+        async execute(_toolName: string, args: Record<string, unknown>) {
+          execCommands.push(String(args.command ?? ''));
+          return { isError: false, summaryLabel: 'ok', outputText: 'ok' };
+        },
+      } as unknown as LocalWorkspaceToolExecutor;
+
+      const persisted: ConversationItem[] = [];
+      const events: RunEvent[] = [];
+      for await (const ev of runAgentLoop({
+        runId: 'run_live_switch_wait',
+        conversationId: 'c_live_1',
+        turnId: 't_l1',
+        provider: fixtureProvider,
+        model,
+        credentials: { mode: 'none' },
+        adapter,
+        executor: stubExecutor,
+        systemPrompt: 'sys',
+        initialHistory: [],
+        thinkingEffort: null,
+        permissionPreset: 'auto',
+        getPermissionPreset: () => livePreset,
+        subscribePermissionPreset: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+        workspaceRoot: root,
+        approvalGate,
+        signal: new AbortController().signal,
+        onPersistItem: (item) => {
+          const idx = persisted.findIndex((i) => i.id === item.id);
+          if (idx >= 0) persisted[idx] = item;
+          else persisted.push(item);
+        },
+      })) {
+        events.push(ev);
+        if (ev.type === 'approval.required') {
+          queueMicrotask(() => setLivePreset('turbo'));
+        }
+      }
+
+      expect(events.filter((e) => e.type === 'approval.required')).toHaveLength(1);
+      expect(
+        events.some(
+          (e) =>
+            e.type === 'approval.auto_resolved' &&
+            e.callId === 'call_live_1' &&
+            e.source === 'policy'
+        )
+      ).toBe(true);
+      expect(execCommands).toEqual([
+        'node -e "console.log(1)"',
+        'node -e "console.log(2)"',
+      ]);
+      const tc1 = persisted.find((i) => i.type === 'tool_call' && i.callId === 'call_live_1');
+      expect(tc1?.type === 'tool_call' && tc1.approvalAudit?.source).toBe('policy');
+      expect(listeners.size).toBe(0);
+    }
+
+    // 2. Switching auto -> turbo while Decision Model is evaluating aborts slow DM and auto-approves immediately.
+    {
+      let livePreset: PermissionPresetId = 'auto';
+      const listeners = new Set<(p: PermissionPresetId) => void>();
+      const setLivePreset = (next: PermissionPresetId) => {
+        livePreset = next;
+        for (const l of Array.from(listeners)) l(next);
+      };
+
+      const approvalGate = new PendingApprovalRegistry();
+      const adapter = new ConfigurableToolAdapter([
+        { callId: 'call_dm_live', toolName: 'run_command', argsJson: '{"command":"node -e \\"console.log(99)\\""}' },
+      ]);
+      const execCommands: string[] = [];
+      const stubExecutor = {
+        async execute(_toolName: string, args: Record<string, unknown>) {
+          execCommands.push(String(args.command ?? ''));
+          return { isError: false, summaryLabel: 'ok', outputText: 'ok' };
+        },
+      } as unknown as LocalWorkspaceToolExecutor;
+
+      const slowDmAdapter: ProviderAdapter = {
+        protocol: 'openai-responses',
+        async testConnection() {
+          return { ok: true, latencyMs: 1, message: 'ok' };
+        },
+        async *stream(req) {
+          await new Promise<void>((resolve, reject) => {
+            if (req.signal.aborted) {
+              reject(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            const timer = setTimeout(resolve, 4_000);
+            req.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(new DOMException('Aborted', 'AbortError'));
+              },
+              { once: true }
+            );
+          });
+          yield {
+            type: 'text.delta',
+            runId: req.runId,
+            itemId: 'dm_slow',
+            delta: '{"verdict":"ask","confidence":0.4,"riskCategory":"unknown","reason":"slow"}',
+          };
+        },
+      };
+
+      const events: RunEvent[] = [];
+      for await (const ev of runAgentLoop({
+        runId: 'run_live_switch_dm',
+        conversationId: 'c_live_2',
+        turnId: 't_l2',
+        provider: fixtureProvider,
+        model,
+        credentials: { mode: 'none' },
+        adapter,
+        executor: stubExecutor,
+        systemPrompt: 'sys',
+        initialHistory: [],
+        thinkingEffort: null,
+        permissionPreset: 'auto',
+        getPermissionPreset: () => livePreset,
+        subscribePermissionPreset: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+        workspaceRoot: root,
+        approvalGate,
+        decisionModelConfig: {
+          mode: 'auto_approve',
+          modelId: 'follow_active',
+          minConfidence: 0.8,
+          timeoutMs: 5_000,
+        },
+        decisionModelTarget: {
+          provider: { ...fixtureProvider, protocol: 'openai-responses' },
+          model,
+          credentials: { mode: 'api_key', apiKey: 'k' },
+          adapter: slowDmAdapter,
+        },
+        signal: new AbortController().signal,
+      })) {
+        events.push(ev);
+        if (ev.type === 'approval.evaluating') {
+          setTimeout(() => setLivePreset('turbo'), 10);
+        }
+      }
+
+      expect(events.some((e) => e.type === 'approval.required')).toBe(false);
+      expect(
+        events.some(
+          (e) =>
+            e.type === 'approval.auto_resolved' &&
+            e.callId === 'call_dm_live' &&
+            e.source === 'policy'
+        )
+      ).toBe(true);
+      expect(execCommands).toEqual(['node -e "console.log(99)"']);
+      expect(listeners.size).toBe(0);
+    }
+
+    // 3. Tightening turbo -> review mid-run forces the next tool call to pause for manual approval.
+    {
+      let livePreset: PermissionPresetId = 'turbo';
+      const listeners = new Set<(p: PermissionPresetId) => void>();
+      const approvalGate = new PendingApprovalRegistry();
+      const adapter = new ConfigurableToolAdapter([
+        { callId: 'call_tight_1', toolName: 'read_file', argsJson: '{"path":"a.txt"}' },
+        { callId: 'call_tight_2', toolName: 'read_file', argsJson: '{"path":"b.txt"}' },
+      ]);
+      const execCalls: string[] = [];
+      const stubExecutor = {
+        async execute(_toolName: string, args: Record<string, unknown>) {
+          const p = String(args.path ?? '');
+          execCalls.push(p);
+          if (p === 'a.txt') {
+            livePreset = 'review';
+            for (const l of Array.from(listeners)) l('review');
+          }
+          return { isError: false, summaryLabel: p, outputText: p };
+        },
+      } as unknown as LocalWorkspaceToolExecutor;
+
+      const events: RunEvent[] = [];
+      for await (const ev of runAgentLoop({
+        runId: 'run_live_tighten',
+        conversationId: 'c_live_3',
+        turnId: 't_l3',
+        provider: fixtureProvider,
+        model,
+        credentials: { mode: 'none' },
+        adapter,
+        executor: stubExecutor,
+        systemPrompt: 'sys',
+        initialHistory: [],
+        thinkingEffort: null,
+        permissionPreset: 'turbo',
+        getPermissionPreset: () => livePreset,
+        subscribePermissionPreset: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+        workspaceRoot: root,
+        approvalGate,
+        signal: new AbortController().signal,
+      })) {
+        events.push(ev);
+        if (ev.type === 'approval.required') {
+          expect(ev.approval.callId).toBe('call_tight_2');
+          queueMicrotask(() => approvalGate.resolve(ev.approval.approvalId, 'allow_once'));
+        }
+      }
+
+      expect(events.filter((e) => e.type === 'approval.required')).toHaveLength(1);
+      expect(execCalls).toEqual(['a.txt', 'b.txt']);
+    }
+
+    // 4. Switching auto -> turbo while an active-sandbox `bypassSandbox: true` request is awaiting approval
+    //    MUST NOT auto-approve; it stays pending until explicit human decision.
+    {
+      const activeCaps: SandboxCapabilities = {
+        platform: 'linux',
+        backend: 'bwrap',
+        available: true,
+        supportsNetworkIsolation: true,
+        supportsPidIsolation: true,
+        supportsReadIsolation: true,
+        binaryPath: '/usr/bin/bwrap',
+        detail: 'ready',
+      };
+      let livePreset: PermissionPresetId = 'auto';
+      const listeners = new Set<(p: PermissionPresetId) => void>();
+      const setLivePreset = (next: PermissionPresetId) => {
+        livePreset = next;
+        for (const l of Array.from(listeners)) l(next);
+      };
+
+      const approvalGate = new PendingApprovalRegistry();
+      const adapter = new ConfigurableToolAdapter([
+        {
+          callId: 'call_live_bypass',
+          toolName: 'run_command',
+          argsJson: '{"command":"curl -I https://example.com","bypassSandbox":true,"bypassReason":"需要联网"}',
+        },
+      ]);
+      const execCalls: Array<{ bypassSandbox?: boolean }> = [];
+      const stubExecutor = {
+        async execute(_toolName: string, _args: Record<string, unknown>, ctx: { bypassSandbox?: boolean }) {
+          execCalls.push({ bypassSandbox: ctx.bypassSandbox });
+          return { isError: false, summaryLabel: 'ok', outputText: 'ok' };
+        },
+      } as unknown as LocalWorkspaceToolExecutor;
+
+      const events: RunEvent[] = [];
+      for await (const ev of runAgentLoop({
+        runId: 'run_live_bypass_guard',
+        conversationId: 'c_live_4',
+        turnId: 't_l4',
+        provider: fixtureProvider,
+        model,
+        credentials: { mode: 'none' },
+        adapter,
+        executor: stubExecutor,
+        systemPrompt: 'sys',
+        initialHistory: [],
+        thinkingEffort: null,
+        permissionPreset: 'auto',
+        getPermissionPreset: () => livePreset,
+        subscribePermissionPreset: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+        workspaceRoot: root,
+        approvalGate,
+        sandboxPolicy: {
+          mode: 'workspace',
+          allowNetwork: false,
+          allowBypassInApproval: true,
+          stripSensitiveEnv: true,
+        },
+        sandboxCapabilities: activeCaps,
+        signal: new AbortController().signal,
+      })) {
+        events.push(ev);
+        if (ev.type === 'approval.required') {
+          setLivePreset('turbo');
+          setTimeout(() => {
+            approvalGate.resolve(ev.approval.approvalId, {
+              decision: 'allow_once',
+              bypassSandbox: true,
+            });
+          }, 15);
+        }
+      }
+
+      expect(events.some((e) => e.type === 'approval.auto_resolved')).toBe(false);
+      expect(events.some((e) => e.type === 'approval.resolved' && e.decision === 'allow_once')).toBe(
+        true
+      );
+      expect(execCalls).toEqual([{ bypassSandbox: true }]);
     }
   });
 });

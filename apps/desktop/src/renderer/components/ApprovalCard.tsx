@@ -72,6 +72,7 @@ const RISK_FLAG_LABELS: Record<string, string> = {
   sensitive_path: '涉及敏感路径',
   network: '涉及外网访问',
   registry_mutation: '修改注册表',
+  sandbox_bypass_requested: '申请沙盒外运行',
 };
 
 const HARD_BLOCK_FLAGS = new Set([
@@ -146,12 +147,14 @@ function getResolvedStatusMeta(approval: ApprovalItemState, compact = false): {
   isRejected: boolean;
   isAutoDm: boolean;
   isAutoRule: boolean;
+  isAutoPolicy: boolean;
   label: string;
   tone: 'danger' | 'accent' | 'success';
 } {
   const isRejected = approval.decision === 'reject';
   const isAutoDm = approval.phase === 'auto_approved' && approval.resolutionSource === 'decision_model';
   const isAutoRule = approval.phase === 'auto_approved' && approval.resolutionSource === 'rule';
+  const isAutoPolicy = approval.phase === 'auto_approved' && approval.resolutionSource === 'policy';
 
   let label: string;
   if (isAutoDm) {
@@ -161,6 +164,8 @@ function getResolvedStatusMeta(approval: ApprovalItemState, compact = false): {
     label = compact ? `AI 放行${pct}` : `决策模型放行${pct ? ` ·${pct}` : ''}`;
   } else if (isAutoRule) {
     label = compact ? '规则放行' : '规则自动放行';
+  } else if (isAutoPolicy) {
+    label = compact ? '自动放行' : '权限策略自动放行';
   } else if (approval.decision) {
     label = compact ? COMPACT_DECISION_LABELS[approval.decision] : DECISION_LABELS[approval.decision];
   } else {
@@ -171,6 +176,7 @@ function getResolvedStatusMeta(approval: ApprovalItemState, compact = false): {
     isRejected,
     isAutoDm,
     isAutoRule,
+    isAutoPolicy,
     label,
     tone: isRejected ? 'danger' : isAutoDm ? 'accent' : 'success',
   };
@@ -203,9 +209,17 @@ function ApprovalAuditDetails({ approval }: { approval: ApprovalItemState }) {
               {approval.bypassSandbox
                 ? '沙盒外（宿主机直跑）'
                 : approval.sandboxPlanned
-                  ? `隔离沙盒 · ${approval.sandboxBackend ?? 'os'}`
+                  ? approval.bypassSandboxRequested && approval.decision !== 'reject'
+                    ? `隔离沙盒 · ${approval.sandboxBackend ?? 'os'}（已改为沙盒内执行）`
+                    : `隔离沙盒 · ${approval.sandboxBackend ?? 'os'}`
                   : '宿主机'}
             </span>
+          </div>
+        )}
+        {approval.bypassSandboxRequested && (
+          <div className="approval-meta-line">
+            <span className="approval-meta-k">沙盒申请</span>
+            <span>{approval.bypassSandboxReason || 'Agent 申请在沙盒外执行'}</span>
           </div>
         )}
         {approval.reason && (
@@ -605,11 +619,17 @@ export const ApprovalCard = memo(function ApprovalCard({
   onResolve,
   queueLabel,
 }: ApprovalCardProps) {
-  const [bypassSandbox, setBypassSandbox] = useState(false);
+  const [bypassSandbox, setBypassSandbox] = useState(() =>
+    Boolean(approval.bypassSandboxRequested && approval.canBypassSandbox)
+  );
   const [showRejectNote, setShowRejectNote] = useState(false);
   const [rejectNote, setRejectNote] = useState('');
   const [expandedDetail, setExpandedDetail] = useState(false);
   const [expandedResolved, setExpandedResolved] = useState(false);
+
+  useEffect(() => {
+    setBypassSandbox(Boolean(approval.bypassSandboxRequested && approval.canBypassSandbox));
+  }, [approval.id, approval.bypassSandboxRequested, approval.canBypassSandbox]);
 
   const meta = TOOL_META[approval.toolName] ?? {
     label: `调用工具 ${approval.toolName}`,
@@ -687,6 +707,12 @@ export const ApprovalCard = memo(function ApprovalCard({
         <div className="approval-resolved-shell" aria-hidden={!expandedResolved}>
           <div className="approval-resolved-inner">
             <div className="approval-resolved-body">
+              {approval.bypassSandboxRequested && (
+                <div className="approval-meta-line">
+                  <span className="approval-meta-k">沙盒申请</span>
+                  <span>{approval.bypassSandboxReason || 'Agent 申请在沙盒外执行'}</span>
+                </div>
+              )}
               {approval.reason && (
                 <div className="approval-meta-line">
                   <span className="approval-meta-k">策略说明</span>
@@ -866,7 +892,11 @@ export const ApprovalCard = memo(function ApprovalCard({
   };
 
   return (
-    <div className={`approval-card pending${isHighDanger ? ' high-danger' : ''}`}>
+    <div
+      className={`approval-card pending${isHighDanger ? ' high-danger' : ''}${
+        approval.bypassSandboxRequested && !isHighDanger ? ' bypass-requested' : ''
+      }`}
+    >
       {/* Header Row */}
       <div className="approval-card-head">
         <div className="approval-head-left">
@@ -919,6 +949,24 @@ export const ApprovalCard = memo(function ApprovalCard({
 
       {/* Policy Reason, Rule Scope Preview & Decision Model Assessment */}
       <div className="approval-insights">
+        {approval.bypassSandboxRequested && (
+          <div className={`approval-bypass-request-box${bypassSandbox ? '' : ' overridden'}`}>
+            <ShieldOff size={13} strokeWidth={1.75} style={{ flexShrink: 0, marginTop: 1.5 }} />
+            <div className="approval-bypass-content">
+              <div className="approval-bypass-head">
+                <span>
+                  {bypassSandbox
+                    ? 'Agent 申请在沙盒外（宿主机）运行此命令'
+                    : '已切换回沙盒内执行（忽略沙盒外申请）'}
+                </span>
+                <span className="approval-bypass-note">单次生效 · 不会保存为自动放行规则</span>
+              </div>
+              {approval.bypassSandboxReason && (
+                <div className="approval-bypass-reason">{approval.bypassSandboxReason}</div>
+              )}
+            </div>
+          </div>
+        )}
         {approval.reason && <div className="approval-reason-line">{approval.reason}</div>}
         {canRememberRule && approval.toolName === 'run_command' && approval.suggestedRulePattern && (
           <div className="approval-rule-hint">
@@ -1029,10 +1077,12 @@ export const ApprovalCard = memo(function ApprovalCard({
           </button>
           <button
             type="button"
-            className="btn-subtle"
+            className={
+              bypassSandbox ? 'btn-bypass' : canRememberRule ? 'btn-subtle' : 'btn-primary'
+            }
             onClick={() => submitDecision('allow_once')}
           >
-            允许一次
+            {bypassSandbox ? '沙盒外运行一次' : '允许一次'}
           </button>
           {canRememberRule && (
             <>

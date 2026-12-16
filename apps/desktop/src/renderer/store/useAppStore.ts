@@ -2934,6 +2934,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             sandboxBackend: ev.approval.sandboxBackend,
             sandboxNetworkAllowed: ev.approval.sandboxNetworkAllowed,
             canBypassSandbox: ev.approval.canBypassSandbox,
+            bypassSandboxRequested: ev.approval.bypassSandboxRequested,
+            bypassSandboxReason: ev.approval.bypassSandboxReason,
             decisionModel: ev.approval.decisionModel,
             phase: 'pending',
           };
@@ -2943,7 +2945,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...t,
             traceRunning: true,
             traceOpen: true,
-            traceSummary: `等待审批：${ev.approval.toolName}`,
+            traceSummary: ev.approval.bypassSandboxRequested
+              ? '等待审批：申请沙盒外运行'
+              : `等待审批：${ev.approval.toolName}`,
             approvals: list,
           };
         });
@@ -2989,8 +2993,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         patchTurn((t) => {
           const list = t.approvals ? [...t.approvals] : [];
           const existingIdx = list.findIndex((a) => a.callId === ev.callId);
+          const existing = existingIdx >= 0 ? list[existingIdx] : undefined;
           const entry: ApprovalItemState = {
-            id: `auto_${ev.callId}`,
+            ...existing,
+            id: existing?.id ?? `auto_${ev.callId}`,
             callId: ev.callId,
             runId: ev.runId,
             toolName: ev.toolName,
@@ -2999,7 +3005,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             reason: ev.reason,
             sandboxPlanned: ev.sandboxPlanned,
             sandboxBackend: ev.sandboxBackend,
-            decisionModel: ev.decisionModel,
+            decisionModel: ev.decisionModel ?? existing?.decisionModel,
             phase: 'auto_approved',
             decision: 'auto_approved',
             resolutionSource: ev.source,
@@ -3009,6 +3015,15 @@ export const useAppStore = create<AppState>((set, get) => ({
           return {
             ...t,
             approvals: list,
+          };
+        });
+        set((s) => {
+          const stillPending = (s.turnsByConv[convId] ?? []).some((t) =>
+            (t.approvals ?? []).some((a) => a.phase === 'pending')
+          );
+          return {
+            pendingApprovalConvId:
+              s.pendingApprovalConvId === convId && !stillPending ? null : s.pendingApprovalConvId,
           };
         });
         break;

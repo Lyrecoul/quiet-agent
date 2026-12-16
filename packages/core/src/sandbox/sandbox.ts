@@ -884,3 +884,38 @@ export function isLikelySandboxRestrictionError(outputText: string): boolean {
     outputText
   );
 }
+
+/**
+ * Builds concise runtime system prompt guidance describing active OS sandbox boundaries
+ * and how the model should request running a command outside the sandbox when genuinely needed.
+ */
+export function buildSandboxPromptGuidance(
+  policy?: SandboxPolicyConfig,
+  capabilities?: SandboxCapabilities
+): string | undefined {
+  if (policy?.mode !== 'workspace' || !capabilities?.available) {
+    return undefined;
+  }
+
+  const networkStatus = policy.allowNetwork ? 'allowed' : 'blocked';
+  const envNotice = policy.stripSensitiveEnv
+    ? 'sensitive credential/session environment variables (API keys, tokens, SSH/D-Bus sockets) are stripped'
+    : 'host environment variables are inherited';
+  const bypassAllowed = policy.allowBypassInApproval !== false;
+
+  const lines = [
+    `OS Sandbox Isolation (${capabilities.backend}): \`run_command\` executes inside a workspace sandbox by default — write access is restricted to the bound workspace and \`/tmp\`, home directory reads are isolated, outbound network is ${networkStatus}, and ${envNotice}.`,
+  ];
+
+  if (bypassAllowed) {
+    lines.push(
+      'Run commands inside the sandbox by default. Only set `bypassSandbox: true` with a concise `bypassReason` on `run_command` when host or network access blocked by the sandbox is genuinely required (or after a sandboxed command fails due to sandbox restrictions). Every bypass request requires explicit human approval, runs for that single command only, and should execute the minimal command needed without chaining unrelated steps.'
+    );
+  } else {
+    lines.push(
+      'Sandbox bypass in approval is disabled by user security settings; do NOT set `bypassSandbox: true` because it will be rejected by policy.'
+    );
+  }
+
+  return lines.join(' ');
+}

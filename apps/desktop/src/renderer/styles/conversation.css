@@ -1520,6 +1520,10 @@ button.trace-web-item-title:hover {
   border-left-color: var(--status-danger);
   border-color: color-mix(in srgb, var(--status-danger) 28%, var(--border-default));
 }
+.approval-card.pending.bypass-requested {
+  border-left-color: var(--status-warning);
+  border-color: color-mix(in srgb, var(--status-warning) 30%, var(--border-default));
+}
 
 .approval-card-head {
   display: flex;
@@ -1686,6 +1690,49 @@ button.trace-web-item-title:hover {
 .approval-reason-line {
   font-size: 12px;
   color: var(--text-muted);
+  line-height: 1.45;
+}
+.approval-bypass-request-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--status-warning) 7%, var(--bg-canvas));
+  border: 1px solid color-mix(in srgb, var(--status-warning) 26%, var(--border-subtle));
+  color: var(--status-warning);
+  transition: background var(--duration-fast), border-color var(--duration-fast), color var(--duration-fast);
+}
+.approval-bypass-request-box.overridden {
+  background: var(--bg-canvas);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+.approval-bypass-content {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.approval-bypass-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.approval-bypass-note {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.approval-bypass-reason {
+  font-size: 12px;
+  color: var(--text-secondary);
   line-height: 1.45;
 }
 .approval-rule-hint {
@@ -1983,9 +2030,34 @@ button.trace-web-item-title:hover {
     opacity var(--duration-base) var(--ease-out);
 }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+.btn-bypass {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--status-warning) 16%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--status-warning) 36%, transparent);
+  color: var(--status-warning);
+  transition:
+    background var(--duration-fast),
+    border-color var(--duration-fast),
+    opacity var(--duration-base) var(--ease-out);
+}
+.btn-bypass:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-warning) 24%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--status-warning) 50%, transparent);
+}
 .btn-ghost svg,
 .btn-subtle svg,
-.btn-primary svg {
+.btn-primary svg,
+.btn-bypass svg {
   flex-shrink: 0;
   display: block;
 }

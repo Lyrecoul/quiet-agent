@@ -70,6 +70,8 @@ export interface ToolApprovalAudit {
   reason?: string;
   feedback?: string;
   bypassSandbox?: boolean;
+  bypassSandboxRequested?: boolean;
+  bypassSandboxReason?: string;
   modelName?: string;
   confidence?: number;
 }

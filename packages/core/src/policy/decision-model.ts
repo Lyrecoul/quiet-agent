@@ -30,6 +30,8 @@ export interface DecisionModelEvaluationInput {
   sandboxPlanned: boolean;
   sandboxBackend: SandboxBackend;
   sandboxNetworkAllowed: boolean;
+  bypassSandboxRequested?: boolean;
+  bypassSandboxReason?: string;
   config: DecisionModelConfig;
   target: DecisionModelTarget;
   /** Optional custom system prompt override for the decision model gatekeeper. */
@@ -44,7 +46,22 @@ function truncateString(text: string, maxLen: number): string {
 
 function summarizeArgsForPrompt(toolName: string, args: Record<string, unknown>): string {
   if (toolName === 'run_command') {
-    return JSON.stringify({ command: truncateString(String(args.command ?? ''), 800) });
+    const payload: Record<string, unknown> = {
+      command: truncateString(String(args.command ?? ''), 800),
+    };
+    if (args.bypassSandbox === true || args.bypass_sandbox === true) {
+      payload.bypassSandbox = true;
+      const rawReason =
+        typeof args.bypassReason === 'string'
+          ? args.bypassReason
+          : typeof args.bypass_reason === 'string'
+            ? args.bypass_reason
+            : '';
+      if (rawReason.trim()) {
+        payload.bypassReason = truncateString(rawReason.trim(), 240);
+      }
+    }
+    return JSON.stringify(payload);
   }
   if (toolName === 'write_file') {
     const content = String(args.content ?? '');
@@ -141,7 +158,13 @@ export async function evaluateWithDecisionModel(
     `Workspace root: ${input.workspaceRoot ?? '(unbound)'}`,
     `Execution sandbox: ${
       input.sandboxPlanned
-        ? `enabled (${input.sandboxBackend}, network=${input.sandboxNetworkAllowed ? 'allowed' : 'blocked'})`
+        ? input.bypassSandboxRequested
+          ? `BYPASS REQUESTED by agent (will run directly on host outside ${input.sandboxBackend} sandbox if approved)${
+              input.bypassSandboxReason
+                ? `; agent reason: ${truncateString(input.bypassSandboxReason, 240)}`
+                : ''
+            }`
+          : `enabled (${input.sandboxBackend}, network=${input.sandboxNetworkAllowed ? 'allowed' : 'blocked'})`
         : 'disabled (host execution)'
     }`,
     `Arguments: ${summarizeArgsForPrompt(input.toolName, input.args)}`,

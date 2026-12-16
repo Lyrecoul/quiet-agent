@@ -50,6 +50,10 @@ export interface ApprovalRequestPayload {
   sandboxBackend?: SandboxBackend;
   sandboxNetworkAllowed?: boolean;
   canBypassSandbox?: boolean;
+  /** True when the model explicitly requested running this command outside the OS sandbox. */
+  bypassSandboxRequested?: boolean;
+  /** Optional concise reason supplied by the model for requesting sandbox bypass. */
+  bypassSandboxReason?: string;
   /** Optional AI risk evaluation from the Decision Model. */
   decisionModel?: DecisionModelAssessment;
 }
@@ -126,7 +130,7 @@ export type RunEvent =
       toolName: string;
       riskLevel: ToolRiskLevel;
       commandOrTarget: string;
-      source: 'decision_model' | 'rule';
+      source: 'decision_model' | 'rule' | 'policy';
       reason: string;
       sandboxPlanned?: boolean;
       sandboxBackend?: SandboxBackend;

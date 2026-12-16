@@ -1136,7 +1136,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                       <div>
                         <div className="setting-row-title">允许审批时单次绕过沙盒</div>
                         <div className="setting-row-desc">
-                          在行内审批卡片提供「沙盒外执行」选项，便于临时运行依赖外网或宿主机的命令
+                          允许 Agent 申请或用户在行内审批卡片勾选「沙盒外执行」，便于临时运行依赖外网或宿主机的命令
                         </div>
                       </div>
                       <button

@@ -10,6 +10,7 @@ import {
   analyzeCommandRisk,
   evaluateToolPermission,
   formatSessionRuleKey,
+  type PolicyEvaluationResult,
 } from '../policy/permissions.js';
 import {
   evaluateWithDecisionModel,
@@ -114,6 +115,10 @@ export interface AgentLoopParams {
   initialHistory: ConversationItem[];
   thinkingEffort: ThinkingEffort | null;
   permissionPreset: PermissionPresetId;
+  /** Optional dynamic getter for live mid-run permission preset changes (e.g. switching to `turbo`). */
+  getPermissionPreset?: () => PermissionPresetId;
+  /** Optional subscription for mid-run permission preset changes, returning an unsubscribe callback. */
+  subscribePermissionPreset?: (listener: (preset: PermissionPresetId) => void) => () => void;
   workspaceRoot?: string;
   webSearch?: WebSearchExecutionContext;
   documents?: DocumentExecutionContext;
@@ -166,6 +171,21 @@ function formatApprovalTarget(toolName: string, args: Record<string, unknown>): 
   }
   if (typeof args.path === 'string') return `${toolName} · ${args.path}`;
   return `${toolName}(${JSON.stringify(args).slice(0, 80)})`;
+}
+
+function extractSandboxBypassRequest(args: Record<string, unknown>): {
+  requested: boolean;
+  reason?: string;
+} {
+  const requested = args.bypassSandbox === true || args.bypass_sandbox === true;
+  const rawReason =
+    typeof args.bypassReason === 'string'
+      ? args.bypassReason
+      : typeof args.bypass_reason === 'string'
+        ? args.bypass_reason
+        : undefined;
+  const reason = rawReason?.trim() ? rawReason.trim().slice(0, 240) : undefined;
+  return { requested, reason };
 }
 
 function getLatestUserIntent(history: readonly ConversationItem[]): string | undefined {
@@ -295,6 +315,8 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   const tools = params.tools ?? MVP_WORKSPACE_TOOLS;
   const allowedToolNames = new Set(tools.map((t) => t.name));
   const executor = params.executor ?? new LocalWorkspaceToolExecutor();
+  const resolvePermissionPreset = (): PermissionPresetId =>
+    params.getPermissionPreset?.() ?? permissionPreset;
   const sessionAllowedTools = params.sessionAllowedTools ?? new Set<string>();
   const persistentRules: ApprovalRule[] = [...(params.persistentRules ?? [])];
   const sandboxCaps = params.sandboxCapabilities ?? detectSandboxCapabilities();
@@ -736,16 +758,6 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         tools.find((t) => t.name === tc.toolName)?.defaultRisk ??
         'command_sensitive';
 
-      const policy = evaluateToolPermission({
-        preset: permissionPreset,
-        toolName: tc.toolName,
-        riskLevel,
-        args: parsedArgs,
-        commandAnalysis,
-        sessionAllowedTools,
-        persistentRules,
-      });
-
       const targetLabel = formatApprovalTarget(tc.toolName, parsedArgs);
       const isCommandTool = tc.toolName === 'run_command';
       const sandboxPlanned = Boolean(
@@ -755,6 +767,27 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       const canBypassSandbox = Boolean(
         sandboxPlanned && (sandboxPolicy?.allowBypassInApproval ?? true)
       );
+      const bypassReq = isCommandTool
+        ? extractSandboxBypassRequest(parsedArgs)
+        : { requested: false };
+      const bypassSandboxRequested = Boolean(sandboxPlanned && bypassReq.requested);
+      const bypassSandboxReason = bypassSandboxRequested ? bypassReq.reason : undefined;
+
+      const evaluatePolicyForPreset = (preset: PermissionPresetId): PolicyEvaluationResult =>
+        evaluateToolPermission({
+          preset,
+          toolName: tc.toolName,
+          riskLevel,
+          args: parsedArgs,
+          commandAnalysis,
+          sessionAllowedTools,
+          persistentRules,
+          bypassSandboxRequested,
+        });
+
+      const activePreset = resolvePermissionPreset();
+      const policy = evaluatePolicyForPreset(activePreset);
+      const effectiveRiskLevel = policy.riskLevel;
 
       let bypassSandbox = false;
       let approvalAudit: ToolApprovalAudit | undefined;
@@ -765,8 +798,10 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           decision: 'reject',
           source: 'rule',
           reason: policy.reason,
+          bypassSandboxRequested: bypassSandboxRequested || undefined,
+          bypassSandboxReason,
         };
-        persist({ ...tc, status: 'rejected', riskLevel, approvalAudit });
+        persist({ ...tc, status: 'rejected', riskLevel: effectiveRiskLevel, approvalAudit });
         yield {
           type: 'tool_call.failed',
           runId,
@@ -789,6 +824,41 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         continue;
       }
 
+      // Case 1b: Agent requested sandbox bypass while user policy forbids bypass in approval
+      if (bypassSandboxRequested && !canBypassSandbox) {
+        const denyReason = '当前安全设置已禁止沙盒外运行申请';
+        approvalAudit = {
+          decision: 'reject',
+          source: 'policy',
+          reason: denyReason,
+          bypassSandboxRequested: true,
+          bypassSandboxReason,
+        };
+        persist({ ...tc, status: 'rejected', riskLevel: effectiveRiskLevel, approvalAudit });
+        const errMessage = '当前安全设置已禁止「允许审批时单次绕过沙盒」，已拒绝沙盒外运行申请。';
+        yield {
+          type: 'tool_call.failed',
+          runId,
+          itemId: tc.id,
+          callId: tc.callId,
+          errorMessage: errMessage,
+        };
+        const policyBlockedResult: ToolResultItem = {
+          id: `${stepTurnId}_res_${tc.callId}`,
+          conversationId,
+          turnId: stepTurnId,
+          createdAt: new Date().toISOString(),
+          type: 'tool_result',
+          callId: tc.callId,
+          toolName: tc.toolName,
+          outputText:
+            '工具调用被本地安全策略拒绝：当前设置已禁用「允许审批时单次绕过沙盒」，无法在沙盒外运行命令。请改用沙盒内可执行的方案，或提示用户在「设置 → 权限与安全」中开启「允许审批时单次绕过沙盒」。',
+          isError: true,
+        };
+        persist(policyBlockedResult);
+        continue;
+      }
+
       // Case 2: Allowed directly by persistent or session allow rule
       if (policy.action === 'allow' && (policy.matchedBy === 'persistent_rule' || policy.matchedBy === 'session_rule')) {
         approvalAudit = {
@@ -801,7 +871,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           runId,
           callId: tc.callId,
           toolName: tc.toolName,
-          riskLevel,
+          riskLevel: effectiveRiskLevel,
           commandOrTarget: targetLabel,
           source: 'rule',
           reason: policy.reason,
@@ -813,14 +883,14 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       // Case 3: Needs evaluation or manual user approval
       if (policy.action === 'ask') {
         let dmAssessment: DecisionModelAssessment | undefined;
-        let autoApprovedByDecisionModel = false;
+        let autoApproved = false;
 
         const shouldInvokeDecisionModel = Boolean(
           decisionModelConfig &&
             decisionModelConfig.mode !== 'off' &&
             policy.eligibleForDecisionModel &&
             decisionModelTarget &&
-            (permissionPreset === 'auto' || permissionPreset === 'default')
+            (activePreset === 'auto' || activePreset === 'default')
         );
 
         if (shouldInvokeDecisionModel && decisionModelTarget && decisionModelConfig) {
@@ -833,24 +903,59 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
             modelName: decisionModelTarget.model.displayName,
           };
 
-          dmAssessment = await evaluateWithDecisionModel({
-            runId,
-            conversationId,
-            callId: tc.callId,
-            toolName: tc.toolName,
-            args: parsedArgs,
-            riskLevel,
-            riskFlags: policy.riskFlags ?? [],
-            workspaceRoot,
-            latestUserIntent,
-            sandboxPlanned,
-            sandboxBackend: sandboxPlanned ? sandboxCaps.backend : 'none',
-            sandboxNetworkAllowed,
-            config: decisionModelConfig,
-            target: decisionModelTarget,
-            systemPrompt: decisionModelSystemPrompt,
-            signal,
+          const dmController = new AbortController();
+          const onRunAbortDm = () => dmController.abort();
+          if (signal.aborted) {
+            dmController.abort();
+          } else {
+            signal.addEventListener('abort', onRunAbortDm, { once: true });
+          }
+
+          let dmAutoPolicy: PolicyEvaluationResult | undefined;
+          const unsubDmPreset = params.subscribePermissionPreset?.((nextPreset) => {
+            const nextPolicy = evaluatePolicyForPreset(nextPreset);
+            if (nextPolicy.action === 'allow') {
+              dmAutoPolicy = nextPolicy;
+              dmController.abort();
+            }
           });
+
+          const immediateDmPolicy = evaluatePolicyForPreset(resolvePermissionPreset());
+          if (immediateDmPolicy.action === 'allow') {
+            dmAutoPolicy = immediateDmPolicy;
+            dmController.abort();
+          }
+
+          try {
+            dmAssessment = await evaluateWithDecisionModel({
+              runId,
+              conversationId,
+              callId: tc.callId,
+              toolName: tc.toolName,
+              args: parsedArgs,
+              riskLevel: effectiveRiskLevel,
+              riskFlags: policy.riskFlags ?? [],
+              workspaceRoot,
+              latestUserIntent,
+              sandboxPlanned,
+              sandboxBackend: sandboxPlanned ? sandboxCaps.backend : 'none',
+              sandboxNetworkAllowed,
+              bypassSandboxRequested,
+              bypassSandboxReason,
+              config: decisionModelConfig,
+              target: decisionModelTarget,
+              systemPrompt: decisionModelSystemPrompt,
+              signal: dmController.signal,
+            });
+          } catch (err) {
+            if (signal.aborted || !dmAutoPolicy) {
+              throw err;
+            }
+          } finally {
+            signal.removeEventListener('abort', onRunAbortDm);
+            unsubDmPreset?.();
+          }
+
           if (signal.aborted) {
             for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
               yield fev;
@@ -859,41 +964,65 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
             return;
           }
 
-          const canAutoApprove =
-            permissionPreset === 'auto' &&
-            decisionModelConfig.mode === 'auto_approve' &&
-            !commandAnalysis?.hardBlockedFromAutoApprove &&
-            dmAssessment.verdict === 'approve' &&
-            dmAssessment.confidence >= decisionModelConfig.minConfidence;
-
-          if (canAutoApprove) {
-            autoApprovedByDecisionModel = true;
+          const postDmPreset = resolvePermissionPreset();
+          const postDmPolicy = dmAutoPolicy ?? evaluatePolicyForPreset(postDmPreset);
+          if (postDmPolicy.action === 'allow') {
+            autoApproved = true;
             approvalAudit = {
               decision: 'auto_approved',
-              source: 'decision_model',
-              reason: dmAssessment.reason,
-              modelName: dmAssessment.modelName,
-              confidence: dmAssessment.confidence,
+              source: 'policy',
+              reason: postDmPolicy.reason,
             };
             yield {
               type: 'approval.auto_resolved',
               runId,
               callId: tc.callId,
               toolName: tc.toolName,
-              riskLevel,
+              riskLevel: effectiveRiskLevel,
               commandOrTarget: targetLabel,
-              source: 'decision_model',
-              reason: dmAssessment.reason,
+              source: 'policy',
+              reason: postDmPolicy.reason,
               sandboxPlanned,
               sandboxBackend: sandboxPlanned ? sandboxCaps.backend : 'none',
-              decisionModel: dmAssessment,
             };
+          } else {
+            const canAutoApprove =
+              postDmPreset === 'auto' &&
+              decisionModelConfig.mode === 'auto_approve' &&
+              !bypassSandboxRequested &&
+              !commandAnalysis?.hardBlockedFromAutoApprove &&
+              dmAssessment?.verdict === 'approve' &&
+              dmAssessment.confidence >= decisionModelConfig.minConfidence;
+
+            if (canAutoApprove && dmAssessment) {
+              autoApproved = true;
+              approvalAudit = {
+                decision: 'auto_approved',
+                source: 'decision_model',
+                reason: dmAssessment.reason,
+                modelName: dmAssessment.modelName,
+                confidence: dmAssessment.confidence,
+              };
+              yield {
+                type: 'approval.auto_resolved',
+                runId,
+                callId: tc.callId,
+                toolName: tc.toolName,
+                riskLevel: effectiveRiskLevel,
+                commandOrTarget: targetLabel,
+                source: 'decision_model',
+                reason: dmAssessment.reason,
+                sandboxPlanned,
+                sandboxBackend: sandboxPlanned ? sandboxCaps.backend : 'none',
+                decisionModel: dmAssessment,
+              };
+            }
           }
         }
 
-        if (!autoApprovedByDecisionModel) {
+        if (!autoApproved) {
           const approvalId = `appr_${runId}_${tc.callId}`;
-          persist({ ...tc, status: 'awaiting_approval', riskLevel });
+          persist({ ...tc, status: 'awaiting_approval', riskLevel: effectiveRiskLevel });
           yield {
             type: 'approval.required',
             runId,
@@ -902,7 +1031,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
               runId,
               callId: tc.callId,
               toolName: tc.toolName,
-              riskLevel,
+              riskLevel: effectiveRiskLevel,
               commandOrTarget: targetLabel,
               reason: policy.reason,
               args: parsedArgs,
@@ -913,78 +1042,151 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
               sandboxBackend: sandboxPlanned ? sandboxCaps.backend : 'none',
               sandboxNetworkAllowed,
               canBypassSandbox,
+              bypassSandboxRequested: bypassSandboxRequested || undefined,
+              bypassSandboxReason,
               decisionModel: dmAssessment,
             },
           };
 
-          const resolution = await approvalGate.waitForDecision(approvalId, signal);
-          const decision = resolution.decision;
-          bypassSandbox = Boolean(resolution.bypassSandbox && canBypassSandbox);
-
-          let ruleAdded: ApprovalRule | undefined;
-          if (decision === 'allow_session') {
-            const pattern = resolution.rulePattern ?? policy.suggestedRulePattern;
-            sessionAllowedTools.add(formatSessionRuleKey(tc.toolName, pattern));
-          } else if (decision === 'allow_always') {
-            const pattern = resolution.rulePattern ?? policy.suggestedRulePattern;
-            // Persist rule & also allow for current session immediately
-            sessionAllowedTools.add(formatSessionRuleKey(tc.toolName, pattern));
-            ruleAdded = {
-              id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              action: 'allow',
-              toolName: tc.toolName,
-              pattern,
-              createdAt: new Date().toISOString(),
-            };
-            persistentRules.push(ruleAdded);
-            onAddApprovalRule?.(ruleAdded);
+          const waitController = new AbortController();
+          const onRunAbortWait = () => waitController.abort();
+          if (signal.aborted) {
+            waitController.abort();
+          } else {
+            signal.addEventListener('abort', onRunAbortWait, { once: true });
           }
 
-          approvalAudit = {
-            decision,
-            source: 'user',
-            reason: policy.reason,
-            feedback: resolution.feedback?.trim() || undefined,
-            bypassSandbox,
-            modelName: dmAssessment?.modelName,
-            confidence: dmAssessment?.confidence,
-          };
+          let waitAutoPolicy: PolicyEvaluationResult | undefined;
+          const unsubWaitPreset = params.subscribePermissionPreset?.((nextPreset) => {
+            const nextPolicy = evaluatePolicyForPreset(nextPreset);
+            if (nextPolicy.action === 'allow') {
+              waitAutoPolicy = nextPolicy;
+              waitController.abort();
+            }
+          });
 
-          yield {
-            type: 'approval.resolved',
-            runId,
-            approvalId,
-            decision,
-            feedback: approvalAudit.feedback,
-            bypassSandbox,
-            ruleAdded,
-          };
+          const immediateWaitPolicy = evaluatePolicyForPreset(resolvePermissionPreset());
+          if (immediateWaitPolicy.action === 'allow') {
+            waitAutoPolicy = immediateWaitPolicy;
+            waitController.abort();
+          }
 
-          if (decision === 'reject') {
-            persist({ ...tc, status: 'rejected', riskLevel, approvalAudit });
-            const errMsg = approvalAudit.feedback
-              ? `用户已拒绝执行该工具调用。用户说明：${approvalAudit.feedback}`
-              : '用户已拒绝执行该工具调用。';
-            yield {
-              type: 'tool_call.failed',
-              runId,
-              itemId: tc.id,
-              callId: tc.callId,
-              errorMessage: errMsg,
+          let resolution: ApprovalResolution | undefined;
+          try {
+            resolution = await approvalGate.waitForDecision(approvalId, waitController.signal);
+          } catch (err) {
+            if (signal.aborted || !waitAutoPolicy) {
+              throw err;
+            }
+          } finally {
+            signal.removeEventListener('abort', onRunAbortWait);
+            unsubWaitPreset?.();
+          }
+
+          if (signal.aborted) {
+            for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+              yield fev;
+            }
+            yield { type: 'run.cancelled', runId, conversationId };
+            return;
+          }
+
+          if (waitAutoPolicy) {
+            approvalAudit = {
+              decision: 'auto_approved',
+              source: 'policy',
+              reason: waitAutoPolicy.reason,
+              modelName: dmAssessment?.modelName,
+              confidence: dmAssessment?.confidence,
             };
-            const rejectedResult: ToolResultItem = {
-              id: `${stepTurnId}_res_${tc.callId}`,
-              conversationId,
-              turnId: stepTurnId,
-              createdAt: new Date().toISOString(),
-              type: 'tool_result',
+            yield {
+              type: 'approval.auto_resolved',
+              runId,
               callId: tc.callId,
               toolName: tc.toolName,
-              outputText: errMsg,
-              isError: true,
+              riskLevel: effectiveRiskLevel,
+              commandOrTarget: targetLabel,
+              source: 'policy',
+              reason: waitAutoPolicy.reason,
+              sandboxPlanned,
+              sandboxBackend: sandboxPlanned ? sandboxCaps.backend : 'none',
+              decisionModel: dmAssessment,
             };
-            persist(rejectedResult);
-            continue;
+          } else if (resolution) {
+            const decision = resolution.decision;
+            bypassSandbox = Boolean(resolution.bypassSandbox && canBypassSandbox);
+
+            let ruleAdded: ApprovalRule | undefined;
+            if (decision === 'allow_session') {
+              const pattern = resolution.rulePattern ?? policy.suggestedRulePattern;
+              sessionAllowedTools.add(formatSessionRuleKey(tc.toolName, pattern));
+            } else if (decision === 'allow_always') {
+              const pattern = resolution.rulePattern ?? policy.suggestedRulePattern;
+              // Persist rule & also allow for current session immediately
+              sessionAllowedTools.add(formatSessionRuleKey(tc.toolName, pattern));
+              ruleAdded = {
+                id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                action: 'allow',
+                toolName: tc.toolName,
+                pattern,
+                createdAt: new Date().toISOString(),
+              };
+              persistentRules.push(ruleAdded);
+              onAddApprovalRule?.(ruleAdded);
+            }
+
+            approvalAudit = {
+              decision,
+              source: 'user',
+              reason: policy.reason,
+              feedback: resolution.feedback?.trim() || undefined,
+              bypassSandbox,
+              bypassSandboxRequested: bypassSandboxRequested || undefined,
+              bypassSandboxReason,
+              modelName: dmAssessment?.modelName,
+              confidence: dmAssessment?.confidence,
+            };
+
+            yield {
+              type: 'approval.resolved',
+              runId,
+              approvalId,
+              decision,
+              feedback: approvalAudit.feedback,
+              bypassSandbox,
+              ruleAdded,
+            };
+
+            if (decision === 'reject') {
+              persist({ ...tc, status: 'rejected', riskLevel: effectiveRiskLevel, approvalAudit });
+              const errMsg = bypassSandboxRequested
+                ? approvalAudit.feedback
+                  ? `用户已拒绝沙盒外运行申请。用户说明：${approvalAudit.feedback}`
+                  : '用户已拒绝沙盒外运行申请。'
+                : approvalAudit.feedback
+                  ? `用户已拒绝执行该工具调用。用户说明：${approvalAudit.feedback}`
+                  : '用户已拒绝执行该工具调用。';
+              yield {
+                type: 'tool_call.failed',
+                runId,
+                itemId: tc.id,
+                callId: tc.callId,
+                errorMessage: errMsg,
+              };
+              const rejectedResult: ToolResultItem = {
+                id: `${stepTurnId}_res_${tc.callId}`,
+                conversationId,
+                turnId: stepTurnId,
+                createdAt: new Date().toISOString(),
+                type: 'tool_result',
+                callId: tc.callId,
+                toolName: tc.toolName,
+                outputText: errMsg,
+                isError: true,
+              };
+              persist(rejectedResult);
+              continue;
+            }
           }
         }
       }
@@ -998,7 +1200,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         ...tc,
         status: 'running',
         summaryLabel: runningSummaryLabel,
-        riskLevel,
+        riskLevel: effectiveRiskLevel,
         sandboxed: isCommandTool ? willRunSandboxed : undefined,
         sandboxBackend: isCommandTool ? (willRunSandboxed ? sandboxCaps.backend : 'none') : undefined,
         approvalAudit,
@@ -1088,7 +1290,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           status: 'failed',
           durationMs,
           summaryLabel: res.summaryLabel,
-          riskLevel,
+          riskLevel: effectiveRiskLevel,
           sandboxed: res.sandboxed,
           sandboxBackend: res.sandboxBackend,
           approvalAudit,
@@ -1109,7 +1311,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           durationMs,
           summaryLabel: res.summaryLabel,
           artifactId: res.artifact?.id,
-          riskLevel,
+          riskLevel: effectiveRiskLevel,
           sandboxed: res.sandboxed,
           sandboxBackend: res.sandboxBackend,
           approvalAudit,
