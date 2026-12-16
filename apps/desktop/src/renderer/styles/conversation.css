@@ -2446,3 +2446,599 @@ button.trace-web-item-title:hover {
   margin-bottom: 0;
 }
 
+/* =========================================================================
+   1. Live Working Focus Phase & Subhint
+   ========================================================================= */
+.trace-live-subhint {
+  max-width: 240px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+.trace-phase-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 2px;
+  margin-top: 2px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.trace-phase-row svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.trace-working-foot {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+/* =========================================================================
+   2. Inline To-Do / Steps Checklist Card
+   ========================================================================= */
+.todo-card {
+  margin: 0 0 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 58%, var(--bg-canvas));
+  overflow: hidden;
+  transition: border-color var(--duration-fast);
+}
+.todo-card:hover {
+  border-color: var(--border-default);
+}
+.todo-card-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  text-align: left;
+  transition: background var(--duration-fast);
+}
+.todo-card-head:hover {
+  background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
+}
+.todo-card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.todo-card-head-ico {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.todo-card-title {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.todo-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.todo-card-count {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.todo-card-progress {
+  width: 44px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+.todo-card-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transition: width 240ms var(--ease-decel);
+}
+.todo-card.is-all-done .todo-card-progress-fill {
+  background: var(--status-success);
+}
+.todo-card-chevron {
+  color: var(--text-muted);
+  transition: transform var(--duration-base) var(--ease-out);
+}
+.todo-card.is-collapsed .todo-card-chevron {
+  transform: rotate(-90deg);
+}
+.todo-card-body-shell {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 260ms var(--ease-decel), opacity 200ms var(--ease-out);
+}
+.todo-card.is-collapsed .todo-card-body-shell {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+.todo-card-body-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.todo-card-list {
+  list-style: none;
+  margin: 0;
+  padding: 2px 12px 10px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.todo-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  padding: 2px 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.todo-item-ico-slot {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.todo-status-ico.done {
+  color: var(--status-success);
+  opacity: 0.85;
+}
+.todo-status-ico.pending {
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+.todo-status-ico.skipped {
+  color: var(--text-muted);
+  opacity: 0.65;
+}
+.todo-status-ico.failed {
+  color: var(--status-danger);
+}
+.todo-item.is-done .todo-item-title {
+  color: var(--text-muted);
+}
+.todo-item.is-in_progress .todo-item-title {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.todo-item.is-skipped .todo-item-title {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+.todo-item.is-failed .todo-item-title {
+  color: var(--status-danger);
+}
+.todo-item-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+.todo-item-note {
+  max-width: 180px;
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+/* 2x2 pulsing grid matching active working step indicator */
+@keyframes todoDotPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.05); }
+}
+.todo-pulse-grid {
+  width: 11px;
+  height: 11px;
+  display: grid;
+  grid-template-columns: repeat(2, 4px);
+  grid-template-rows: repeat(2, 4px);
+  gap: 3px;
+}
+.todo-pulse-grid span {
+  border-radius: 99px;
+  background: var(--accent);
+  animation: todoDotPulse 1.2s ease-in-out infinite;
+}
+.todo-pulse-grid span:nth-child(2) { animation-delay: 0.18s; }
+.todo-pulse-grid span:nth-child(3) { animation-delay: 0.36s; }
+.todo-pulse-grid span:nth-child(4) { animation-delay: 0.54s; }
+
+/* =========================================================================
+   3. Changed Outputs Overview & Unified Diff View
+   ========================================================================= */
+.outputs-overview-card {
+  margin: 14px 0 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 55%, var(--bg-canvas));
+  overflow: hidden;
+  transition: border-color var(--duration-fast);
+}
+.outputs-overview-card:hover {
+  border-color: var(--border-default);
+}
+.outputs-overview-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  text-align: left;
+  transition: background var(--duration-fast);
+}
+.outputs-overview-head:hover {
+  background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
+}
+.outputs-overview-head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.outputs-overview-ico {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.outputs-overview-title {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.outputs-overview-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.outputs-overview-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.outputs-diff-totals,
+.output-line-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+.diff-stat-add {
+  color: var(--status-success);
+  font-weight: 500;
+}
+.diff-stat-del {
+  color: var(--status-danger);
+  font-weight: 500;
+}
+.outputs-overview-chevron {
+  color: var(--text-muted);
+  transition: transform var(--duration-base) var(--ease-out);
+}
+.outputs-overview-card.is-collapsed .outputs-overview-chevron {
+  transform: rotate(-90deg);
+}
+.outputs-overview-body-shell {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 260ms var(--ease-decel), opacity 200ms var(--ease-out);
+}
+.outputs-overview-card.is-collapsed .outputs-overview-body-shell {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+.outputs-overview-body-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.outputs-overview-list {
+  border-top: 1px solid var(--border-subtle);
+  padding: 4px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.output-file-block {
+  border-radius: var(--radius-xs);
+}
+.output-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 3px 4px;
+  border-radius: var(--radius-xs);
+  transition: background var(--duration-fast);
+}
+.output-row:hover {
+  background: var(--bg-surface);
+}
+.output-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.output-badge.created {
+  background: color-mix(in srgb, var(--status-success) 12%, transparent);
+  color: var(--status-success);
+}
+.output-badge.modified {
+  background: color-mix(in srgb, var(--status-warning) 12%, transparent);
+  color: var(--status-warning);
+}
+.output-badge.chart,
+.output-badge.widget {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.output-file-link {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  flex: 1 1 auto;
+  text-align: left;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.output-file-link:not(.static):hover .output-file-base {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.output-file-dir {
+  color: var(--text-muted);
+  flex-shrink: 1;
+}
+.output-file-base {
+  color: var(--text-primary);
+  font-weight: 500;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.output-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.output-edit-count {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+}
+.output-diff-btn,
+.output-split-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  transition: background var(--duration-fast), color var(--duration-fast), border-color var(--duration-fast);
+}
+.output-diff-btn:hover,
+.output-split-btn:hover,
+.output-diff-btn.active {
+  background: var(--bg-elevated);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+.output-diff-chev {
+  transition: transform 180ms var(--ease-out);
+}
+.output-diff-chev.open {
+  transform: rotate(90deg);
+}
+.output-inline-diff-wrap {
+  margin: 4px 4px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+.diff-view {
+  max-height: 280px;
+  overflow: auto;
+  background: var(--bg-code);
+  padding: 6px 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  user-select: text;
+}
+.diff-line {
+  padding: 0 10px;
+  white-space: pre;
+  color: var(--text-secondary);
+}
+.diff-line.header {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.diff-line.hunk {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  margin: 2px 0;
+}
+.diff-line.add {
+  color: var(--status-success);
+  background: color-mix(in srgb, var(--status-success) 10%, transparent);
+}
+.diff-line.del {
+  color: var(--status-danger);
+  background: color-mix(in srgb, var(--status-danger) 10%, transparent);
+}
+
+/* =========================================================================
+   4. Right-Side Quick Navigation Rail & Floating Glass Popover
+   ========================================================================= */
+.quick-nav-anchor {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 18;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: auto;
+}
+.quick-nav-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding: 6px 2px;
+  transition: opacity 150ms var(--ease-out);
+}
+.quick-nav-anchor.is-expanded .quick-nav-rail {
+  opacity: 0;
+  pointer-events: none;
+}
+.quick-nav-rail-btn {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 24px;
+  height: 14px;
+  padding: 0 2px;
+}
+.quick-nav-tick {
+  display: block;
+  width: 10px;
+  height: 2.5px;
+  border-radius: 99px;
+  background: var(--text-muted);
+  opacity: 0.36;
+  transition: width 160ms var(--ease-out), opacity 160ms var(--ease-out), background 160ms var(--ease-out);
+}
+.quick-nav-rail-btn:hover .quick-nav-tick {
+  width: 14px;
+  opacity: 0.72;
+}
+.quick-nav-rail-btn.active .quick-nav-tick {
+  width: 16px;
+  opacity: 1;
+  background: var(--accent);
+}
+.quick-nav-rail-btn.streaming .quick-nav-tick {
+  opacity: 0.9;
+}
+
+.quick-nav-popover {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%) translateX(6px) scale(0.97);
+  transform-origin: right center;
+  width: 236px;
+  max-height: min(62vh, 420px);
+  padding: 6px;
+  border-radius: var(--radius-md);
+  background: var(--glass-bg);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-popover), var(--glass-specular);
+  opacity: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  transition:
+    opacity 160ms var(--ease-out),
+    transform 200ms var(--ease-decel);
+}
+.quick-nav-anchor.is-expanded .quick-nav-popover {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(-50%) translateX(0) scale(1);
+}
+.quick-nav-list {
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  scrollbar-width: thin;
+}
+.quick-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-height: 26px;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  font-size: 12px;
+  color: var(--text-secondary);
+  text-align: right;
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.quick-nav-item:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+.quick-nav-item.active {
+  color: var(--accent);
+  font-weight: 500;
+}
+.quick-nav-label {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.quick-nav-item .quick-nav-tick {
+  width: 10px;
+  flex-shrink: 0;
+  opacity: 0.4;
+}
+.quick-nav-item:hover .quick-nav-tick {
+  opacity: 0.78;
+}
+.quick-nav-item.active .quick-nav-tick {
+  width: 14px;
+  opacity: 1;
+  background: var(--accent);
+}
+.quick-nav-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--accent);
+  flex-shrink: 0;
+  animation: todoDotPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes navTargetFlash {
+  0% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.user-bubble.is-nav-target {
+  animation: navTargetFlash 900ms var(--ease-out);
+}
+
+

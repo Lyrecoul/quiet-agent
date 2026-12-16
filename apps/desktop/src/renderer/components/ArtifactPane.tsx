@@ -10,6 +10,8 @@ import { HighlightedCode } from './HighlightedCode';
 import { InteractiveChartCard } from './InteractiveChartCard';
 import { InteractiveWidgetCard } from './InteractiveWidgetCard';
 import { ErrorBoundary } from './ErrorBoundary';
+import { UnifiedDiffView } from './TurnOutputsOverview';
+import { GlisseSegmented } from './GlisseSegmented';
 
 export function ArtifactPane() {
   const artifacts = useAppStore((s) => s.artifacts);
@@ -17,8 +19,10 @@ export function ArtifactPane() {
   const activeArtifactId = useAppStore((s) => s.activeArtifactId);
   const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
   const artifactPaneWidthPx = useAppStore((s) => s.artifactPaneWidthPx);
+  const artifactViewModeById = useAppStore((s) => s.artifactViewModeById);
 
   const openArtifact = useAppStore((s) => s.openArtifact);
+  const setArtifactViewMode = useAppStore((s) => s.setArtifactViewMode);
   const closeArtifact = useAppStore((s) => s.closeArtifact);
   const toggleArtifactPane = useAppStore((s) => s.toggleArtifactPane);
   const setArtifactPaneWidth = useAppStore((s) => s.setArtifactPaneWidth);
@@ -251,15 +255,42 @@ export function ArtifactPane() {
           <div className="artifact-body" ref={bodyRef}>
             {activeDoc ? (
               <div className="artifact-doc">
-                {activeDoc.filePath && (
-                  <div
-                    className="mono"
-                    style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 14 }}
-                  >
-                    {activeDoc.filePath}
+                {(activeDoc.filePath || activeDoc.diff) && (
+                  <div className="artifact-doc-meta-bar">
+                    <div className="artifact-doc-path-group">
+                      {activeDoc.filePath && (
+                        <span className="artifact-doc-path mono truncate" title={activeDoc.filePath}>
+                          {activeDoc.filePath}
+                        </span>
+                      )}
+                      {(activeDoc.addedLines !== undefined || activeDoc.removedLines !== undefined) &&
+                        ((activeDoc.addedLines ?? 0) > 0 || (activeDoc.removedLines ?? 0) > 0) && (
+                          <span className="artifact-doc-diff-stats mono">
+                            <span className="diff-stat-add">+{activeDoc.addedLines ?? 0}</span>
+                            <span className="diff-stat-del">-{activeDoc.removedLines ?? 0}</span>
+                          </span>
+                        )}
+                    </div>
+                    {activeDoc.diff && (
+                      <div className="artifact-mode-seg">
+                        <GlisseSegmented<'source' | 'diff'>
+                          variant="segmented"
+                          value={artifactViewModeById[activeDoc.id] === 'diff' ? 'diff' : 'source'}
+                          onChange={(mode) => setArtifactViewMode(activeDoc.id, mode)}
+                          options={[
+                            { value: 'source', label: '原文' },
+                            { value: 'diff', label: '差异' },
+                          ]}
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
-                {activeDoc.kind === 'chart' ? (
+                {activeDoc.diff && artifactViewModeById[activeDoc.id] === 'diff' ? (
+                  <div className="artifact-diff-card">
+                    <UnifiedDiffView diff={activeDoc.diff} />
+                  </div>
+                ) : activeDoc.kind === 'chart' ? (
                   <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.title}>
                     {(() => {
                       try {

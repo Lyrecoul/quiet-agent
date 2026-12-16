@@ -15,6 +15,7 @@ import { PendingApprovalRegistry, pruneOldToolResultImages, runAgentLoop } from 
 import { PendingQuestionRegistry } from '../interactive/gate.js';
 import { INTERACTIVE_TOOLS } from '../interactive/tools.js';
 import { LocalWorkspaceToolExecutor, type ToolExecutionContext } from '../tools/executor.js';
+import { MVP_WORKSPACE_TOOLS } from '../tools/types.js';
 import { BackgroundTaskManager } from './background-tasks.js';
 import { buildWebSearchTools } from '../search/providers.js';
 import { DEFAULT_BUILTIN_SEARCH_PROVIDERS, DEFAULT_SEARCH_COMMON_OPTIONS } from '../search/types.js';
@@ -2435,5 +2436,90 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
     } finally {
       await bgManager.disposeAll();
     }
+  });
+
+  it('executes update_focus and update_todos without approval and emits fileChange metadata on edit_file', async () => {
+    writeFileSync(join(root, 'target.txt'), 'alpha\nbeta\n', 'utf-8');
+    const adapter = new ConfigurableToolAdapter([
+      {
+        callId: 'call_focus_1',
+        toolName: 'update_focus',
+        argsJson: JSON.stringify({ focus: '正在修改目标文本文件' }),
+      },
+      {
+        callId: 'call_todos_1',
+        toolName: 'update_todos',
+        argsJson: JSON.stringify({
+          title: '文件修改清单',
+          items: [
+            { id: 't1', title: '修改 target.txt', status: 'in_progress' },
+            { id: 't2', title: '校验结果', status: 'pending' },
+          ],
+        }),
+      },
+      {
+        callId: 'call_edit_1',
+        toolName: 'edit_file',
+        argsJson: JSON.stringify({
+          path: 'target.txt',
+          target: 'beta',
+          replacement: 'beta_v2\ngamma',
+        }),
+      },
+    ]);
+    const approvalGate = new PendingApprovalRegistry();
+    const approvalTools: string[] = [];
+    const events: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_ux_1',
+      conversationId: 'c_ux_1',
+      turnId: 't_ux_1',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'review',
+      workspaceRoot: root,
+      tools: [...MVP_WORKSPACE_TOOLS, ...INTERACTIVE_TOOLS],
+      approvalGate,
+      signal: new AbortController().signal,
+    })) {
+      if (ev.type === 'approval.required') {
+        approvalTools.push(ev.approval.toolName);
+        setTimeout(() => approvalGate.resolve(ev.approval.approvalId, 'allow_once'), 0);
+      }
+      events.push(ev);
+    }
+
+    expect(approvalTools).toEqual(['edit_file']);
+    const focusEv = events.find(
+      (e): e is Extract<RunEvent, { type: 'turn.focus_updated' }> => e.type === 'turn.focus_updated'
+    );
+    expect(focusEv?.focus).toBe('正在修改目标文本文件');
+
+    const todosEv = events.find(
+      (e): e is Extract<RunEvent, { type: 'turn.todos_updated' }> => e.type === 'turn.todos_updated'
+    );
+    expect(todosEv?.todoList.title).toBe('文件修改清单');
+    expect(todosEv?.todoList.items).toHaveLength(2);
+
+    const editCompleted = events.find(
+      (e): e is Extract<RunEvent, { type: 'tool_call.completed' }> =>
+        e.type === 'tool_call.completed' && e.callId === 'call_edit_1'
+    );
+    expect(editCompleted?.fileChange).toEqual({
+      path: 'target.txt',
+      changeType: 'modified',
+      addedLines: 2,
+      removedLines: 1,
+      artifactId: 'file_target_txt',
+    });
+    expect(editCompleted?.diffPreview).toContain('-beta');
+    expect(editCompleted?.diffPreview).toContain('+beta_v2');
+    expect(events[events.length - 1]?.type).toBe('run.completed');
   });
 });

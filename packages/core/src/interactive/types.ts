@@ -2,6 +2,8 @@ export const INTERACTIVE_TOOL_NAMES = new Set<string>([
   'ask_user_question',
   'render_chart',
   'render_widget',
+  'update_focus',
+  'update_todos',
 ]);
 
 export function isInteractiveToolName(toolName: string): boolean {
@@ -91,4 +93,22 @@ export interface WidgetSpec {
   description?: string;
   html: string;
   height: number;
+}
+
+export interface FocusUpdateSpec {
+  focus: string;
+}
+
+export type TodoItemStatus = 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
+
+export interface TodoStepItem {
+  id: string;
+  title: string;
+  status: TodoItemStatus;
+  note?: string;
+}
+
+export interface TodoListSpec {
+  title?: string;
+  items: TodoStepItem[];
 }

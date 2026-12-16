@@ -213,6 +213,14 @@ function formatApprovalTarget(toolName: string, args: Record<string, unknown>): 
     const title = typeof args.title === 'string' && args.title.trim() ? ` · ${args.title.trim()}` : '';
     return `render_widget${title}`;
   }
+  if (toolName === 'update_focus') {
+    const focus = typeof args.focus === 'string' && args.focus.trim() ? ` · ${args.focus.trim()}` : '';
+    return `update_focus${focus}`;
+  }
+  if (toolName === 'update_todos') {
+    const title = typeof args.title === 'string' && args.title.trim() ? ` · ${args.title.trim()}` : '';
+    return `update_todos${title}`;
+  }
   if (typeof args.path === 'string') return `${toolName} · ${args.path}`;
   return `${toolName}(${JSON.stringify(args).slice(0, 80)})`;
 }
@@ -1394,6 +1402,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           durationMs,
           summaryLabel: res.summaryLabel,
           artifactId: res.artifact?.id,
+          fileChange: res.fileChange,
           riskLevel: effectiveRiskLevel,
           sandboxed: res.sandboxed,
           sandboxBackend: res.sandboxBackend,
@@ -1417,12 +1426,32 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           outputPreview,
           summaryLabel: res.summaryLabel,
           artifactId: res.artifact?.id,
+          fileChange: res.fileChange,
+          diffPreview: res.diffPreview,
           sandboxed: res.sandboxed,
           sandboxBackend: res.sandboxBackend,
           parallelGroupId: options.parallelGroupId,
           parallelBatchSize: options.parallelBatchSize,
           backgroundTaskId: res.backgroundTaskId,
         });
+        if (res.focusUpdate) {
+          options.emit({
+            type: 'turn.focus_updated',
+            runId,
+            turnId: stepTurnId,
+            callId: tc.callId,
+            focus: res.focusUpdate,
+          });
+        }
+        if (res.todoList) {
+          options.emit({
+            type: 'turn.todos_updated',
+            runId,
+            turnId: stepTurnId,
+            callId: tc.callId,
+            todoList: res.todoList,
+          });
+        }
       }
 
       return {

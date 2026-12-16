@@ -9,6 +9,8 @@ import {
   MIN_WIDGET_HEIGHT,
   normalizeAskQuestionSpec,
   normalizeChartSpec,
+  normalizeFocusUpdate,
+  normalizeTodoListSpec,
   normalizeWidgetSpec,
   parseQuestionResolutionFromToolOutput,
   type PermissionPresetId,
@@ -306,11 +308,41 @@ describe('interactive tools normalization & safety', () => {
     }
   });
 
+  it('normalizes update_focus and update_todos specs with status aliases and validation', () => {
+    const focusOk = normalizeFocusUpdate({ focus: '  Inspecting\n  auth flow  ' });
+    expect(focusOk).toEqual({ ok: true, value: { focus: 'Inspecting auth flow' } });
+    expect(normalizeFocusUpdate({ focus: '   ' }).ok).toBe(false);
+
+    const todoOk = normalizeTodoListSpec({
+      title: '重构计划',
+      items: [
+        { id: 's1', title: '阅读核心逻辑', status: 'completed', note: '已确认入口' },
+        { title: '实现 diff 计算', status: 'working' },
+        { label: '补充单元测试', status: 'todo' },
+        { task: '跳过旧脚本', status: 'canceled' },
+        '字符串步骤默认 pending',
+      ],
+    });
+    expect(todoOk.ok).toBe(true);
+    if (!todoOk.ok) return;
+    expect(todoOk.value.title).toBe('重构计划');
+    expect(todoOk.value.items).toEqual([
+      { id: 's1', title: '阅读核心逻辑', status: 'done', note: '已确认入口' },
+      { id: 'todo_2', title: '实现 diff 计算', status: 'in_progress' },
+      { id: 'todo_3', title: '补充单元测试', status: 'pending' },
+      { id: 'todo_4', title: '跳过旧脚本', status: 'skipped' },
+      { id: 'todo_5', title: '字符串步骤默认 pending', status: 'pending' },
+    ]);
+    expect(normalizeTodoListSpec({ items: [] }).ok).toBe(false);
+  });
+
   it('keeps INTERACTIVE_TOOLS schemas strictly provider-universal', () => {
     expect(INTERACTIVE_TOOLS.map((t) => t.name)).toEqual([
       'ask_user_question',
       'render_chart',
       'render_widget',
+      'update_focus',
+      'update_todos',
     ]);
     for (const tool of INTERACTIVE_TOOLS) {
       assertProviderUniversalSchema(tool.parameters, tool.name);

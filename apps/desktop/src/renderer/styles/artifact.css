@@ -251,3 +251,47 @@ body.is-resizing iframe {
   color: var(--text-primary);
 }
 
+.artifact-doc-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+.artifact-doc-path-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.artifact-doc-path {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.artifact-doc-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.artifact-mode-seg {
+  flex-shrink: 0;
+}
+.artifact-mode-seg .segmented-btn {
+  height: 22px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+.artifact-diff-card {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+.artifact-diff-card .diff-view {
+  max-height: none;
+}
+
+

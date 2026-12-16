@@ -14,8 +14,15 @@ import type { LocalDocumentStore } from '../documents/service.js';
 import type { McpServerManager } from '../mcp/manager.js';
 import type { LocalSkillsManager } from '../skills/manager.js';
 import type { ArtifactDoc } from '../protocol/domain.js';
-import type { ToolResultImage } from '../protocol/items.js';
-import { normalizeChartSpec, normalizeWidgetSpec } from '../interactive/normalize.js';
+import type { FileChangeMeta, ToolResultImage } from '../protocol/items.js';
+import type { TodoListSpec } from '../interactive/types.js';
+import {
+  normalizeChartSpec,
+  normalizeFocusUpdate,
+  normalizeTodoListSpec,
+  normalizeWidgetSpec,
+} from '../interactive/normalize.js';
+import { computeLineDiff } from './diff.js';
 import type { SandboxBackend, SandboxCapabilities, SandboxPolicyConfig } from '../protocol/models.js';
 import type { BackgroundTaskManager } from '../runtime/background-tasks.js';
 import { killProcessTree } from '../runtime/process-tree.js';
@@ -78,6 +85,10 @@ export interface ToolExecutionOutput {
   isError: boolean;
   summaryLabel: string;
   artifact?: ArtifactDoc;
+  fileChange?: FileChangeMeta;
+  diffPreview?: string;
+  focusUpdate?: string;
+  todoList?: TodoListSpec;
   images?: ToolResultImage[];
   sandboxed?: boolean;
   sandboxBackend?: SandboxBackend;
@@ -630,6 +641,43 @@ export class LocalWorkspaceToolExecutor {
       }
     }
 
+    if (toolName === 'update_focus') {
+      const norm = normalizeFocusUpdate(args);
+      if (!norm.ok) {
+        return {
+          isError: true,
+          summaryLabel: '工作方向参数无效',
+          outputText: norm.error,
+        };
+      }
+      return {
+        isError: false,
+        summaryLabel: norm.value.focus,
+        outputText: `已更新当前工作方向概览：${norm.value.focus}`,
+        focusUpdate: norm.value.focus,
+      };
+    }
+
+    if (toolName === 'update_todos') {
+      const norm = normalizeTodoListSpec(args);
+      if (!norm.ok) {
+        return {
+          isError: true,
+          summaryLabel: '任务清单参数无效',
+          outputText: norm.error,
+        };
+      }
+      const total = norm.value.items.length;
+      const done = norm.value.items.filter((it) => it.status === 'done').length;
+      const inProgress = norm.value.items.filter((it) => it.status === 'in_progress').length;
+      return {
+        isError: false,
+        summaryLabel: `更新任务清单 (${done}/${total})`,
+        outputText: `已更新任务清单（已完成 ${done}/${total}${inProgress > 0 ? `，进行中 ${inProgress}` : ''}）。`,
+        todoList: norm.value,
+      };
+    }
+
     if (toolName === 'render_chart' || toolName === 'render_widget') {
       const safeCallId = (
         ctx.callId ?? `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
@@ -917,25 +965,52 @@ export class LocalWorkspaceToolExecutor {
           const rawPath = String(args.path ?? '');
           const content = String(args.content ?? '');
           const abs = resolveWorkspacePath(ctx.workspaceRoot, rawPath);
+          const existed = existsSync(abs);
+          let before = '';
+          if (existed) {
+            try {
+              const st = await stat(abs);
+              if (st.isFile() && st.size <= MAX_EDIT_FILE_BYTES) {
+                before = await readFile(abs, 'utf-8');
+              }
+            } catch {
+              // ignore unreadable prior content
+            }
+          }
           await mkdir(dirname(abs), { recursive: true });
           await writeFile(abs, content, 'utf-8');
 
+          const changeType: 'created' | 'modified' = existed ? 'modified' : 'created';
+          const diffRes = computeLineDiff(before, content, rawPath);
           const lang = guessLanguage(rawPath);
+          const artifactId = `file_${rawPath.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
           const artifact: ArtifactDoc = {
-            id: `file_${rawPath.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+            id: artifactId,
             conversationId: ctx.conversationId,
             title: rawPath.split(/[\\/]/).pop() || rawPath,
             kind: lang === 'markdown' ? 'markdown' : 'code',
             language: lang,
             filePath: rawPath,
             content,
+            changeType,
+            addedLines: diffRes.addedLines,
+            removedLines: diffRes.removedLines,
+            diff: diffRes.diff,
             updatedAt: new Date().toISOString(),
           };
           return {
             isError: false,
             summaryLabel: `写入 ${rawPath}`,
-            outputText: `已写入 ${rawPath}（${content.length} 字符）`,
+            outputText: `已写入 ${rawPath}（${content.length} 字符，+${diffRes.addedLines}/-${diffRes.removedLines} 行）`,
             artifact,
+            fileChange: {
+              path: rawPath,
+              changeType,
+              addedLines: diffRes.addedLines,
+              removedLines: diffRes.removedLines,
+              artifactId,
+            },
+            diffPreview: diffRes.diff,
           };
         }
 
@@ -980,23 +1055,37 @@ export class LocalWorkspaceToolExecutor {
           const after = before.replace(effectiveTarget, () => effectiveReplacement);
           await writeFile(abs, after, 'utf-8');
 
+          const diffRes = computeLineDiff(before, after, rawPath);
           const lang = guessLanguage(rawPath);
+          const artifactId = `file_${rawPath.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
           const artifact: ArtifactDoc = {
-            id: `file_${rawPath.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+            id: artifactId,
             conversationId: ctx.conversationId,
             title: rawPath.split(/[\\/]/).pop() || rawPath,
             kind: lang === 'markdown' ? 'markdown' : 'code',
             language: lang,
             filePath: rawPath,
             content: after,
+            changeType: 'modified',
+            addedLines: diffRes.addedLines,
+            removedLines: diffRes.removedLines,
+            diff: diffRes.diff,
             updatedAt: new Date().toISOString(),
           };
 
           return {
             isError: false,
             summaryLabel: `编辑 ${rawPath}`,
-            outputText: `已更新 ${rawPath}`,
+            outputText: `已更新 ${rawPath}（+${diffRes.addedLines}/-${diffRes.removedLines} 行）`,
             artifact,
+            fileChange: {
+              path: rawPath,
+              changeType: 'modified',
+              addedLines: diffRes.addedLines,
+              removedLines: diffRes.removedLines,
+              artifactId,
+            },
+            diffPreview: diffRes.diff,
           };
         }
 

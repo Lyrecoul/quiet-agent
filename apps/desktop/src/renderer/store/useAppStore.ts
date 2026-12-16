@@ -82,10 +82,12 @@ import {
 } from '@quiet-agent/core';
 import {
   conversationItemsToTurns,
+  deriveSmartWorkDirection,
   formatCompactDuration,
   INITIAL_PROJECTS,
   INITIAL_PROVIDERS,
   summarizeTraceSteps,
+  upsertTurnFileChange,
   type ApprovalItemState,
   type ChatTurn,
   type InteractiveSurfaceState,
@@ -438,6 +440,7 @@ interface AppState {
   activeArtifactId: string | null;
   artifactPaneOpen: boolean;
   artifactPaneWidthPx: number | null;
+  artifactViewModeById: Record<string, 'source' | 'diff'>;
 
   // Overlays & modals
   activePopover: ActivePopover;
@@ -622,7 +625,8 @@ interface AppState {
   stopBackgroundTask: (taskId: string) => Promise<void>;
   removeBackgroundTask: (taskId: string) => Promise<void>;
 
-  openArtifact: (artifactId: string) => void;
+  openArtifact: (artifactId: string, options?: { viewMode?: 'source' | 'diff' }) => void;
+  setArtifactViewMode: (artifactId: string, mode: 'source' | 'diff') => void;
   closeArtifact: (artifactId: string) => void;
   createScratchArtifact: () => void;
   toggleArtifactPane: (force?: boolean) => void;
@@ -685,6 +689,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeArtifactId: null,
   artifactPaneOpen: false,
   artifactPaneWidthPx: null,
+  artifactViewModeById: {},
 
   activePopover: null,
   modelSideDrilledId: null,
@@ -2872,7 +2877,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  openArtifact: (artifactId) =>
+  openArtifact: (artifactId, options) =>
     set((s) => {
       if (!s.artifacts[artifactId]) return s;
       const openArtifactIds = s.openArtifactIds.includes(artifactId)
@@ -2882,8 +2887,24 @@ export const useAppStore = create<AppState>((set, get) => ({
         openArtifactIds,
         activeArtifactId: artifactId,
         artifactPaneOpen: true,
+        ...(options?.viewMode
+          ? {
+              artifactViewModeById: {
+                ...s.artifactViewModeById,
+                [artifactId]: options.viewMode,
+              },
+            }
+          : {}),
       };
     }),
+
+  setArtifactViewMode: (artifactId, mode) =>
+    set((s) => ({
+      artifactViewModeById: {
+        ...s.artifactViewModeById,
+        [artifactId]: mode,
+      },
+    })),
 
   closeArtifact: (artifactId) =>
     set((s) => {
@@ -3259,7 +3280,39 @@ export const useAppStore = create<AppState>((set, get) => ({
           };
         });
         break;
+      case 'turn.focus_updated':
+        patchTurn((t) => {
+          const steps = t.traceSteps ? [...t.traceSteps] : [];
+          const existingIdx = steps.findIndex((st) => st.id === ev.callId);
+          const focusStep = {
+            id: ev.callId,
+            kind: 'focus' as const,
+            toolName: 'update_focus',
+            label: ev.focus,
+            status: 'done' as const,
+          };
+          const nextSteps =
+            existingIdx >= 0
+              ? steps.map((st, idx) => (idx === existingIdx ? focusStep : st))
+              : [...steps, focusStep];
+          return {
+            ...t,
+            currentFocus: ev.focus,
+            traceSteps: nextSteps,
+            traceSummary: t.traceRunning ? ev.focus : t.traceSummary,
+          };
+        });
+        break;
+      case 'turn.todos_updated':
+        patchTurn((t) => ({
+          ...t,
+          todoList: ev.todoList,
+        }));
+        break;
       case 'tool_call.started': {
+        if (ev.toolName === 'update_focus' || ev.toolName === 'update_todos') {
+          break;
+        }
         const runningHeadline =
           ev.toolName === 'ask_user_question'
             ? '等待您的回答…'
@@ -3295,12 +3348,17 @@ export const useAppStore = create<AppState>((set, get) => ({
                                           ? '正在检索文档内容…'
                                           : ev.summaryLabel;
         patchTurn((t) => {
+          const cleanedTarget =
+            ev.toolName === 'run_command'
+              ? ev.fullCommand
+              : ev.summaryLabel.replace(/^正在执行\s+/, '').trim();
           const nextSteps = [
             ...(t.traceSteps ?? []),
             {
               id: ev.callId,
               kind: 'tool' as const,
               toolName: ev.toolName,
+              targetLabel: cleanedTarget || undefined,
               label: ev.summaryLabel,
               fullCommand: ev.fullCommand,
               status: 'running' as const,
@@ -3311,15 +3369,12 @@ export const useAppStore = create<AppState>((set, get) => ({
               backgroundTaskId: ev.backgroundTaskId,
             },
           ];
-          const activeToolCount = nextSteps.filter(
-            (st) => st.kind === 'tool' && st.status === 'running'
-          ).length;
           return {
             ...t,
             traceRunning: true,
             traceOpen: true,
             traceSummary:
-              activeToolCount >= 2 ? `正在并行执行 ${activeToolCount} 个工具…` : runningHeadline,
+              deriveSmartWorkDirection(nextSteps, t.currentFocus) ?? runningHeadline,
             traceSteps: nextSteps,
           };
         });
@@ -3327,6 +3382,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       case 'tool_call.completed':
         patchTurn((t) => {
+          const isSilentMetaTool =
+            ev.artifactId === undefined &&
+            t.traceSteps?.every((st) => st.id !== ev.callId) &&
+            (ev.summaryLabel === t.currentFocus ||
+              Boolean(ev.summaryLabel?.startsWith('更新任务清单')));
+          if (isSilentMetaTool) {
+            return t;
+          }
           const nextSteps = (t.traceSteps ?? []).map((st) =>
             st.id === ev.callId
               ? {
@@ -3348,18 +3411,16 @@ export const useAppStore = create<AppState>((set, get) => ({
                 }
               : st
           );
-          const remainingRunning = nextSteps.filter(
-            (st) => st.kind === 'tool' && st.status === 'running'
-          );
+          const nextFileChanges = ev.fileChange
+            ? upsertTurnFileChange(t.fileChanges, ev.fileChange, ev.diffPreview)
+            : t.fileChanges;
           return {
             ...t,
             traceSteps: nextSteps,
-            traceSummary:
-              t.traceRunning && remainingRunning.length >= 2
-                ? `正在并行执行 ${remainingRunning.length} 个工具…`
-                : t.traceRunning && remainingRunning.length === 1
-                  ? remainingRunning[0]!.label
-                  : t.traceSummary,
+            fileChanges: nextFileChanges,
+            traceSummary: t.traceRunning
+              ? deriveSmartWorkDirection(nextSteps, t.currentFocus) ?? t.traceSummary
+              : t.traceSummary,
           };
         });
         break;
@@ -3394,18 +3455,12 @@ export const useAppStore = create<AppState>((set, get) => ({
                   durationLabel: dur,
                 },
               ];
-          const remainingRunning = nextSteps.filter(
-            (st) => st.kind === 'tool' && st.status === 'running'
-          );
           return {
             ...t,
             traceSteps: nextSteps,
-            traceSummary:
-              t.traceRunning && remainingRunning.length >= 2
-                ? `正在并行执行 ${remainingRunning.length} 个工具…`
-                : t.traceRunning && remainingRunning.length === 1
-                  ? remainingRunning[0]!.label
-                  : t.traceSummary,
+            traceSummary: t.traceRunning
+              ? deriveSmartWorkDirection(nextSteps, t.currentFocus) ?? t.traceSummary
+              : t.traceSummary,
           };
         });
         break;

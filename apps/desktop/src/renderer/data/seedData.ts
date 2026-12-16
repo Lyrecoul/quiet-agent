@@ -2,6 +2,8 @@ import {
   DEFAULT_BUILTIN_PROVIDERS,
   normalizeAskQuestionSpec,
   normalizeChartSpec,
+  normalizeFocusUpdate,
+  normalizeTodoListSpec,
   normalizeWidgetSpec,
   parseQuestionResolutionFromToolOutput,
   type ApprovalDecision,
@@ -10,8 +12,10 @@ import {
   type ChartSpec,
   type ConversationItem,
   type DecisionModelAssessment,
+  type FileChangeMeta,
   type ProviderConfig,
   type SandboxBackend,
+  type TodoListSpec,
   type ToolRiskLevel,
   type UserQuestionResolution,
   type WidgetSpec,
@@ -20,7 +24,7 @@ import {
 
 export interface TraceStepItem {
   id: string;
-  kind?: 'reasoning' | 'tool';
+  kind?: 'reasoning' | 'tool' | 'focus';
   toolName?: string;
   targetLabel?: string;
   label: string;
@@ -37,6 +41,128 @@ export interface TraceStepItem {
   backgroundTaskId?: string;
 }
 
+export interface TurnFileChangeItem {
+  path: string;
+  changeType: 'created' | 'modified';
+  addedLines: number;
+  removedLines: number;
+  editCount: number;
+  artifactId?: string;
+  diffPreview?: string;
+}
+
+export function upsertTurnFileChange(
+  existing: TurnFileChangeItem[] | undefined,
+  change: FileChangeMeta,
+  diffPreview?: string
+): TurnFileChangeItem[] {
+  const list = existing ? [...existing] : [];
+  const normPath = change.path.replace(/\\/g, '/');
+  const idx = list.findIndex((item) => item.path === normPath);
+  if (idx >= 0) {
+    const prev = list[idx]!;
+    list[idx] = {
+      path: normPath,
+      changeType: prev.changeType === 'created' ? 'created' : change.changeType,
+      addedLines: prev.addedLines + change.addedLines,
+      removedLines: prev.removedLines + change.removedLines,
+      editCount: prev.editCount + 1,
+      artifactId: change.artifactId ?? prev.artifactId,
+      diffPreview: diffPreview || prev.diffPreview,
+    };
+  } else {
+    list.push({
+      path: normPath,
+      changeType: change.changeType,
+      addedLines: change.addedLines,
+      removedLines: change.removedLines,
+      editCount: 1,
+      artifactId: change.artifactId,
+      diffPreview,
+    });
+  }
+  return list;
+}
+
+function shortTargetName(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const firstLine = trimmed.split('\n')[0]?.trim() ?? trimmed;
+  return firstLine.length > 36 ? `${firstLine.slice(0, 35)}…` : firstLine;
+}
+
+export function deriveSmartWorkDirection(
+  steps: readonly TraceStepItem[],
+  currentFocus?: string
+): string | undefined {
+  if (currentFocus && currentFocus.trim()) {
+    return currentFocus.trim();
+  }
+  const running = steps.filter((st) => st.kind === 'tool' && st.status === 'running');
+  if (running.length === 0) return undefined;
+  if (running.length >= 2) {
+    const readOnlyTools = new Set([
+      'read_file',
+      'list_dir',
+      'grep_search',
+      'search_web',
+      'scrape_web',
+      'read_attachment_pages',
+      'search_attachment_document',
+      'list_background_tasks',
+      'check_background_task',
+    ]);
+    const allReadOnly = running.every((st) => st.toolName && readOnlyTools.has(st.toolName));
+    return allReadOnly
+      ? `正在并行查阅 ${running.length} 处资料…`
+      : `正在并行执行 ${running.length} 个工具…`;
+  }
+
+  const active = running[0]!;
+  const target = shortTargetName(active.targetLabel ?? active.fullCommand);
+  const basename = target?.includes('/') || target?.includes('\\')
+    ? target.split(/[\\/]/).pop() || target
+    : target;
+
+  switch (active.toolName) {
+    case 'read_file':
+      return basename ? `正在查阅 · ${basename}` : '正在查阅文件…';
+    case 'edit_file':
+      return basename ? `正在修改 · ${basename}` : '正在修改文件…';
+    case 'write_file':
+      return basename ? `正在写入 · ${basename}` : '正在写入文件…';
+    case 'list_dir':
+      return target ? `正在浏览目录 · ${target}` : '正在浏览工作区目录…';
+    case 'grep_search':
+      return target ? `正在检索 · "${target}"` : '正在检索工作区…';
+    case 'run_command':
+      return target ? `正在运行命令 · ${target}` : '正在运行命令…';
+    case 'search_web':
+      return target ? `正在联网搜索 · ${target}` : '正在联网搜索…';
+    case 'scrape_web':
+      return target ? `正在抓取网页 · ${target}` : '正在抓取网页…';
+    case 'read_attachment_pages':
+      return target ? `正在阅读文档 · ${target}` : '正在阅读文档页面…';
+    case 'search_attachment_document':
+      return target ? `正在检索文档 · ${target}` : '正在检索文档内容…';
+    case 'ask_user_question':
+      return '等待您的回答…';
+    case 'render_chart':
+      return target ? `正在绘制图表 · ${target}` : '正在绘制交互图表…';
+    case 'render_widget':
+      return target ? `正在生成微件 · ${target}` : '正在生成交互微件…';
+    case 'list_background_tasks':
+      return '正在查看后台任务…';
+    case 'check_background_task':
+      return target ? `正在查看后台 · ${target}` : '正在查看后台输出…';
+    case 'stop_background_task':
+      return target ? `正在停止后台 · ${target}` : '正在停止后台任务…';
+    default:
+      return active.label;
+  }
+}
+
 export function formatCompactDuration(ms?: number): string | undefined {
   if (!ms || ms <= 0) return undefined;
   if (ms < 1000) return `${Math.max(0.1, Number((ms / 1000).toFixed(1)))}s`;
@@ -47,16 +173,22 @@ export function formatCompactDuration(ms?: number): string | undefined {
 }
 
 export function summarizeTraceSteps(steps: readonly TraceStepItem[]): string {
-  if (steps.length === 0) return '已完成思考';
-  const totalMs = steps.reduce((sum, st) => sum + (st.durationMs ?? 0), 0);
+  const realSteps = steps.filter(
+    (st) =>
+      st.kind !== 'focus' &&
+      st.toolName !== 'update_focus' &&
+      st.toolName !== 'update_todos'
+  );
+  if (realSteps.length === 0) return '已完成思考';
+  const totalMs = realSteps.reduce((sum, st) => sum + (st.durationMs ?? 0), 0);
   const dur = formatCompactDuration(totalMs);
-  const toolCount = steps.filter(
+  const toolCount = realSteps.filter(
     (st) => st.kind !== 'reasoning' && st.label !== '思考过程' && st.label !== '推理过程'
   ).length;
   if (toolCount === 0) {
     return dur ? `已思考 ${dur}` : '已完成思考';
   }
-  return dur ? `已完成 ${steps.length} 步 · 耗时 ${dur}` : `已完成 ${steps.length} 步`;
+  return dur ? `已完成 ${realSteps.length} 步 · 耗时 ${dur}` : `已完成 ${realSteps.length} 步`;
 }
 
 export interface ApprovalItemState {
@@ -142,6 +274,9 @@ export interface ChatTurn {
   traceRunning?: boolean;
   traceOpen?: boolean;
   traceSteps?: TraceStepItem[];
+  currentFocus?: string;
+  todoList?: TodoListSpec;
+  fileChanges?: TurnFileChangeItem[];
   approvals?: ApprovalItemState[];
   questions?: QuestionItemState[];
   interactiveSurfaces?: InteractiveSurfaceState[];
@@ -262,6 +397,32 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
       current.traceOpen = false;
     } else if (item.type === 'tool_call') {
       const parsedArgs = parseArgsSafe(item.argumentsJson);
+      if (item.toolName === 'update_focus') {
+        const focusNorm = normalizeFocusUpdate(parsedArgs);
+        if (focusNorm.ok) {
+          current.currentFocus = focusNorm.value.focus;
+          current.traceSteps = [
+            ...(current.traceSteps ?? []),
+            {
+              id: item.callId,
+              kind: 'focus',
+              toolName: 'update_focus',
+              label: focusNorm.value.focus,
+              status: 'done',
+            },
+          ];
+          current.traceSummary = summarizeTraceSteps(current.traceSteps);
+          current.traceOpen = false;
+        }
+        continue;
+      }
+      if (item.toolName === 'update_todos') {
+        const todoNorm = normalizeTodoListSpec(parsedArgs);
+        if (todoNorm.ok) {
+          current.todoList = todoNorm.value;
+        }
+        continue;
+      }
       const fullCommand =
         item.toolName === 'run_command' && typeof parsedArgs.command === 'string'
           ? parsedArgs.command.trim()
@@ -367,6 +528,24 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
 
       current.traceSummary = summarizeTraceSteps(current.traceSteps);
       current.traceOpen = false;
+
+      if (item.status === 'completed') {
+        if (item.fileChange) {
+          current.fileChanges = upsertTurnFileChange(current.fileChanges, item.fileChange);
+        } else if (
+          (item.toolName === 'write_file' || item.toolName === 'edit_file') &&
+          typeof parsedArgs.path === 'string' &&
+          parsedArgs.path.trim()
+        ) {
+          current.fileChanges = upsertTurnFileChange(current.fileChanges, {
+            path: parsedArgs.path.trim(),
+            changeType: item.toolName === 'write_file' ? 'created' : 'modified',
+            addedLines: 0,
+            removedLines: 0,
+            artifactId: item.artifactId,
+          });
+        }
+      }
 
       if (item.toolName === 'ask_user_question') {
         const qNorm = normalizeAskQuestionSpec(parsedArgs);

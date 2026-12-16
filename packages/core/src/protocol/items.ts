@@ -77,6 +77,14 @@ export interface ToolApprovalAudit {
   confidence?: number;
 }
 
+export interface FileChangeMeta {
+  path: string;
+  changeType: 'created' | 'modified';
+  addedLines: number;
+  removedLines: number;
+  artifactId?: string;
+}
+
 export interface ToolCallItem extends BaseConversationItem {
   type: 'tool_call';
   callId: string;
@@ -87,6 +95,7 @@ export interface ToolCallItem extends BaseConversationItem {
   summaryLabel?: string;
   durationMs?: number;
   artifactId?: string;
+  fileChange?: FileChangeMeta;
   riskLevel?: ToolRiskLevel;
   sandboxed?: boolean;
   sandboxBackend?: SandboxBackend;

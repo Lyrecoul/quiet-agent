@@ -1,9 +1,10 @@
 import type { ArtifactDoc, ContextUsageSnapshot } from './domain.js';
 import type {
+  TodoListSpec,
   UserQuestionRequestPayload,
   UserQuestionResolution,
 } from '../interactive/types.js';
-import type { CompactionItem, ConversationItem } from './items.js';
+import type { CompactionItem, ConversationItem, FileChangeMeta } from './items.js';
 import type { ApprovalRule, SandboxBackend } from './models.js';
 import type { ToolRiskLevel } from '../tools/types.js';
 
@@ -163,11 +164,27 @@ export type RunEvent =
       outputPreview: string;
       summaryLabel?: string;
       artifactId?: string;
+      fileChange?: FileChangeMeta;
+      diffPreview?: string;
       sandboxed?: boolean;
       sandboxBackend?: SandboxBackend;
       parallelGroupId?: string;
       parallelBatchSize?: number;
       backgroundTaskId?: string;
+    }
+  | {
+      type: 'turn.focus_updated';
+      runId: string;
+      turnId: string;
+      callId: string;
+      focus: string;
+    }
+  | {
+      type: 'turn.todos_updated';
+      runId: string;
+      turnId: string;
+      callId: string;
+      todoList: TodoListSpec;
     }
   | {
       type: 'tool_call.failed';

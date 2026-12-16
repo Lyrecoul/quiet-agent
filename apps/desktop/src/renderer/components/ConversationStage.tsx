@@ -14,6 +14,7 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
+  Compass,
   ExternalLink,
   FilePenLine,
   FilePlus2,
@@ -37,6 +38,7 @@ import {
 import type {
   AgentMode,
   ApprovalResolution,
+  ArtifactDoc,
   AttachmentItem,
   UserQuestionResolution,
 } from '@quiet-agent/core';
@@ -54,11 +56,15 @@ import { HighlightedCode } from './HighlightedCode';
 import { formatModShortcut } from '../utils/platform';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import { ErrorBoundary } from './ErrorBoundary';
-import type {
-  ChatTurn,
-  CompactionBannerState,
-  InteractiveSurfaceState,
-  TraceStepItem,
+import { TodoChecklistCard } from './TodoChecklistCard';
+import { TurnOutputsOverview } from './TurnOutputsOverview';
+import { ConversationQuickNav } from './ConversationQuickNav';
+import {
+  deriveSmartWorkDirection,
+  type ChatTurn,
+  type CompactionBannerState,
+  type InteractiveSurfaceState,
+  type TraceStepItem,
 } from '../data/seedData';
 import { formatTokensCompact } from '../utils/time';
 import { formatAttachmentSize } from '../utils/attachments';
@@ -611,6 +617,7 @@ export function ConversationStage() {
     s.activeConvId ? s.turnsByConv[s.activeConvId] : undefined
   );
   const agentMode = useAppStore((s) => s.settings.activeAgentMode);
+  const artifacts = useAppStore((s) => s.artifacts);
   const setAgentMode = useAppStore((s) => s.setAgentMode);
   const setDraft = useAppStore((s) => s.setDraft);
   const openArtifact = useAppStore((s) => s.openArtifact);
@@ -646,12 +653,14 @@ export function ConversationStage() {
   });
   const userPausedTraceFollowRef = useRef(false);
   const proseAnchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const navHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTimerRefs = useRef<{
     code: ReturnType<typeof setTimeout> | null;
     turn: ReturnType<typeof setTimeout> | null;
     user: ReturnType<typeof setTimeout> | null;
   }>({ code: null, turn: null, user: null });
   const [showScrollDown, setShowScrollDown] = useState(false);
+  const [navHighlightTurnId, setNavHighlightTurnId] = useState<string | null>(null);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [copiedUserId, setCopiedUserId] = useState<string | null>(null);
@@ -689,12 +698,14 @@ export function ConversationStage() {
     const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
     if (!lastTurnEl) return null;
     const traceEl = lastTurnEl.querySelector<HTMLElement>('.trace-block');
+    const todoEl = lastTurnEl.querySelector<HTMLElement>('.todo-card');
     const approvalEl = lastTurnEl.querySelector<HTMLElement>('.approval-stack');
     const questionEl = lastTurnEl.querySelector<HTMLElement>('.question-stack');
-    if (!traceEl && !approvalEl && !questionEl) return null;
+    if (!traceEl && !todoEl && !approvalEl && !questionEl) return null;
 
     const workingBottom = Math.max(
       traceEl ? traceEl.getBoundingClientRect().bottom : -Infinity,
+      todoEl ? todoEl.getBoundingClientRect().bottom : -Infinity,
       approvalEl ? approvalEl.getBoundingClientRect().bottom : -Infinity,
       questionEl ? questionEl.getBoundingClientRect().bottom : -Infinity
     );
@@ -812,6 +823,7 @@ export function ConversationStage() {
   useEffect(() => {
     return () => {
       if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
+      if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
       if (copyTimerRefs.current.code) clearTimeout(copyTimerRefs.current.code);
       if (copyTimerRefs.current.turn) clearTimeout(copyTimerRefs.current.turn);
       if (copyTimerRefs.current.user) clearTimeout(copyTimerRefs.current.user);
@@ -945,6 +957,7 @@ export function ConversationStage() {
 
   // Continuous ResizeObserver-driven auto-follow during thinking / tool-calling / approval
   const traceCount = lastTurn?.traceSteps?.length ?? 0;
+  const todoSig = lastTurn?.todoList?.items.map((it) => `${it.id}:${it.status}`).join(',') ?? '';
   const approvalSig = (lastTurn?.approvals ?? []).map((a) => `${a.id}:${a.phase}`).join(',');
 
   useEffect(() => {
@@ -973,15 +986,17 @@ export function ConversationStage() {
     const ro = new ResizeObserver(scheduleTick);
     ro.observe(lastTurnEl);
     const traceInner = lastTurnEl.querySelector<HTMLElement>('.trace-timeline');
+    const todoCard = lastTurnEl.querySelector<HTMLElement>('.todo-card');
     const approvalStack = lastTurnEl.querySelector<HTMLElement>('.approval-stack');
     if (traceInner) ro.observe(traceInner);
+    if (todoCard) ro.observe(todoCard);
     if (approvalStack) ro.observe(approvalStack);
 
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [isWorkingPhase, traceCount, approvalSig, followWorkingTail, updateScrollDownCue]);
+  }, [isWorkingPhase, traceCount, todoSig, approvalSig, followWorkingTail, updateScrollDownCue]);
 
   const scrollToLatest = useCallback(() => {
     const el = stageScrollRef.current;
@@ -989,6 +1004,24 @@ export function ConversationStage() {
     userPausedTraceFollowRef.current = false;
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, []);
+
+  const handleJumpToTurn = useCallback(
+    (turnId: string) => {
+      const el = stageScrollRef.current;
+      if (!el) return;
+      userPausedTraceFollowRef.current = true;
+      const targetEl = el.querySelector<HTMLElement>(`.turn[data-turn-id="${CSS.escape(turnId)}"]`);
+      if (!targetEl) return;
+      scrollElementToTop(targetEl, 'smooth');
+      if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
+      setNavHighlightTurnId(turnId);
+      navHighlightTimerRef.current = setTimeout(() => {
+        navHighlightTimerRef.current = null;
+        setNavHighlightTurnId((cur) => (cur === turnId ? null : cur));
+      }, 900);
+    },
+    [scrollElementToTop]
+  );
 
   const copyText = useCallback(async (
     text: string,
@@ -1183,10 +1216,12 @@ export function ConversationStage() {
         ) : (
           <div key={activeConvId} className="reading-container stage-slide-in" id="chatStream">
             {turns.map((turn) => (
-              <TurnRow
-                key={turn.id}
-                turn={turn}
-                isEditing={editingTurnId === turn.id}
+                <TurnRow
+                  key={turn.id}
+                  turn={turn}
+                  artifacts={artifacts}
+                  isNavTarget={navHighlightTurnId === turn.id}
+                  isEditing={editingTurnId === turn.id}
                 isRunning={Boolean(runningId)}
                 copiedCode={copiedCodeId === turn.id}
                 copiedTurn={copiedTurnId === turn.id}
@@ -1213,6 +1248,14 @@ export function ConversationStage() {
           </div>
         )}
       </div>
+
+      {!isEmpty && !isLoadingConv && (
+        <ConversationQuickNav
+          turns={turns}
+          scrollContainerRef={stageScrollRef}
+          onSelectTurn={handleJumpToTurn}
+        />
+      )}
 
       {!isEmpty && <ComposerIsland showScrollDown={showScrollDown} onScrollToLatest={scrollToLatest} />}
 
@@ -1332,6 +1375,8 @@ const InteractiveSurfaceStack = memo(function InteractiveSurfaceStack({
 
 interface TurnRowProps {
   turn: ChatTurn;
+  artifacts: Record<string, ArtifactDoc>;
+  isNavTarget: boolean;
   isEditing: boolean;
   isRunning: boolean;
   copiedCode: boolean;
@@ -1352,7 +1397,7 @@ interface TurnRowProps {
   ) => Promise<void>;
   onPreviewAttachment: (att: AttachmentItem) => void;
   onToggleTrace: (turnId: string) => void;
-  onOpenArtifact: (artifactId: string) => void;
+  onOpenArtifact: (artifactId: string, options?: { viewMode?: 'source' | 'diff' }) => void;
   onRequestOpenExternalLink: (url: string, label?: string) => void;
   onResolveApproval: (turnId: string, approvalId: string, resolution: ApprovalResolution) => void;
   onResolveQuestion: (
@@ -1365,6 +1410,8 @@ interface TurnRowProps {
 
 const TurnRow = memo(function TurnRow({
   turn,
+  artifacts,
+  isNavTarget,
   isEditing,
   isRunning,
   copiedCode,
@@ -1427,9 +1474,21 @@ const TurnRow = memo(function TurnRow({
   );
 
   const streamedText = turn.streamChunks && turn.streamChunks.length > 0 ? turn.streamChunks.join('') : '';
+  const liveDirectionHint = turn.traceRunning
+    ? deriveSmartWorkDirection(turn.traceSteps ?? [], undefined)
+    : undefined;
+  const traceHeadingText = turn.traceRunning
+    ? turn.currentFocus || turn.traceSummary
+    : turn.traceSummary;
+  const showLiveSubhint = Boolean(
+    turn.traceRunning &&
+      turn.currentFocus &&
+      liveDirectionHint &&
+      liveDirectionHint !== turn.currentFocus
+  );
 
   return (
-    <div className="turn">
+    <div className="turn" data-turn-id={turn.id}>
       {turn.compactionsBefore?.map((banner) => (
         <CompactionBannerItem
           key={banner.id}
@@ -1552,7 +1611,7 @@ const TurnRow = memo(function TurnRow({
                 </div>
               )}
               {turn.userText && (
-                <div className="user-bubble">
+                <div className={`user-bubble${isNavTarget ? ' is-nav-target' : ''}`}>
                   <div className="user-bubble-text">{turn.userText}</div>
                 </div>
               )}
@@ -1590,31 +1649,51 @@ const TurnRow = memo(function TurnRow({
             className="trace-toggle"
             onClick={() => onToggleTrace(turn.id)}
           >
-            <Lightbulb size={14} strokeWidth={1.5} />
-            <span className={turn.traceRunning ? 'shimmer' : ''}>{turn.traceSummary}</span>
+            {turn.traceRunning && turn.currentFocus ? (
+              <Compass size={14} strokeWidth={1.6} />
+            ) : (
+              <Lightbulb size={14} strokeWidth={1.5} />
+            )}
+            <span className={turn.traceRunning ? 'shimmer' : ''}>{traceHeadingText}</span>
+            {showLiveSubhint && (
+              <span className="trace-live-subhint truncate">{liveDirectionHint}</span>
+            )}
             <ChevronDown className="chevron" size={13} strokeWidth={1.5} />
           </button>
           <div className="trace-timeline-shell">
             <div className="trace-timeline-inner">
               <div className="trace-timeline">
-                {(turn.traceSteps ?? []).map((step) => (
-                  <TraceStepRow
-                    key={step.id}
-                    step={step}
-                    isExpanded={Boolean(expandedTraceSteps[step.id])}
-                    onToggle={handleToggleTraceStep}
-                    onOpenArtifact={onOpenArtifact}
-                    onRequestOpenExternalLink={onRequestOpenExternalLink}
-                  />
-                ))}
+                {(turn.traceSteps ?? []).map((step) =>
+                  step.kind === 'focus' ? (
+                    <div key={step.id} className="trace-phase-row">
+                      <Compass size={12} strokeWidth={1.7} />
+                      <span>{step.label}</span>
+                    </div>
+                  ) : (
+                    <TraceStepRow
+                      key={step.id}
+                      step={step}
+                      isExpanded={Boolean(expandedTraceSteps[step.id])}
+                      onToggle={handleToggleTraceStep}
+                      onOpenArtifact={onOpenArtifact}
+                      onRequestOpenExternalLink={onRequestOpenExternalLink}
+                    />
+                  )
+                )}
                 {turn.traceRunning &&
                   !(turn.traceSteps ?? []).some((st) => st.status === 'running') && (
-                    <div className="trace-working-foot shimmer">正在处理…</div>
+                    <div className="trace-working-foot shimmer">
+                      {turn.currentFocus || '正在处理…'}
+                    </div>
                   )}
               </div>
             </div>
           </div>
         </div>
+      )}
+
+      {turn.todoList && turn.todoList.items.length > 0 && (
+        <TodoChecklistCard todoList={turn.todoList} />
       )}
 
       {/* Inline Minimalist Paper Approvals: collapsed 1-line history + active pending cards */}
@@ -1730,6 +1809,13 @@ const TurnRow = memo(function TurnRow({
           </div>
         )}
       </article>
+
+      <TurnOutputsOverview
+        fileChanges={turn.fileChanges}
+        interactiveSurfaces={turn.interactiveSurfaces}
+        artifacts={artifacts}
+        onOpenArtifact={onOpenArtifact}
+      />
 
       {/* Subtle Message Footer Actions */}
       {turn.status !== 'streaming' && (

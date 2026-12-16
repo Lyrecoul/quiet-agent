@@ -176,6 +176,10 @@ export interface ArtifactDoc {
   language?: string;
   filePath?: string;
   content: string;
+  changeType?: 'created' | 'modified';
+  addedLines?: number;
+  removedLines?: number;
+  diff?: string;
   updatedAt: string;
 }
 

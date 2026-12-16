@@ -4,8 +4,12 @@ import type {
   ChartSeries,
   ChartSpec,
   ChartType,
+  FocusUpdateSpec,
   QuestionOption,
   QuestionSelectionMode,
+  TodoItemStatus,
+  TodoListSpec,
+  TodoStepItem,
   UserQuestionAnswer,
   UserQuestionItem,
   UserQuestionResolution,
@@ -543,6 +547,116 @@ export function normalizeWidgetSpec(rawArgs: Record<string, unknown>): Normalize
       ...(description ? { description } : {}),
       html,
       height,
+    },
+  };
+}
+
+const MAX_TODO_ITEMS = 15;
+
+export function normalizeFocusUpdate(
+  rawArgs: Record<string, unknown>
+): NormalizeResult<FocusUpdateSpec> {
+  const rawFocus = rawArgs.focus ?? rawArgs.summary ?? rawArgs.status ?? rawArgs.label;
+  if (typeof rawFocus !== 'string') {
+    return {
+      ok: false,
+      error: 'update_focus 缺少必填参数 focus（当前工作方向概览短语）。',
+    };
+  }
+  const collapsed = rawFocus.replace(/\s+/g, ' ').trim();
+  if (!collapsed) {
+    return {
+      ok: false,
+      error: 'update_focus 的 focus 不能为空。',
+    };
+  }
+  const focus = collapsed.length > 120 ? `${collapsed.slice(0, 119)}…` : collapsed;
+  return { ok: true, value: { focus } };
+}
+
+function normalizeTodoStatus(raw: unknown): TodoItemStatus {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'done' || s === 'completed' || s === 'complete' || s === 'finished') return 'done';
+  if (s === 'in_progress' || s === 'in-progress' || s === 'active' || s === 'running' || s === 'working' || s === 'doing') {
+    return 'in_progress';
+  }
+  if (s === 'skipped' || s === 'cancelled' || s === 'canceled' || s === 'ignored') return 'skipped';
+  if (s === 'failed' || s === 'error' || s === 'blocked') return 'failed';
+  if (s === 'pending' || s === 'todo' || s === 'queued' || s === 'open') return 'pending';
+  return 'pending';
+}
+
+export function normalizeTodoListSpec(
+  rawArgs: Record<string, unknown>
+): NormalizeResult<TodoListSpec> {
+  const rawItems = Array.isArray(rawArgs.items)
+    ? rawArgs.items
+    : Array.isArray(rawArgs.steps)
+      ? rawArgs.steps
+      : Array.isArray(rawArgs.todos)
+        ? rawArgs.todos
+        : null;
+
+  if (!rawItems || rawItems.length === 0) {
+    return {
+      ok: false,
+      error: 'update_todos 需要提供非空的 items 数组，至少包含 1 个有效任务步骤。',
+    };
+  }
+
+  const title = cleanOptionalString(rawArgs.title, 100);
+  const items: TodoStepItem[] = [];
+  const usedIds = new Set<string>();
+
+  for (let i = 0; i < rawItems.length && items.length < MAX_TODO_ITEMS; i++) {
+    const rawItem = rawItems[i];
+    if (typeof rawItem === 'string') {
+      const clean = rawItem.replace(/\s+/g, ' ').trim().slice(0, 200);
+      if (!clean) continue;
+      let id = `todo_${items.length + 1}`;
+      while (usedIds.has(id)) id = `${id}_`;
+      usedIds.add(id);
+      items.push({ id, title: clean, status: 'pending' });
+      continue;
+    }
+
+    const obj = asRecord(rawItem);
+    if (!obj) continue;
+    const rawTitle = obj.title ?? obj.label ?? obj.content ?? obj.text ?? obj.task;
+    const stepTitle = cleanOptionalString(
+      typeof rawTitle === 'string' ? rawTitle.replace(/\s+/g, ' ') : rawTitle,
+      200
+    );
+    if (!stepTitle) continue;
+
+    let id = cleanOptionalString(obj.id, 48) ?? `todo_${items.length + 1}`;
+    while (usedIds.has(id)) {
+      id = `${id}_${items.length + 1}`;
+    }
+    usedIds.add(id);
+
+    const status = normalizeTodoStatus(obj.status);
+    const note = cleanOptionalString(obj.note ?? obj.detail, 160);
+    items.push({
+      id,
+      title: stepTitle,
+      status,
+      ...(note ? { note } : {}),
+    });
+  }
+
+  if (items.length === 0) {
+    return {
+      ok: false,
+      error: 'update_todos 未能解析出任何有效的任务步骤（每个步骤需提供非空 title）。',
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      ...(title ? { title } : {}),
+      items,
     },
   };
 }
