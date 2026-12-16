@@ -11,6 +11,7 @@
     "dev": "pnpm --filter @quiet-agent/desktop dev",
     "dev:web": "pnpm --filter @quiet-agent/desktop dev:web",
     "build": "pnpm -r build",
+    "build:win-sandbox": "pnpm --filter @quiet-agent/core build:win-sandbox",
     "dist": "pnpm --filter @quiet-agent/desktop dist",
     "dist:dir": "pnpm --filter @quiet-agent/desktop dist:dir",
     "dist:mac": "pnpm --filter @quiet-agent/desktop dist:mac",

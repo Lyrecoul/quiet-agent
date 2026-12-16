@@ -51,6 +51,11 @@ dmg:
 win:
   icon: build/icon.ico
   artifactName: Quiet-Agent-${version}-win-${arch}.${ext}
+  extraResources:
+    - from: ../../packages/core/native/win-sandbox/bin/win32-${arch}
+      to: sandbox
+      filter:
+        - quiet-sandbox-win.exe
   target:
     - target: nsis
       arch:

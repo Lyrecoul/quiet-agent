@@ -79,6 +79,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Setup Zig (for Windows AppContainer sandbox helper)
+        if: matrix.os == 'windows-latest'
+        uses: mlugg/setup-zig@v2
+
       - name: Package Quiet Agent
         env:
           # Optional code signing / notarization secrets (unsigned builds succeed when omitted)

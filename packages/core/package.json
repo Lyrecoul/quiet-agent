@@ -14,6 +14,7 @@
     }
   },
   "scripts": {
+    "build:win-sandbox": "node ./native/win-sandbox/build.mjs",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit",
     "test": "vitest run",

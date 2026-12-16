@@ -40,7 +40,7 @@ export type AgentMode = 'chat' | 'task';
 
 export type SandboxMode = 'off' | 'workspace';
 
-export type SandboxBackend = 'bwrap' | 'seatbelt' | 'none';
+export type SandboxBackend = 'bwrap' | 'seatbelt' | 'appcontainer' | 'none';
 
 export interface SandboxPolicyConfig {
   mode: SandboxMode;

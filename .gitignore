@@ -7,6 +7,7 @@ dist/
 out/
 release/
 *.tsbuildinfo
+packages/core/native/win-sandbox/bin/
 
 # Local env & secrets
 .env

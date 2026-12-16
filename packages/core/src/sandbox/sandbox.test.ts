@@ -5,7 +5,11 @@ import {
   buildSandboxPromptGuidance,
   buildSanitizedEnv,
   buildSeatbeltProfile,
+  buildWinAppContainerArgs,
+  collectSafeWinToolchainDirs,
+  getWinSandboxBinaryCandidates,
   isLikelySandboxRestrictionError,
+  parseWinSandboxProbeOutput,
 } from './sandbox.js';
 import type { SandboxCapabilities, SandboxPolicyConfig } from '../protocol/models.js';
 
@@ -288,5 +292,210 @@ describe('OS command sandbox engine', () => {
         unavailableCaps
       )
     ).toBeUndefined();
+  });
+
+  it('collects safe Windows toolchain directories case-insensitively and excludes sensitive profile paths', () => {
+    const existing = new Set([
+      'c:\\users\\dev\\appdata\\local\\pnpm',
+      'c:\\users\\dev\\appdata\\local\\pnpm\\bin',
+      'c:\\users\\dev\\.cargo',
+      'c:\\users\\dev\\custom-tools\\bin',
+      'c:\\users\\dev\\.ssh',
+      'c:\\users\\dev\\appdata\\roaming\\quiet agent',
+      'c:\\users\\dev\\appdata\\local\\google\\chrome\\user data',
+      'c:\\users\\dev\\work\\repo',
+    ]);
+    const pathExists = (p: string) => existing.has(p.toLowerCase());
+
+    const dirs = collectSafeWinToolchainDirs(
+      'C:\\Users\\Dev',
+      'C:\\Users\\Dev\\work\\repo',
+      'C:\\Users\\Dev\\AppData\\Local\\pnpm\\bin;C:\\Users\\Dev\\custom-tools\\bin;C:\\Users\\Dev\\.ssh;C:\\Users\\Dev\\AppData\\Roaming\\Quiet Agent;C:\\Users\\Dev\\AppData\\Local\\Google\\Chrome\\User Data;C:\\Users\\Dev\\work\\repo\\node_modules\\.bin',
+      pathExists
+    );
+
+    const lower = dirs.map((d) => d.toLowerCase());
+    expect(lower).toContain('c:\\users\\dev\\appdata\\local\\pnpm');
+    expect(lower).toContain('c:\\users\\dev\\.cargo');
+    expect(lower).toContain('c:\\users\\dev\\custom-tools\\bin');
+    // Nested child deduplicated case-insensitively
+    expect(lower).not.toContain('c:\\users\\dev\\appdata\\local\\pnpm\\bin');
+    // Sensitive & workspace overlapping dirs excluded
+    expect(lower).not.toContain('c:\\users\\dev\\.ssh');
+    expect(lower).not.toContain('c:\\users\\dev\\appdata\\roaming\\quiet agent');
+    expect(lower).not.toContain('c:\\users\\dev\\appdata\\local\\google\\chrome\\user data');
+    expect(lower).not.toContain('c:\\users\\dev\\work\\repo\\node_modules\\.bin');
+  });
+
+  it('builds Windows AppContainer CLI args for normal workspaces and home-as-workspace with deny paths', () => {
+    const existing = new Set([
+      'c:\\users\\dev\\.cargo',
+      'c:\\users\\dev\\appdata\\local\\pnpm',
+      'c:\\users\\dev\\.ssh',
+      'c:\\users\\dev\\.netrc',
+      'c:\\users\\dev\\appdata\\roaming\\quiet agent',
+    ]);
+    const checkPathExists = (p: string) => existing.has(p.toLowerCase());
+
+    const normalArgs = buildWinAppContainerArgs('pnpm test', 'C:\\Users\\Dev\\project', {
+      allowNetwork: false,
+      homeDir: 'C:\\Users\\Dev',
+      pathEnv: 'C:\\Users\\Dev\\AppData\\Local\\pnpm;C:\\Windows\\System32',
+      checkPathExists,
+    });
+
+    expect(normalArgs[0]).toBe('--workspace');
+    expect(normalArgs[1]).toBe('C:\\Users\\Dev\\project');
+    expect(normalArgs).not.toContain('--allow-network');
+    expect(normalArgs).not.toContain('--preserve-home');
+    expect(normalArgs).toContain('--ro-dir');
+    expect(normalArgs).toContain('C:\\Users\\Dev\\.cargo');
+    expect(normalArgs.slice(-2)).toEqual(['--', 'pnpm test']);
+
+    const netArgs = buildWinAppContainerArgs('npm install', 'C:\\Users\\Dev\\project', {
+      allowNetwork: true,
+      homeDir: 'C:\\Users\\Dev',
+      checkPathExists: () => false,
+    });
+    expect(netArgs).toContain('--allow-network');
+
+    const homeAsWorkspaceArgs = buildWinAppContainerArgs('dir', 'c:\\users\\dev', {
+      allowNetwork: false,
+      homeDir: 'C:\\Users\\Dev',
+      checkPathExists,
+    });
+    expect(homeAsWorkspaceArgs).toContain('--preserve-home');
+    expect(homeAsWorkspaceArgs).toContain('--deny-path');
+    expect(homeAsWorkspaceArgs).toContain('C:\\Users\\Dev\\.ssh');
+    expect(homeAsWorkspaceArgs).toContain('C:\\Users\\Dev\\.netrc');
+    expect(homeAsWorkspaceArgs).toContain('C:\\Users\\Dev\\AppData\\Roaming\\Quiet Agent');
+  });
+
+  it('wraps commands in quiet-sandbox-win.exe with toolchain env preservation and falls back cleanly on bypass', () => {
+    const appContainerCaps: SandboxCapabilities = {
+      platform: 'win32',
+      backend: 'appcontainer',
+      available: true,
+      supportsNetworkIsolation: true,
+      supportsPidIsolation: true,
+      supportsReadIsolation: true,
+      binaryPath: 'C:\\Program Files\\Quiet Agent\\resources\\sandbox\\quiet-sandbox-win.exe',
+      version: 'quiet-sandbox-win 0.1.0',
+      detail: 'ready',
+    };
+    const policy: SandboxPolicyConfig = {
+      mode: 'workspace',
+      allowNetwork: false,
+      allowBypassInApproval: true,
+      stripSensitiveEnv: true,
+    };
+
+    const existing = new Set([
+      'c:\\users\\dev\\.cargo',
+      'c:\\users\\dev\\appdata\\local\\pnpm',
+    ]);
+
+    const sandboxed = buildCommandSpawnSpec({
+      command: 'cargo test',
+      workspaceRoot: 'C:\\Users\\Dev\\repo',
+      policy,
+      capabilities: appContainerCaps,
+      platform: 'win32',
+      homeDir: 'C:\\Users\\Dev',
+      checkPathExists: (p) => existing.has(p.toLowerCase()),
+      baseEnv: {
+        Path: 'C:\\Windows\\System32',
+        OPENAI_API_KEY: 'sk-secret',
+      },
+    });
+
+    expect(sandboxed.sandboxed).toBe(true);
+    expect(sandboxed.backend).toBe('appcontainer');
+    expect(sandboxed.shell).toBe(false);
+    expect(sandboxed.command).toBe(appContainerCaps.binaryPath);
+    expect(sandboxed.args).toContain('--workspace');
+    expect(sandboxed.args).toContain('C:\\Users\\Dev\\repo');
+    expect(sandboxed.args.slice(-2)).toEqual(['--', 'cargo test']);
+    expect(sandboxed.env.OPENAI_API_KEY).toBeUndefined();
+    expect(sandboxed.env.PYTHONUTF8).toBe('1');
+    expect(sandboxed.env.PYTHONIOENCODING).toBe('utf-8');
+    expect(sandboxed.env.GIT_CEILING_DIRECTORIES).toBe('C:\\Users\\Dev');
+    expect(sandboxed.env.CARGO_HOME).toBe('C:\\Users\\Dev\\.cargo');
+    expect(sandboxed.env.PNPM_HOME).toBe('C:\\Users\\Dev\\AppData\\Local\\pnpm');
+
+    const bypassed = buildCommandSpawnSpec({
+      command: 'cargo fetch',
+      workspaceRoot: 'C:\\Users\\Dev\\repo',
+      policy,
+      bypassSandbox: true,
+      capabilities: appContainerCaps,
+      platform: 'win32',
+      baseEnv: { Path: 'C:\\Windows\\System32', OPENAI_API_KEY: 'sk-keep' },
+    });
+
+    expect(bypassed.sandboxed).toBe(false);
+    expect(bypassed.backend).toBe('none');
+    expect(bypassed.shell).toBe(true);
+    expect(bypassed.command).toBe('chcp 65001 >nul 2>&1 & cargo fetch');
+    expect(bypassed.env.OPENAI_API_KEY).toBe('sk-keep');
+  });
+
+  it('parses Windows sandbox probe output, resolves binary candidates, detects Winsock errors, and builds AppContainer prompt guidance', () => {
+    expect(
+      parseWinSandboxProbeOutput(
+        'ok\nbackend=appcontainer\nnetwork_isolation=1\njob_isolation=1\nread_isolation=1\nnamed_cap=1\n'
+      )
+    ).toEqual({
+      ok: true,
+      networkIsolation: true,
+      jobIsolation: true,
+      readIsolation: true,
+      namedCap: true,
+    });
+
+    const candidates = getWinSandboxBinaryCandidates({
+      env: { QUIET_AGENT_WIN_SANDBOX_BIN: 'D:\\custom\\quiet-sandbox-win.exe' },
+      resourcesPath: 'C:\\Program Files\\Quiet Agent\\resources',
+      arch: 'arm64',
+      moduleDir: 'C:\\repo\\quiet-agent\\apps\\desktop\\out\\main',
+      cwd: 'C:\\repo\\quiet-agent',
+    });
+    expect(candidates[0]).toBe('D:\\custom\\quiet-sandbox-win.exe');
+    expect(candidates[1]).toBe('C:\\Program Files\\Quiet Agent\\resources\\sandbox\\quiet-sandbox-win.exe');
+    expect(candidates).toContain(
+      'C:\\repo\\quiet-agent\\packages\\core\\native\\win-sandbox\\bin\\win32-arm64\\quiet-sandbox-win.exe'
+    );
+    expect(candidates).toContain(
+      'C:\\repo\\quiet-agent\\packages\\core\\native\\win-sandbox\\bin\\win32-x64\\quiet-sandbox-win.exe'
+    );
+    expect(candidates[candidates.length - 1]).toBe('quiet-sandbox-win.exe');
+
+    expect(isLikelySandboxRestrictionError('WSAEACCES: socket forbidden by its access permissions')).toBe(true);
+    expect(isLikelySandboxRestrictionError('以一种访问权限不允许的方式做了一个访问套接字的尝试')).toBe(true);
+    expect(isLikelySandboxRestrictionError('UnauthorizedAccessException: 拒绝了对路径的访问')).toBe(true);
+
+    const appContainerGuidance = buildSandboxPromptGuidance(
+      {
+        mode: 'workspace',
+        allowNetwork: false,
+        allowBypassInApproval: true,
+        stripSensitiveEnv: true,
+      },
+      {
+        platform: 'win32',
+        backend: 'appcontainer',
+        available: true,
+        supportsNetworkIsolation: true,
+        supportsPidIsolation: true,
+        supportsReadIsolation: true,
+        binaryPath: 'C:\\sandbox\\quiet-sandbox-win.exe',
+        detail: 'ready',
+      }
+    );
+    expect(appContainerGuidance).toContain('OS Sandbox Isolation (appcontainer)');
+    expect(appContainerGuidance).toContain('Windows AppContainer + Job Object sandbox');
+    expect(appContainerGuidance).toContain('ephemeral sandbox temp directory');
+    expect(appContainerGuidance).toContain('outbound network is blocked');
+    expect(appContainerGuidance).toContain('bypassSandbox: true');
   });
 });

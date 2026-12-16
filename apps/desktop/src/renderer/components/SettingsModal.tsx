@@ -1100,7 +1100,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                     </div>
                     <div className="setting-row-desc">
                       {sandboxCapabilities?.detail ??
-                        '使用系统级隔离（Linux bwrap / macOS Seatbelt）将命令写权限限定在工作区与 /tmp'}
+                        '使用系统级隔离（Linux bwrap / macOS Seatbelt / Windows AppContainer）将命令写权限限定在工作区与临时目录'}
                     </div>
                   </div>
                   <GlisseSegmented<SandboxMode>

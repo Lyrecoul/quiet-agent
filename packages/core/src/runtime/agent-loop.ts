@@ -278,7 +278,7 @@ export function pruneOldToolResultImages(
  * Streams model output -> enforces 4-tier permission policy & persistent/session rules ->
  * optionally consults Decision Model (auto-approve in `auto` preset / risk-assist in `default`) ->
  * pauses for inline approval when needed (supporting reject feedback, sandbox bypass, and rule creation) ->
- * executes local workspace tools (sandboxed via bwrap / Seatbelt when available) ->
+ * executes local workspace tools (sandboxed via bwrap / Seatbelt / Windows AppContainer when available) ->
  * upserts artifacts -> feeds results back to the model until final response.
  */
 export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunEvent> {
