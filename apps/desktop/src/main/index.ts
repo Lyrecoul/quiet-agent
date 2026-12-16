@@ -1378,36 +1378,6 @@ function registerIpcHandlers(): void {
       : await dialog.showOpenDialog(openOpts);
     return res.canceled ? null : (res.filePaths[0] ?? null);
   });
-  ipcMain.handle('skills:openPath', async (_e, targetPath: string) => {
-    const raw = typeof targetPath === 'string' ? targetPath.trim() : '';
-    if (!raw) {
-      return { ok: false, error: '无效路径' };
-    }
-    const resolved = resolve(raw);
-    const allowedPaths = new Set<string>();
-    const collectAllowedForRoot = (workspaceRoot?: string) => {
-      for (const root of skillsManager.listScanRoots(workspaceRoot)) {
-        allowedPaths.add(resolve(root.path));
-      }
-      for (const sk of skillsManager.listSkills(workspaceRoot)) {
-        allowedPaths.add(resolve(sk.installDir));
-      }
-    };
-    collectAllowedForRoot(undefined);
-    for (const proj of storage.listProjects()) {
-      if (proj.rootPath) {
-        collectAllowedForRoot(proj.rootPath);
-      }
-    }
-    if (!allowedPaths.has(resolved)) {
-      return { ok: false, error: '仅允许打开已注册的 Skill 目录' };
-    }
-    if (!existsSync(resolved)) {
-      return { ok: false, error: '目录不存在' };
-    }
-    const err = await shell.openPath(resolved);
-    return { ok: !err, error: err || undefined };
-  });
   ipcMain.handle('workspace:listFiles', async (_e, projectId: string, query?: string) => {
     const root = storage.getProjectRootById(projectId);
     if (!root) return [];
