@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Code2, FileText, X } from 'lucide-react';
+import { BarChart3, Code2, FileText, SlidersHorizontal, X } from 'lucide-react';
+import type { ChartSpec, WidgetSpec } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
 import { HighlightedCode } from './HighlightedCode';
+import { InteractiveChartCard } from './InteractiveChartCard';
+import { InteractiveWidgetCard } from './InteractiveWidgetCard';
 import { ErrorBoundary } from './ErrorBoundary';
 
 export function ArtifactPane() {
@@ -127,7 +130,24 @@ export function ArtifactPane() {
   const handleCopyDoc = async () => {
     if (!activeDoc) return;
     try {
-      await navigator.clipboard.writeText(activeDoc.content);
+      let textToCopy = activeDoc.content;
+      if (activeDoc.kind === 'widget') {
+        try {
+          const parsed = JSON.parse(activeDoc.content) as Partial<WidgetSpec>;
+          if (typeof parsed.html === 'string') {
+            textToCopy = parsed.html;
+          }
+        } catch {
+          // fallback to raw content
+        }
+      } else if (activeDoc.kind === 'chart') {
+        try {
+          textToCopy = JSON.stringify(JSON.parse(activeDoc.content), null, 2);
+        } catch {
+          // fallback to raw content
+        }
+      }
+      await navigator.clipboard.writeText(textToCopy);
       triggerCopiedDoc();
     } catch {
       showToast('复制失败');
@@ -180,7 +200,15 @@ export function ArtifactPane() {
                       }
                     }}
                   >
-                    {doc.kind === 'code' ? <Code2 size={12.5} strokeWidth={1.6} /> : <FileText size={12.5} strokeWidth={1.6} />}
+                    {doc.kind === 'code' ? (
+                      <Code2 size={12.5} strokeWidth={1.6} />
+                    ) : doc.kind === 'chart' ? (
+                      <BarChart3 size={12.5} strokeWidth={1.6} />
+                    ) : doc.kind === 'widget' ? (
+                      <SlidersHorizontal size={12.5} strokeWidth={1.6} />
+                    ) : (
+                      <FileText size={12.5} strokeWidth={1.6} />
+                    )}
                     <span className="truncate">{doc.title}</span>
                     <button
                       type="button"
@@ -231,7 +259,45 @@ export function ArtifactPane() {
                     {activeDoc.filePath}
                   </div>
                 )}
-                {activeDoc.kind === 'code' ? (
+                {activeDoc.kind === 'chart' ? (
+                  <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.title}>
+                    {(() => {
+                      try {
+                        const parsed = JSON.parse(activeDoc.content) as ChartSpec;
+                        return (
+                          <InteractiveChartCard
+                            spec={parsed}
+                            artifactId={activeDoc.id}
+                            inSplitPane
+                          />
+                        );
+                      } catch {
+                        return (
+                          <pre className="trace-tool-output mono">{activeDoc.content}</pre>
+                        );
+                      }
+                    })()}
+                  </ErrorBoundary>
+                ) : activeDoc.kind === 'widget' ? (
+                  <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.title}>
+                    {(() => {
+                      try {
+                        const parsed = JSON.parse(activeDoc.content) as WidgetSpec;
+                        return (
+                          <InteractiveWidgetCard
+                            spec={parsed}
+                            artifactId={activeDoc.id}
+                            inSplitPane
+                          />
+                        );
+                      } catch {
+                        return (
+                          <pre className="trace-tool-output mono">{activeDoc.content}</pre>
+                        );
+                      }
+                    })()}
+                  </ErrorBoundary>
+                ) : activeDoc.kind === 'code' ? (
                   <div className="code-card" style={{ marginTop: 0 }}>
                     <div className="code-header">
                       <span className="mono">{activeDoc.title}</span>

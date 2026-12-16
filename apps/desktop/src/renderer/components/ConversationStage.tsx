@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react';
 import {
+  BarChart3,
   BookOpen,
   ChevronDown,
   ChevronRight,
@@ -18,6 +19,7 @@ import {
   FileText,
   FolderOpen,
   Globe,
+  HelpCircle,
   Lightbulb,
   Minimize2,
   Paperclip,
@@ -25,10 +27,16 @@ import {
   RotateCcw,
   Search,
   Shield,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
 } from 'lucide-react';
-import type { AgentMode, ApprovalResolution, AttachmentItem } from '@quiet-agent/core';
+import type {
+  AgentMode,
+  ApprovalResolution,
+  AttachmentItem,
+  UserQuestionResolution,
+} from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { GlisseSegmented } from './GlisseSegmented';
@@ -36,11 +44,19 @@ import { ComposerIsland } from './ComposerIsland';
 import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
 import { ApprovalStack } from './ApprovalCard';
+import { QuestionStack } from './QuestionCard';
+import { InteractiveChartCard } from './InteractiveChartCard';
+import { InteractiveWidgetCard } from './InteractiveWidgetCard';
 import { HighlightedCode } from './HighlightedCode';
 import { formatModShortcut } from '../utils/platform';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import { ErrorBoundary } from './ErrorBoundary';
-import type { ChatTurn, CompactionBannerState, TraceStepItem } from '../data/seedData';
+import type {
+  ChatTurn,
+  CompactionBannerState,
+  InteractiveSurfaceState,
+  TraceStepItem,
+} from '../data/seedData';
 import { formatTokensCompact } from '../utils/time';
 import { formatAttachmentSize } from '../utils/attachments';
 
@@ -173,6 +189,12 @@ function describeTraceStep(step: TraceStepItem): {
       toolName = 'read_attachment_pages';
     } else if (cleanLabel.startsWith('search_attachment_document') || cleanLabel.startsWith('检索文档') || cleanLabel.startsWith('检索「')) {
       toolName = 'search_attachment_document';
+    } else if (cleanLabel.startsWith('ask_user_question') || cleanLabel.startsWith('等待回答') || cleanLabel.startsWith('已回答') || cleanLabel.startsWith('已跳过提问')) {
+      toolName = 'ask_user_question';
+    } else if (cleanLabel.startsWith('render_chart') || cleanLabel.startsWith('生成图表')) {
+      toolName = 'render_chart';
+    } else if (cleanLabel.startsWith('render_widget') || cleanLabel.startsWith('生成交互微件')) {
+      toolName = 'render_widget';
     } else if (step.fullCommand || cleanLabel.startsWith('执行命令 ') || cleanLabel.startsWith('run_command')) {
       toolName = 'run_command';
     }
@@ -185,8 +207,8 @@ function describeTraceStep(step: TraceStepItem): {
       target = firstLine.length > 52 ? `${firstLine.slice(0, 52)}…` : firstLine;
     } else {
       const stripped = cleanLabel
-        .replace(/^(?:read_file|edit_file|write_file|list_dir|grep_search|search_web|scrape_web|read_attachment_pages|search_attachment_document)\s*[·:]?\s*/, '')
-        .replace(/^(?:读取|编辑|写入|列出目录|检索|联网搜索|抓取网页|已阅读|阅读文档|检索文档)\s+/, '')
+        .replace(/^(?:read_file|edit_file|write_file|list_dir|grep_search|search_web|scrape_web|read_attachment_pages|search_attachment_document|ask_user_question|render_chart|render_widget)\s*[·:]?\s*/, '')
+        .replace(/^(?:读取|编辑|写入|列出目录|检索|联网搜索|抓取网页|已阅读|阅读文档|检索文档|等待回答\s*·?|生成图表|生成交互微件)\s+/, '')
         .trim();
       if (stripped && stripped !== cleanLabel) {
         target = stripped;
@@ -201,6 +223,33 @@ function describeTraceStep(step: TraceStepItem): {
   const runningPrefix = step.status === 'running' ? '正在' : '';
 
   switch (toolName) {
+    case 'ask_user_question':
+      return {
+        isReasoning: false,
+        icon: HelpCircle,
+        verb: step.status === 'running' ? '等待回答' : '已提问',
+        target,
+        targetAsPill: false,
+        exitNote,
+      };
+    case 'render_chart':
+      return {
+        isReasoning: false,
+        icon: BarChart3,
+        verb: step.status === 'running' ? '正在生成图表' : '生成图表',
+        target,
+        targetAsPill: true,
+        exitNote,
+      };
+    case 'render_widget':
+      return {
+        isReasoning: false,
+        icon: SlidersHorizontal,
+        verb: step.status === 'running' ? '正在生成微件' : '生成微件',
+        target,
+        targetAsPill: true,
+        exitNote,
+      };
     case 'read_file':
       return { isReasoning: false, icon: BookOpen, verb: `${runningPrefix}读取`, target, targetAsPill: true, exitNote };
     case 'edit_file':
@@ -514,6 +563,7 @@ export function ConversationStage() {
   const setDraft = useAppStore((s) => s.setDraft);
   const openArtifact = useAppStore((s) => s.openArtifact);
   const resolveTurnApproval = useAppStore((s) => s.resolveTurnApproval);
+  const resolveTurnQuestion = useAppStore((s) => s.resolveTurnQuestion);
   const toggleTurnTrace = useAppStore((s) => s.toggleTurnTrace);
   const regenerateTurn = useAppStore((s) => s.regenerateTurn);
   const editTurnPrompt = useAppStore((s) => s.editTurnPrompt);
@@ -574,10 +624,13 @@ export function ConversationStage() {
   const hasActiveApproval = Boolean(
     lastTurn?.approvals?.some((a) => a.phase === 'pending' || a.phase === 'evaluating')
   );
+  const hasActiveQuestion = Boolean(
+    lastTurn?.questions?.some((q) => q.phase === 'pending')
+  );
   const isWorkingPhase = Boolean(
     lastTurn &&
       lastTurn.status === 'streaming' &&
-      (Boolean(lastTurn.traceRunning) || hasActiveApproval)
+      (Boolean(lastTurn.traceRunning) || hasActiveApproval || hasActiveQuestion)
   );
 
   const getWorkingTailBottom = useCallback((el: HTMLElement): { workingBottom: number; safeBottom: number } | null => {
@@ -585,11 +638,13 @@ export function ConversationStage() {
     if (!lastTurnEl) return null;
     const traceEl = lastTurnEl.querySelector<HTMLElement>('.trace-block');
     const approvalEl = lastTurnEl.querySelector<HTMLElement>('.approval-stack');
-    if (!traceEl && !approvalEl) return null;
+    const questionEl = lastTurnEl.querySelector<HTMLElement>('.question-stack');
+    if (!traceEl && !approvalEl && !questionEl) return null;
 
     const workingBottom = Math.max(
       traceEl ? traceEl.getBoundingClientRect().bottom : -Infinity,
-      approvalEl ? approvalEl.getBoundingClientRect().bottom : -Infinity
+      approvalEl ? approvalEl.getBoundingClientRect().bottom : -Infinity,
+      questionEl ? questionEl.getBoundingClientRect().bottom : -Infinity
     );
     const scRect = el.getBoundingClientRect();
     const dockEl = document.getElementById('composerIsland') ?? document.getElementById('composerDock');
@@ -966,6 +1021,16 @@ export function ConversationStage() {
     [activeConvId, resolveTurnApproval]
   );
 
+  const handleResolveQuestion = useCallback(
+    (turnId: string, questionId: string, resolution: UserQuestionResolution) => {
+      userPausedTraceFollowRef.current = false;
+      if (activeConvId) {
+        resolveTurnQuestion(activeConvId, turnId, questionId, resolution);
+      }
+    },
+    [activeConvId, resolveTurnQuestion]
+  );
+
   const handleToggleTurnTrace = useCallback(
     (turnId: string) => {
       if (activeConvId) {
@@ -1089,6 +1154,7 @@ export function ConversationStage() {
                 onOpenArtifact={openArtifact}
                 onRequestOpenExternalLink={requestOpenExternalLink}
                 onResolveApproval={handleResolveApproval}
+                onResolveQuestion={handleResolveQuestion}
                 onRegenerate={handleRegenerateTurn}
               />
             ))}
@@ -1173,6 +1239,45 @@ const CompactionBannerItem = memo(function CompactionBannerItem({
   );
 });
 
+const InteractiveSurfaceStack = memo(function InteractiveSurfaceStack({
+  surfaces,
+}: {
+  surfaces: InteractiveSurfaceState[];
+}) {
+  if (surfaces.length === 0) return null;
+  return (
+    <div className="interactive-surface-stack">
+      {surfaces.map((surface) => {
+        if (surface.kind === 'chart' && surface.chartSpec) {
+          return (
+            <ErrorBoundary
+              key={surface.id}
+              variant="inline"
+              resetKey={surface.id}
+              fallbackText={surface.chartSpec.title}
+            >
+              <InteractiveChartCard spec={surface.chartSpec} artifactId={surface.id} />
+            </ErrorBoundary>
+          );
+        }
+        if (surface.kind === 'widget' && surface.widgetSpec) {
+          return (
+            <ErrorBoundary
+              key={surface.id}
+              variant="inline"
+              resetKey={surface.id}
+              fallbackText={surface.widgetSpec.title}
+            >
+              <InteractiveWidgetCard spec={surface.widgetSpec} artifactId={surface.id} />
+            </ErrorBoundary>
+          );
+        }
+        return null;
+      })}
+    </div>
+  );
+});
+
 interface TurnRowProps {
   turn: ChatTurn;
   isEditing: boolean;
@@ -1198,6 +1303,11 @@ interface TurnRowProps {
   onOpenArtifact: (artifactId: string) => void;
   onRequestOpenExternalLink: (url: string, label?: string) => void;
   onResolveApproval: (turnId: string, approvalId: string, resolution: ApprovalResolution) => void;
+  onResolveQuestion: (
+    turnId: string,
+    questionId: string,
+    resolution: UserQuestionResolution
+  ) => void;
   onRegenerate: (turnId: string) => void;
 }
 
@@ -1223,6 +1333,7 @@ const TurnRow = memo(function TurnRow({
   onOpenArtifact,
   onRequestOpenExternalLink,
   onResolveApproval,
+  onResolveQuestion,
   onRegenerate,
 }: TurnRowProps) {
   const [expandedTraceSteps, setExpandedTraceSteps] = useState<Record<string, boolean>>({});
@@ -1247,6 +1358,20 @@ const TurnRow = memo(function TurnRow({
       onResolveApproval(turn.id, approvalId, resolution);
     },
     [onResolveApproval, turn.id]
+  );
+
+  const handleResolveTurnQuestion = useCallback(
+    (questionId: string, resolution: UserQuestionResolution) => {
+      onResolveQuestion(turn.id, questionId, resolution);
+    },
+    [onResolveQuestion, turn.id]
+  );
+
+  const beforeProseSurfaces = (turn.interactiveSurfaces ?? []).filter(
+    (s) => s.placement === 'before_prose'
+  );
+  const afterProseSurfaces = (turn.interactiveSurfaces ?? []).filter(
+    (s) => s.placement !== 'before_prose'
   );
 
   const streamedText = turn.streamChunks && turn.streamChunks.length > 0 ? turn.streamChunks.join('') : '';
@@ -1448,6 +1573,18 @@ const TurnRow = memo(function TurnRow({
         />
       )}
 
+      {/* Inline Interactive User Questions */}
+      {turn.questions && turn.questions.length > 0 && (
+        <QuestionStack
+          questions={turn.questions}
+          onResolve={handleResolveTurnQuestion}
+        />
+      )}
+
+      {beforeProseSurfaces.length > 0 && (
+        <InteractiveSurfaceStack surfaces={beforeProseSurfaces} />
+      )}
+
       {/* Frameless Editorial Serif Response */}
       <article className="agent-prose">
         {turn.proseParagraphs?.map((p, idx) => (
@@ -1520,6 +1657,10 @@ const TurnRow = memo(function TurnRow({
               mode={turn.waterfall ? 'waterfall' : 'stream'}
             />
           </ErrorBoundary>
+        )}
+
+        {afterProseSurfaces.length > 0 && (
+          <InteractiveSurfaceStack surfaces={afterProseSurfaces} />
         )}
 
         {turn.status === 'error' && turn.errorMessage && (

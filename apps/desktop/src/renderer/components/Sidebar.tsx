@@ -60,6 +60,7 @@ export function Sidebar() {
   const activeConvId = useAppStore((s) => s.activeConvId);
   const runningConvId = useAppStore((s) => s.runningConvId);
   const pendingApprovalConvId = useAppStore((s) => s.pendingApprovalConvId);
+  const pendingQuestionConvId = useAppStore((s) => s.pendingQuestionConvId);
   const generatingTitleConvIds = useAppStore((s) => s.generatingTitleConvIds);
   const collapsedProjects = useAppStore((s) => s.collapsedProjects);
   const sidebarRenameTarget = useAppStore((s) => s.sidebarRenameTarget);
@@ -664,7 +665,8 @@ export function Sidebar() {
                       <div className="conv-active-pill" aria-hidden="true" />
                       {projConvs.map((conv) => {
                         const isRunning = runningConvId === conv.id;
-                        const isAwaitingApproval = pendingApprovalConvId === conv.id;
+                        const isAwaitingApproval =
+                          pendingApprovalConvId === conv.id || pendingQuestionConvId === conv.id;
                         const isGeneratingTitle = Boolean(generatingTitleConvIds[conv.id]);
                         const isSelected = selectMode && selectedSet.has(conv.id);
                         const isRenamingConv =

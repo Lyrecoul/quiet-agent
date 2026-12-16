@@ -1,4 +1,5 @@
 export type ToolRiskLevel =
+  | 'interactive'
   | 'read'
   | 'write'
   | 'command_safe'
@@ -7,9 +8,11 @@ export type ToolRiskLevel =
 
 export interface ToolJsonSchemaProperty {
   type: string;
-  description: string;
+  description?: string;
   enum?: string[];
-  items?: { type: string };
+  items?: ToolJsonSchemaProperty;
+  properties?: Record<string, ToolJsonSchemaProperty>;
+  required?: string[];
 }
 
 export interface ToolJsonSchema {

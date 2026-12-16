@@ -15,6 +15,7 @@ import type { McpServerManager } from '../mcp/manager.js';
 import type { LocalSkillsManager } from '../skills/manager.js';
 import type { ArtifactDoc } from '../protocol/domain.js';
 import type { ToolResultImage } from '../protocol/items.js';
+import { normalizeChartSpec, normalizeWidgetSpec } from '../interactive/normalize.js';
 import type { SandboxBackend, SandboxCapabilities, SandboxPolicyConfig } from '../protocol/models.js';
 import {
   buildCommandSpawnSpec,
@@ -58,6 +59,7 @@ export interface McpExecutionContext {
 export interface ToolExecutionContext {
   workspaceRoot?: string;
   conversationId: string;
+  callId?: string;
   signal: AbortSignal;
   sandboxPolicy?: SandboxPolicyConfig;
   sandboxCapabilities?: SandboxCapabilities;
@@ -653,6 +655,63 @@ export class LocalWorkspaceToolExecutor {
           outputText: err instanceof Error ? err.message : String(err),
         };
       }
+    }
+
+    if (toolName === 'render_chart' || toolName === 'render_widget') {
+      const safeCallId = (
+        ctx.callId ?? `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+      ).replace(/[^a-zA-Z0-9_-]/g, '_');
+
+      if (toolName === 'render_chart') {
+        const norm = normalizeChartSpec(args);
+        if (!norm.ok) {
+          return {
+            isError: true,
+            summaryLabel: '图表参数无效',
+            outputText: norm.error,
+          };
+        }
+        const spec = norm.value;
+        const artifact: ArtifactDoc = {
+          id: `chart_${safeCallId}`,
+          conversationId: ctx.conversationId,
+          title: spec.title,
+          kind: 'chart',
+          content: JSON.stringify(spec),
+          updatedAt: new Date().toISOString(),
+        };
+        return {
+          isError: false,
+          summaryLabel: `生成图表 ${spec.title}`,
+          outputText: `已渲染交互式图表「${spec.title}」（类型：${spec.chartType}，${spec.series.length} 个系列）。`,
+          artifact,
+        };
+      }
+
+      const norm = normalizeWidgetSpec(args);
+      if (!norm.ok) {
+        return {
+          isError: true,
+          summaryLabel: '微件参数无效',
+          outputText: norm.error,
+        };
+      }
+      const spec = norm.value;
+      const artifact: ArtifactDoc = {
+        id: `widget_${safeCallId}`,
+        conversationId: ctx.conversationId,
+        title: spec.title,
+        kind: 'widget',
+        language: 'html',
+        content: JSON.stringify(spec),
+        updatedAt: new Date().toISOString(),
+      };
+      return {
+        isError: false,
+        summaryLabel: `生成交互微件 ${spec.title}`,
+        outputText: `已渲染交互式画布微件「${spec.title}」。`,
+        artifact,
+      };
     }
 
     if (!ctx.workspaceRoot) {

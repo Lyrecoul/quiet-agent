@@ -1,4 +1,8 @@
 import type { ArtifactDoc, ContextUsageSnapshot } from './domain.js';
+import type {
+  UserQuestionRequestPayload,
+  UserQuestionResolution,
+} from '../interactive/types.js';
 import type { CompactionItem, ConversationItem } from './items.js';
 import type { ApprovalRule, SandboxBackend } from './models.js';
 import type { ToolRiskLevel } from '../tools/types.js';
@@ -169,9 +173,22 @@ export type RunEvent =
       durationMs?: number;
     }
   | {
+      type: 'question.required';
+      runId: string;
+      question: UserQuestionRequestPayload;
+    }
+  | {
+      type: 'question.resolved';
+      runId: string;
+      questionId: string;
+      resolution: UserQuestionResolution;
+    }
+  | {
       type: 'artifact.upserted';
       runId: string;
       artifact: ArtifactDoc;
+      callId?: string;
+      autoOpen?: boolean;
     }
   | {
       type: 'usage.updated';

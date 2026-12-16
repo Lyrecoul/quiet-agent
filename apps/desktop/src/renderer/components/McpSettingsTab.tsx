@@ -46,6 +46,7 @@ const TRANSPORT_LABELS: Record<McpTransportType, string> = {
 };
 
 const RISK_LABELS: Record<ToolRiskLevel, { label: string; cls: string }> = {
+  interactive: { label: '界面交互', cls: '' },
   read: { label: '只读', cls: '' },
   write: { label: '写入', cls: '' },
   command_safe: { label: '安全命令', cls: '' },

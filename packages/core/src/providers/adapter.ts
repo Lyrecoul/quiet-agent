@@ -96,7 +96,12 @@ export const DEFAULT_INTERRUPTED_TOOL_REASON =
   '工具调用已被中断，未完成执行。';
 
 export function isNonTerminalToolStatus(status: ToolExecutionStatus): boolean {
-  return status === 'streaming_args' || status === 'awaiting_approval' || status === 'running';
+  return (
+    status === 'streaming_args' ||
+    status === 'awaiting_approval' ||
+    status === 'awaiting_input' ||
+    status === 'running'
+  );
 }
 
 function normalizeOutboundToolArgumentsJson(raw: string): string {

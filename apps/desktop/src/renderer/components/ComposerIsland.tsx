@@ -79,6 +79,7 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
   const activeConvId = useAppStore((s) => s.activeConvId);
   const runningId = useAppStore((s) => s.runningId);
   const pendingApprovalConvId = useAppStore((s) => s.pendingApprovalConvId);
+  const pendingQuestionConvId = useAppStore((s) => s.pendingQuestionConvId);
   const sendMessage = useAppStore((s) => s.sendMessage);
   const stopGeneration = useAppStore((s) => s.stopGeneration);
   const compactContext = useAppStore((s) => s.compactContext);
@@ -95,6 +96,7 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
   const isComposingRef = useRef(false);
   const prevRunningIdRef = useRef<string | null>(runningId);
   const prevPendingApprovalRef = useRef<string | null>(pendingApprovalConvId);
+  const prevPendingQuestionRef = useRef<string | null>(pendingQuestionConvId);
 
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [suggestIdx, setSuggestIdx] = useState(0);
@@ -270,7 +272,8 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       state.pendingExternalLink ||
       state.contextMenu.open ||
       state.activePopover !== null ||
-      state.sidebarRenameTarget !== null
+      state.sidebarRenameTarget !== null ||
+      (state.activeConvId && state.pendingQuestionConvId === state.activeConvId)
     ) {
       return false;
     }
@@ -280,6 +283,7 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
         active === textareaRef.current ||
         active.tagName === 'INPUT' ||
         active.tagName === 'TEXTAREA' ||
+        active.tagName === 'IFRAME' ||
         active.isContentEditable
       ) {
         return false;
@@ -331,6 +335,16 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       return () => cancelAnimationFrame(rafId);
     }
   }, [pendingApprovalConvId, focusComposer]);
+
+  // Restore composer focus after inline question resolves
+  useEffect(() => {
+    const hadPending = prevPendingQuestionRef.current !== null;
+    prevPendingQuestionRef.current = pendingQuestionConvId;
+    if (hadPending && pendingQuestionConvId === null) {
+      const rafId = requestAnimationFrame(() => focusComposer(false));
+      return () => cancelAnimationFrame(rafId);
+    }
+  }, [pendingQuestionConvId, focusComposer]);
 
   // Seamless type-to-focus fallback: typing a character or starting IME anywhere on the canvas focuses composer
   useEffect(() => {

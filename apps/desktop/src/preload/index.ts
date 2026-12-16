@@ -21,6 +21,7 @@ import type {
   SaveSearchProviderInput,
   SkillUserState,
   StartRunInput,
+  UserQuestionResolution,
   UserSettings,
   WindowStateSnapshot,
   WorkspaceProject,
@@ -178,6 +179,8 @@ const bridge: QuietAgentBridge = {
     approvalId: string,
     resolution: ApprovalDecision | ApprovalResolution
   ) => ipcRenderer.invoke('run:resolveApproval', runId, approvalId, resolution),
+  resolveQuestion: (runId: string, questionId: string, resolution: UserQuestionResolution) =>
+    ipcRenderer.invoke('run:resolveQuestion', runId, questionId, resolution),
   onRunEvent: (listener: (event: RunEvent) => void) => subscribeIpc('run:event', listener),
 };
 

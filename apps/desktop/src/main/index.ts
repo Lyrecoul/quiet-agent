@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, shell } from 'electron';
 import {
   buildContextUsageSnapshot,
+  buildInteractiveToolsPromptSection,
   buildMcpPromptSection,
   buildSandboxPromptGuidance,
   buildSkillsPromptSection,
@@ -23,6 +24,7 @@ import {
   extractLeadingSkillInvocations,
   fetchModelsDevCatalog,
   generateConversationTitle,
+  INTERACTIVE_TOOLS,
   isSearchProviderReady,
   listWorkspaceFilesAsync,
   LocalDocumentStore,
@@ -31,6 +33,7 @@ import {
   MVP_WORKSPACE_TOOLS,
   parseMcpServersJson,
   PendingApprovalRegistry,
+  PendingQuestionRegistry,
   ProviderRegistry,
   resolveSystemPrompt,
   runAgentLoop,
@@ -71,6 +74,7 @@ import {
   type SkillUserState,
   type StartRunInput,
   type UserSettings,
+  type UserQuestionResolution,
   type WebSearchExecutionContext,
   type WindowStateSnapshot,
   type WorkspaceProject,
@@ -169,16 +173,19 @@ function resolveAgentModeConfig(
         : undefined;
 
   const extraTools: LocalToolDefinition[] = [
+    ...INTERACTIVE_TOOLS,
     ...(hasWebSearch ? webSearch!.tools : []),
     ...(hasAttachedDocuments ? DOCUMENT_ATTACHMENT_TOOLS : []),
     ...(enabledSkills.length > 0 ? SKILL_TOOLS : []),
     ...mcpTools,
   ];
+  const interactiveGuidance = buildInteractiveToolsPromptSection();
 
   const systemPrompt = composeAgentSystemPrompt({
     mode,
     settings: settings.systemPrompts,
     dynamicSections: [
+      interactiveGuidance,
       webSearchGuidance,
       docGuidance,
       skillsSection,
@@ -212,6 +219,7 @@ interface ActiveRunEntry {
 
 const registry = new ProviderRegistry();
 const approvalGate = new PendingApprovalRegistry();
+const questionGate = new PendingQuestionRegistry();
 const activeRuns = new Map<string, ActiveRunEntry>();
 const activeRunByConv = new Map<string, string>();
 const sessionAllowedByConv = new Map<string, Set<string>>();
@@ -1824,6 +1832,7 @@ function registerIpcHandlers(): void {
           const mcpSnapshots = mcpManager.getSnapshots(mcpConfigs);
           const mcpTools = mcpManager.getActiveTools(mcpConfigs, input.agentMode);
           const mountedToolNames = new Set<string>([
+            ...INTERACTIVE_TOOLS.map((t) => t.name),
             ...(input.agentMode === 'task' ? MVP_WORKSPACE_TOOLS.map((t) => t.name) : []),
             ...(webSearchRuntime ? webSearchRuntime.tools.map((t) => t.name) : []),
             ...(attachedDocIds.length > 0 ? DOCUMENT_ATTACHMENT_TOOLS.map((t) => t.name) : []),
@@ -1887,6 +1896,7 @@ function registerIpcHandlers(): void {
             tools: modeCfg.tools,
             maxSteps: modeCfg.maxSteps,
             approvalGate,
+            questionGate,
             sessionAllowedTools: sessionAllowed,
             persistentRules: settings.approvalRules,
             sandboxPolicy: settings.sandbox,
@@ -1970,6 +1980,16 @@ function registerIpcHandlers(): void {
         return false;
       }
       return approvalGate.resolve(approvalId, resolution);
+    }
+  );
+
+  ipcMain.handle(
+    'run:resolveQuestion',
+    (_e, runId: string, questionId: string, resolution: UserQuestionResolution) => {
+      if (runId && !activeRuns.has(runId)) {
+        return false;
+      }
+      return questionGate.resolve(questionId, resolution);
     }
   );
 }

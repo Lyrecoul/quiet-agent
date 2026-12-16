@@ -13,6 +13,7 @@ import {
   DEFAULT_USER_SETTINGS,
   DEFAULT_WEB_SEARCH_SETTINGS,
   FixtureProviderAdapter,
+  INTERACTIVE_TOOLS,
   isSearchProviderReady,
   MVP_WORKSPACE_TOOLS,
   normalizeCanvasBackgroundSettings,
@@ -27,6 +28,7 @@ import {
   type AttachmentItem,
   type CanvasBackgroundAsset,
   type CanvasBackgroundSettings,
+  type ChartSpec,
   type ContextUsageSnapshot,
   type Conversation,
   type ConversationItem,
@@ -71,7 +73,10 @@ import {
   type ThemeId,
   type ThinkingEffort,
   type TitleGenerationConfig,
+  type ToolRiskLevel,
+  type UserQuestionResolution,
   type UserSettings,
+  type WidgetSpec,
   type WorkspaceProject,
 } from '@quiet-agent/core';
 import {
@@ -82,6 +87,8 @@ import {
   summarizeTraceSteps,
   type ApprovalItemState,
   type ChatTurn,
+  type InteractiveSurfaceState,
+  type QuestionItemState,
 } from '../data/seedData';
 import { analyzeExternalLink } from '../components/ExternalLinkModal';
 import { DocumentAttachmentError, readFileAsAttachment } from '../utils/attachments';
@@ -222,6 +229,7 @@ function pruneRendererConversationCache(
     | 'activeConvId'
     | 'runningConvId'
     | 'pendingApprovalConvId'
+    | 'pendingQuestionConvId'
   >
 ): { turnsByConv: Record<string, ChatTurn[]>; artifacts: Record<string, ArtifactDoc> } {
   // In browser preview mode (`dev:web`), Zustand is the sole persistence layer — never evict turns.
@@ -238,6 +246,7 @@ function pruneRendererConversationCache(
   if (state.activeConvId) protectedConvs.add(state.activeConvId);
   if (state.runningConvId) protectedConvs.add(state.runningConvId);
   if (state.pendingApprovalConvId) protectedConvs.add(state.pendingApprovalConvId);
+  if (state.pendingQuestionConvId) protectedConvs.add(state.pendingQuestionConvId);
   if (pendingStartRun?.convId) protectedConvs.add(pendingStartRun.convId);
 
   const nextTurnsByConv = { ...state.turnsByConv };
@@ -333,6 +342,19 @@ function finalizeInterruptedTurn(
         : a
     );
 
+  const finalizedQuestions = (turn.questions ?? []).map((q) =>
+    q.phase === 'pending'
+      ? {
+          ...q,
+          phase: 'resolved' as const,
+          resolution: {
+            status: 'cancelled' as const,
+            answers: [],
+          },
+        }
+      : q
+  );
+
   const nextSummary =
     finalizedSteps.length > 0
       ? summarizeTraceSteps(finalizedSteps)
@@ -347,6 +369,7 @@ function finalizeInterruptedTurn(
     traceSummary: nextSummary,
     traceSteps: finalizedSteps,
     approvals: finalizedApprovals,
+    questions: finalizedQuestions,
     ...(nextStatus === 'error' ? { errorMessage } : {}),
   };
 }
@@ -430,6 +453,7 @@ interface AppState {
   runningId: string | null;
   runningConvId: string | null;
   pendingApprovalConvId: string | null;
+  pendingQuestionConvId: string | null;
   generatingTitleConvIds: Record<string, boolean>;
   sandboxCapabilities: SandboxCapabilities | null;
   sessionAllowRulesByConv: Record<string, string[]>;
@@ -584,6 +608,12 @@ interface AppState {
     approvalId: string,
     resolution: ApprovalDecision | ApprovalResolution
   ) => void;
+  resolveTurnQuestion: (
+    convId: string,
+    turnId: string,
+    questionId: string,
+    resolution: UserQuestionResolution
+  ) => void;
   toggleTurnTrace: (convId: string, turnId: string) => void;
 
   openArtifact: (artifactId: string) => void;
@@ -664,6 +694,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   runningId: null,
   runningConvId: null,
   pendingApprovalConvId: null,
+  pendingQuestionConvId: null,
   generatingTitleConvIds: {},
   sandboxCapabilities: null,
   sessionAllowRulesByConv: {},
@@ -1756,6 +1787,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           s.pendingApprovalConvId && idSet.has(s.pendingApprovalConvId)
             ? null
             : s.pendingApprovalConvId,
+        pendingQuestionConvId:
+          s.pendingQuestionConvId && idSet.has(s.pendingQuestionConvId)
+            ? null
+            : s.pendingQuestionConvId,
         ...(nextActiveId === null
           ? {
               contextUsage: {
@@ -2762,6 +2797,43 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
+  resolveTurnQuestion: (convId, turnId, questionId, resolution) => {
+    const turn = (get().turnsByConv[convId] ?? []).find((t) => t.id === turnId);
+    const question = (turn?.questions ?? []).find((q) => q.id === questionId);
+    if (question?.runId && window.quietAgent?.resolveQuestion) {
+      void window.quietAgent.resolveQuestion(question.runId, question.id, resolution);
+    }
+    set((s) => {
+      const nextTurns = (s.turnsByConv[convId] ?? []).map((t) =>
+        t.id === turnId
+          ? {
+              ...t,
+              questions: (t.questions ?? []).map((q) =>
+                q.id === questionId
+                  ? {
+                      ...q,
+                      phase: 'resolved' as const,
+                      resolution,
+                    }
+                  : q
+              ),
+            }
+          : t
+      );
+      const stillPending = nextTurns.some((t) =>
+        (t.questions ?? []).some((q) => q.phase === 'pending')
+      );
+      return {
+        turnsByConv: {
+          ...s.turnsByConv,
+          [convId]: nextTurns,
+        },
+        pendingQuestionConvId:
+          s.pendingQuestionConvId === convId && !stillPending ? null : s.pendingQuestionConvId,
+      };
+    });
+  },
+
   toggleTurnTrace: (convId, turnId) =>
     set((s) => ({
       turnsByConv: {
@@ -2903,6 +2975,10 @@ export const useAppStore = create<AppState>((set, get) => ({
             fallbackConvId && s.pendingApprovalConvId === fallbackConvId
               ? null
               : s.pendingApprovalConvId,
+          pendingQuestionConvId:
+            fallbackConvId && s.pendingQuestionConvId === fallbackConvId
+              ? null
+              : s.pendingQuestionConvId,
         }));
         return;
       }
@@ -3107,29 +3183,83 @@ export const useAppStore = create<AppState>((set, get) => ({
           };
         });
         break;
+      case 'question.required':
+        set({ pendingQuestionConvId: convId });
+        patchTurn((t) => {
+          const list = t.questions ? [...t.questions] : [];
+          const existingIdx = list.findIndex((q) => q.callId === ev.question.callId);
+          const entry: QuestionItemState = {
+            id: ev.question.questionId,
+            callId: ev.question.callId,
+            runId: ev.runId,
+            spec: ev.question.spec,
+            phase: 'pending',
+          };
+          if (existingIdx >= 0) list[existingIdx] = entry;
+          else list.push(entry);
+          return {
+            ...t,
+            traceRunning: true,
+            traceOpen: true,
+            traceSummary: ev.question.spec.title
+              ? `等待回答：${ev.question.spec.title}`
+              : '等待您的回答…',
+            questions: list,
+          };
+        });
+        break;
+      case 'question.resolved':
+        patchTurn((t) => ({
+          ...t,
+          questions: (t.questions ?? []).map((q) =>
+            q.id === ev.questionId
+              ? {
+                  ...q,
+                  phase: 'resolved',
+                  resolution: ev.resolution,
+                }
+              : q
+          ),
+        }));
+        set((s) => {
+          const stillPending = (s.turnsByConv[convId] ?? []).some((t) =>
+            (t.questions ?? []).some((q) => q.phase === 'pending')
+          );
+          return {
+            pendingQuestionConvId:
+              s.pendingQuestionConvId === convId && !stillPending ? null : s.pendingQuestionConvId,
+          };
+        });
+        break;
       case 'tool_call.started': {
         const runningHeadline =
-          ev.toolName === 'run_command'
-            ? '正在运行命令…'
-            : ev.toolName === 'read_file'
-              ? '正在读取文件…'
-              : ev.toolName === 'edit_file'
-                ? '正在编辑文件…'
-                : ev.toolName === 'write_file'
-                  ? '正在写入文件…'
-                  : ev.toolName === 'list_dir'
-                    ? '正在查看目录…'
-                    : ev.toolName === 'grep_search'
-                      ? '正在检索工作区…'
-                      : ev.toolName === 'search_web'
-                        ? '正在联网搜索…'
-                        : ev.toolName === 'scrape_web'
-                          ? '正在抓取网页…'
-                          : ev.toolName === 'read_attachment_pages'
-                            ? '正在阅读文档页面…'
-                            : ev.toolName === 'search_attachment_document'
-                              ? '正在检索文档内容…'
-                              : ev.summaryLabel;
+          ev.toolName === 'ask_user_question'
+            ? '等待您的回答…'
+            : ev.toolName === 'render_chart'
+              ? '正在绘制交互图表…'
+              : ev.toolName === 'render_widget'
+                ? '正在生成交互微件…'
+                : ev.toolName === 'run_command'
+                  ? '正在运行命令…'
+                  : ev.toolName === 'read_file'
+                    ? '正在读取文件…'
+                    : ev.toolName === 'edit_file'
+                      ? '正在编辑文件…'
+                      : ev.toolName === 'write_file'
+                        ? '正在写入文件…'
+                        : ev.toolName === 'list_dir'
+                          ? '正在查看目录…'
+                          : ev.toolName === 'grep_search'
+                            ? '正在检索工作区…'
+                            : ev.toolName === 'search_web'
+                              ? '正在联网搜索…'
+                              : ev.toolName === 'scrape_web'
+                                ? '正在抓取网页…'
+                                : ev.toolName === 'read_attachment_pages'
+                                  ? '正在阅读文档页面…'
+                                  : ev.toolName === 'search_attachment_document'
+                                    ? '正在检索文档内容…'
+                                    : ev.summaryLabel;
         patchTurn((t) => ({
           ...t,
           traceRunning: true,
@@ -3214,19 +3344,55 @@ export const useAppStore = create<AppState>((set, get) => ({
           };
         });
         break;
-      case 'artifact.upserted':
+      case 'artifact.upserted': {
+        const shouldAutoOpen =
+          ev.autoOpen ?? (ev.artifact.kind !== 'chart' && ev.artifact.kind !== 'widget');
         set((s) => {
-          const openArtifactIds = s.openArtifactIds.includes(ev.artifact.id)
-            ? s.openArtifactIds
-            : [...s.openArtifactIds, ev.artifact.id];
+          const openArtifactIds = shouldAutoOpen
+            ? s.openArtifactIds.includes(ev.artifact.id)
+              ? s.openArtifactIds
+              : [...s.openArtifactIds, ev.artifact.id]
+            : s.openArtifactIds;
           return {
             artifacts: { ...s.artifacts, [ev.artifact.id]: ev.artifact },
             openArtifactIds,
-            activeArtifactId: ev.artifact.id,
-            artifactPaneOpen: true,
+            ...(shouldAutoOpen
+              ? {
+                  activeArtifactId: ev.artifact.id,
+                  artifactPaneOpen: true,
+                }
+              : {}),
           };
         });
+        if (ev.artifact.kind === 'chart' || ev.artifact.kind === 'widget') {
+          try {
+            const parsed = JSON.parse(ev.artifact.content) as ChartSpec | WidgetSpec;
+            const surfaceKind = ev.artifact.kind;
+            patchTurn((t) => {
+              const hasProse = (t.streamChunks ?? []).join('').trim().length > 0;
+              const existing = t.interactiveSurfaces ?? [];
+              const idx = existing.findIndex((item) => item.id === ev.artifact.id);
+              const nextItem: InteractiveSurfaceState = {
+                id: ev.artifact.id,
+                callId: ev.callId ?? (idx >= 0 ? existing[idx]!.callId : ev.artifact.id),
+                kind: surfaceKind,
+                placement: idx >= 0 ? existing[idx]!.placement : hasProse ? 'after_prose' : 'before_prose',
+                ...(surfaceKind === 'chart'
+                  ? { chartSpec: parsed as ChartSpec }
+                  : { widgetSpec: parsed as WidgetSpec }),
+              };
+              const nextSurfaces =
+                idx >= 0
+                  ? existing.map((item, i) => (i === idx ? nextItem : item))
+                  : [...existing, nextItem];
+              return { ...t, interactiveSurfaces: nextSurfaces };
+            });
+          } catch {
+            // Ignore malformed interactive artifact JSON
+          }
+        }
         break;
+      }
       case 'text.delta':
         patchTurn((t) => {
           const prevText = t.streamChunks && t.streamChunks.length > 0 ? t.streamChunks.join('') : '';
@@ -3320,6 +3486,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           runningConvId: s.runningId === ev.runId ? null : s.runningConvId,
           pendingApprovalConvId:
             s.pendingApprovalConvId === convId ? null : s.pendingApprovalConvId,
+          pendingQuestionConvId:
+            s.pendingQuestionConvId === convId ? null : s.pendingQuestionConvId,
         }));
         break;
       case 'run.cancelled':
@@ -3331,6 +3499,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             s.runningId === ev.runId || s.runningConvId === convId ? null : s.runningConvId,
           pendingApprovalConvId:
             s.pendingApprovalConvId === convId ? null : s.pendingApprovalConvId,
+          pendingQuestionConvId:
+            s.pendingQuestionConvId === convId ? null : s.pendingQuestionConvId,
         }));
         break;
       case 'run.error':
@@ -3342,6 +3512,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             s.runningId === ev.runId || s.runningConvId === convId ? null : s.runningConvId,
           pendingApprovalConvId:
             s.pendingApprovalConvId === convId ? null : s.pendingApprovalConvId,
+          pendingQuestionConvId:
+            s.pendingQuestionConvId === convId ? null : s.pendingQuestionConvId,
         }));
         break;
       default:
@@ -3657,7 +3829,7 @@ async function launchTurnRun(
       credentials: { mode: 'none' },
       systemPrompt: 'You are Quiet Agent.',
       items: [],
-      tools: launchMode === 'task' ? MVP_WORKSPACE_TOOLS : [],
+      tools: launchMode === 'task' ? [...MVP_WORKSPACE_TOOLS, ...INTERACTIVE_TOOLS] : INTERACTIVE_TOOLS,
       thinkingEffort: s.settings.activeThinkingEffort,
       signal: controller.signal,
     })) {

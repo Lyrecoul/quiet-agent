@@ -158,6 +158,17 @@
   --paper-filter-duotone-img: grayscale(100%) contrast(1.04) brightness(1.02);
   --paper-filter-duotone-shadow: #25586e;
   --paper-filter-duotone-highlight: #eef5f8;
+
+  /* Editorial Chart Palette */
+  --chart-1: #25586e;
+  --chart-2: #3b7d64;
+  --chart-3: #b07324;
+  --chart-4: #6a5b8e;
+  --chart-5: #b85d4b;
+  --chart-6: #4f7f8c;
+  --chart-grid: rgba(20, 35, 46, 0.08);
+  --chart-axis: #7a838b;
+  --chart-tooltip-bg: rgba(255, 255, 255, 0.96);
 }
 
 /* ==========================================================================
@@ -212,6 +223,16 @@
   --paper-filter-duotone-img: grayscale(100%) contrast(1.04) brightness(1.02);
   --paper-filter-duotone-shadow: #4f4234;
   --paper-filter-duotone-highlight: #f7f3eb;
+
+  --chart-1: #6c533c;
+  --chart-2: #4a7259;
+  --chart-3: #b27834;
+  --chart-4: #6d617a;
+  --chart-5: #ad5947;
+  --chart-6: #4c6c75;
+  --chart-grid: rgba(60, 48, 32, 0.09);
+  --chart-axis: #857b6e;
+  --chart-tooltip-bg: rgba(253, 252, 249, 0.96);
 }
 
 /* ==========================================================================
@@ -266,6 +287,16 @@
   --paper-filter-duotone-img: grayscale(100%) contrast(1.04) brightness(1.01);
   --paper-filter-duotone-shadow: #6c4a27;
   --paper-filter-duotone-highlight: #f4ecda;
+
+  --chart-1: #7b532b;
+  --chart-2: #467255;
+  --chart-3: #b37d2b;
+  --chart-4: #6a5a7e;
+  --chart-5: #a94f3d;
+  --chart-6: #476c74;
+  --chart-grid: rgba(78, 58, 30, 0.1);
+  --chart-axis: #877861;
+  --chart-tooltip-bg: rgba(249, 245, 234, 0.97);
 }
 
 /* ==========================================================================
@@ -320,6 +351,16 @@
   --paper-filter-duotone-img: grayscale(100%) contrast(1.04) brightness(1.02);
   --paper-filter-duotone-shadow: #2c5b46;
   --paper-filter-duotone-highlight: #edf6f0;
+
+  --chart-1: #2c5b46;
+  --chart-2: #3d6d7c;
+  --chart-3: #ad7b35;
+  --chart-4: #6b5e85;
+  --chart-5: #b05c4c;
+  --chart-6: #5f8156;
+  --chart-grid: rgba(28, 58, 44, 0.09);
+  --chart-axis: #6f8377;
+  --chart-tooltip-bg: rgba(250, 253, 251, 0.96);
 }
 
 /* ==========================================================================
@@ -374,6 +415,16 @@
   --paper-filter-duotone-img: grayscale(100%) contrast(1.05) brightness(1.02);
   --paper-filter-duotone-shadow: #383c44;
   --paper-filter-duotone-highlight: #f5f6f8;
+
+  --chart-1: #2d343b;
+  --chart-2: #3b745d;
+  --chart-3: #a8742a;
+  --chart-4: #625b82;
+  --chart-5: #ae574a;
+  --chart-6: #447285;
+  --chart-grid: rgba(17, 20, 24, 0.08);
+  --chart-axis: #7a8088;
+  --chart-tooltip-bg: rgba(255, 255, 255, 0.96);
 }
 
 /* ==========================================================================
@@ -442,6 +493,16 @@
   --paper-filter-duotone-img: grayscale(100%) contrast(1.08) brightness(0.82);
   --paper-filter-duotone-shadow: #171614;
   --paper-filter-duotone-highlight: #cdc6b6;
+
+  --chart-1: #7eb0c4;
+  --chart-2: #6eb990;
+  --chart-3: #d89f54;
+  --chart-4: #a896d0;
+  --chart-5: #db7c72;
+  --chart-6: #75b4aa;
+  --chart-grid: rgba(255, 250, 240, 0.09);
+  --chart-axis: #97938a;
+  --chart-tooltip-bg: rgba(34, 34, 32, 0.96);
 }
 
 /* ==========================================================================

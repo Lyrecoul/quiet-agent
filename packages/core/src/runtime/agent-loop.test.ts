@@ -12,6 +12,8 @@ import type { RunEvent } from '../protocol/events.js';
 import type { ConversationItem } from '../protocol/items.js';
 import type { ProviderAdapter, ProviderStreamRequest } from '../providers/adapter.js';
 import { PendingApprovalRegistry, pruneOldToolResultImages, runAgentLoop } from './agent-loop.js';
+import { PendingQuestionRegistry } from '../interactive/gate.js';
+import { INTERACTIVE_TOOLS } from '../interactive/tools.js';
 import type { LocalWorkspaceToolExecutor } from '../tools/executor.js';
 import { buildWebSearchTools } from '../search/providers.js';
 import { DEFAULT_BUILTIN_SEARCH_PROVIDERS, DEFAULT_SEARCH_COMMON_OPTIONS } from '../search/types.js';
@@ -1783,5 +1785,185 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
       );
       expect(execCalls).toEqual([{ bypassSandbox: true }]);
     }
+  });
+
+  it('pauses on ask_user_question, resumes when questionGate resolves, and feeds structured answers back to model', async () => {
+    const adapter = new ConfigurableToolAdapter([
+      {
+        callId: 'call_ask_1',
+        toolName: 'ask_user_question',
+        argsJson: JSON.stringify({
+          title: '确认输出风格',
+          questions: [
+            {
+              id: 'tone',
+              question: '偏好哪种风格？',
+              selectionMode: 'single',
+              options: [{ label: '简洁', recommended: true }, { label: '详尽' }],
+            },
+          ],
+        }),
+      },
+    ]);
+    const approvalGate = new PendingApprovalRegistry();
+    const questionGate = new PendingQuestionRegistry();
+    const events: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_ask_1',
+      conversationId: 'c_ask_1',
+      turnId: 't_ask_1',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'review',
+      workspaceRoot: undefined,
+      tools: INTERACTIVE_TOOLS,
+      approvalGate,
+      questionGate,
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+      if (ev.type === 'question.required') {
+        setTimeout(() => {
+          questionGate.resolve(ev.question.questionId, {
+            status: 'submitted',
+            answers: [
+              {
+                questionId: 'tone',
+                question: '偏好哪种风格？',
+                selectedOptions: ['简洁'],
+                customText: '附带要点',
+              },
+            ],
+          });
+        }, 10);
+      }
+    }
+
+    expect(events.some((e) => e.type === 'approval.required')).toBe(false);
+    expect(events.some((e) => e.type === 'question.required')).toBe(true);
+    expect(events.some((e) => e.type === 'question.resolved')).toBe(true);
+    const completed = events.find((e) => e.type === 'tool_call.completed');
+    expect(completed?.type === 'tool_call.completed' && completed.summaryLabel).toContain('已回答 1 个问题');
+
+    const finalText = events
+      .filter((e): e is Extract<RunEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+      .map((e) => e.delta)
+      .join('');
+    expect(finalText).toContain('简洁');
+    expect(finalText).toContain('附带要点');
+    expect(events[events.length - 1]?.type).toBe('run.completed');
+  });
+
+  it('cancels cleanly when aborted while waiting on ask_user_question and persists terminal tool state', async () => {
+    const adapter = new ConfigurableToolAdapter([
+      {
+        callId: 'call_ask_abort',
+        toolName: 'ask_user_question',
+        argsJson: JSON.stringify({
+          questions: [{ id: 'q1', question: '继续吗？', options: ['是', '否'] }],
+        }),
+      },
+    ]);
+    const approvalGate = new PendingApprovalRegistry();
+    const questionGate = new PendingQuestionRegistry();
+    const ac = new AbortController();
+    const persisted = new Map<string, ConversationItem>();
+    const events: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_ask_abort',
+      conversationId: 'c_ask_abort',
+      turnId: 't_ask_abort',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'default',
+      workspaceRoot: undefined,
+      tools: INTERACTIVE_TOOLS,
+      approvalGate,
+      questionGate,
+      signal: ac.signal,
+      onPersistItem: (item) => persisted.set(item.id, item),
+    })) {
+      events.push(ev);
+      if (ev.type === 'question.required') {
+        setTimeout(() => ac.abort(), 10);
+      }
+    }
+
+    expect(events[events.length - 1]?.type).toBe('run.cancelled');
+    const items = Array.from(persisted.values());
+    const toolCall = items.find((i) => i.type === 'tool_call');
+    const toolResult = items.find((i) => i.type === 'tool_result');
+    expect(toolCall?.type === 'tool_call' && toolCall.status).toBe('cancelled');
+    expect(toolResult?.type === 'tool_result' && toolResult.isError).toBe(true);
+  });
+
+  it('executes render_chart and render_widget in Chat Mode under review preset without approval and emits non-autoOpen artifacts', async () => {
+    const adapter = new ConfigurableToolAdapter([
+      {
+        callId: 'call_chart_1',
+        toolName: 'render_chart',
+        argsJson: JSON.stringify({
+          title: 'Q1-Q2 对比',
+          chartType: 'bar',
+          categories: ['Q1', 'Q2'],
+          series: [{ name: '增速', values: [12, 24] }],
+          unit: '%',
+        }),
+      },
+      {
+        callId: 'call_widget_1',
+        toolName: 'render_widget',
+        argsJson: JSON.stringify({
+          title: '复利计算器',
+          html: '<div><input id="r" type="range" min="1" max="10" value="5" /></div>',
+          height: 280,
+        }),
+      },
+    ]);
+    const approvalGate = new PendingApprovalRegistry();
+    const events: RunEvent[] = [];
+
+    for await (const ev of runAgentLoop({
+      runId: 'run_viz_1',
+      conversationId: 'c_viz_1',
+      turnId: 't_viz_1',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'review',
+      workspaceRoot: undefined,
+      tools: INTERACTIVE_TOOLS,
+      approvalGate,
+      signal: new AbortController().signal,
+    })) {
+      events.push(ev);
+    }
+
+    expect(events.some((e) => e.type === 'approval.required')).toBe(false);
+    const upserts = events.filter(
+      (e): e is Extract<RunEvent, { type: 'artifact.upserted' }> => e.type === 'artifact.upserted'
+    );
+    expect(upserts).toHaveLength(2);
+    expect(upserts[0]?.artifact.kind).toBe('chart');
+    expect(upserts[0]?.autoOpen).toBe(false);
+    expect(upserts[1]?.artifact.kind).toBe('widget');
+    expect(upserts[1]?.autoOpen).toBe(false);
+    expect(events[events.length - 1]?.type).toBe('run.completed');
   });
 });

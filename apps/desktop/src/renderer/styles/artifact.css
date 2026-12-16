@@ -56,6 +56,9 @@ body.is-resizing * {
 body.is-resizing .artifact-pane {
   transition: none !important;
 }
+body.is-resizing iframe {
+  pointer-events: none !important;
+}
 
 .artifact-pane {
   width: var(--artifact-open-width, var(--pane-split-width));

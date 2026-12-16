@@ -165,7 +165,7 @@ export interface Conversation {
   updatedAt: string;
 }
 
-export type ArtifactKind = 'markdown' | 'code' | 'diff' | 'mermaid' | 'html';
+export type ArtifactKind = 'markdown' | 'code' | 'diff' | 'mermaid' | 'html' | 'chart' | 'widget';
 
 export interface ArtifactDoc {
   id: string;

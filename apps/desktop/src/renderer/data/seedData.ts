@@ -1,12 +1,20 @@
 import {
   DEFAULT_BUILTIN_PROVIDERS,
+  normalizeAskQuestionSpec,
+  normalizeChartSpec,
+  normalizeWidgetSpec,
+  parseQuestionResolutionFromToolOutput,
   type ApprovalDecision,
+  type AskUserQuestionSpec,
   type AttachmentItem,
+  type ChartSpec,
   type ConversationItem,
   type DecisionModelAssessment,
   type ProviderConfig,
   type SandboxBackend,
   type ToolRiskLevel,
+  type UserQuestionResolution,
+  type WidgetSpec,
   type WorkspaceProject,
 } from '@quiet-agent/core';
 
@@ -75,6 +83,24 @@ export interface ApprovalItemState {
   bypassSandbox?: boolean;
 }
 
+export interface QuestionItemState {
+  id: string;
+  callId: string;
+  runId?: string;
+  spec: AskUserQuestionSpec;
+  phase: 'pending' | 'resolved';
+  resolution?: UserQuestionResolution;
+}
+
+export interface InteractiveSurfaceState {
+  id: string;
+  callId: string;
+  kind: 'chart' | 'widget';
+  placement: 'before_prose' | 'after_prose';
+  chartSpec?: ChartSpec;
+  widgetSpec?: WidgetSpec;
+}
+
 export interface CodeBlockContent {
   title: string;
   language: string;
@@ -114,6 +140,8 @@ export interface ChatTurn {
   traceOpen?: boolean;
   traceSteps?: TraceStepItem[];
   approvals?: ApprovalItemState[];
+  questions?: QuestionItemState[];
+  interactiveSurfaces?: InteractiveSurfaceState[];
   proseParagraphs?: string[];
   proseHeading?: string;
   proseBullets?: { bold: string; body: string }[];
@@ -154,6 +182,9 @@ function formatTargetLabel(toolName: string, args: Record<string, unknown>): str
   if (toolName === 'run_command') return String(args.command ?? '');
   if (toolName === 'search_web') return String(args.query ?? '');
   if (toolName === 'scrape_web') return String(args.url ?? '');
+  if (toolName === 'ask_user_question' || toolName === 'render_chart' || toolName === 'render_widget') {
+    return typeof args.title === 'string' && args.title.trim() ? args.title.trim() : toolName;
+  }
   if (typeof args.path === 'string') return `${toolName} · ${args.path}`;
   return toolName;
 }
@@ -192,6 +223,8 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         timestamp: new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         traceSteps: [],
         approvals: [],
+        questions: [],
+        interactiveSurfaces: [],
         streamChunks: [],
         status: 'completed',
         compactionsBefore: pendingLeadingCompactions.length > 0 ? pendingLeadingCompactions : undefined,
@@ -227,13 +260,19 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
       const targetLabel =
         item.toolName === 'run_command'
           ? fullCommand
-          : typeof parsedArgs.path === 'string'
-            ? parsedArgs.path
-            : typeof parsedArgs.pattern === 'string'
-              ? parsedArgs.pattern
-              : typeof parsedArgs.query === 'string'
-                ? parsedArgs.query
-                : undefined;
+          : item.toolName === 'ask_user_question' ||
+              item.toolName === 'render_chart' ||
+              item.toolName === 'render_widget'
+            ? typeof parsedArgs.title === 'string' && parsedArgs.title.trim()
+              ? parsedArgs.title.trim()
+              : undefined
+            : typeof parsedArgs.path === 'string'
+              ? parsedArgs.path
+              : typeof parsedArgs.pattern === 'string'
+                ? parsedArgs.pattern
+                : typeof parsedArgs.query === 'string'
+                  ? parsedArgs.query
+                  : undefined;
       let stepLabel = item.summaryLabel ?? `调用工具 ${item.toolName}`;
       // Retroactively add ellipsis for legacy saved records truncated without `…`
       if (
@@ -310,6 +349,69 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
 
       current.traceSummary = summarizeTraceSteps(current.traceSteps);
       current.traceOpen = false;
+
+      if (item.toolName === 'ask_user_question') {
+        const qNorm = normalizeAskQuestionSpec(parsedArgs);
+        if (qNorm.ok) {
+          current.questions = [
+            ...(current.questions ?? []),
+            {
+              id: `hist_q_${item.callId}`,
+              callId: item.callId,
+              spec: qNorm.value,
+              phase: item.status === 'awaiting_input' ? 'pending' : 'resolved',
+              resolution:
+                item.status === 'cancelled'
+                  ? { status: 'cancelled', answers: [] }
+                  : undefined,
+            },
+          ];
+        }
+      } else if (
+        (item.toolName === 'render_chart' || item.toolName === 'render_widget') &&
+        item.status === 'completed'
+      ) {
+        const safeCallId = item.callId.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const placement: 'before_prose' | 'after_prose' =
+          (current.streamChunks ?? []).join('').trim().length > 0 ? 'after_prose' : 'before_prose';
+        if (item.toolName === 'render_chart') {
+          const chartNorm = normalizeChartSpec(parsedArgs);
+          if (chartNorm.ok) {
+            const artId = item.artifactId ?? `chart_${safeCallId}`;
+            const existing = current.interactiveSurfaces ?? [];
+            if (!existing.some((s) => s.id === artId)) {
+              current.interactiveSurfaces = [
+                ...existing,
+                {
+                  id: artId,
+                  callId: item.callId,
+                  kind: 'chart',
+                  placement,
+                  chartSpec: chartNorm.value,
+                },
+              ];
+            }
+          }
+        } else {
+          const widgetNorm = normalizeWidgetSpec(parsedArgs);
+          if (widgetNorm.ok) {
+            const artId = item.artifactId ?? `widget_${safeCallId}`;
+            const existing = current.interactiveSurfaces ?? [];
+            if (!existing.some((s) => s.id === artId)) {
+              current.interactiveSurfaces = [
+                ...existing,
+                {
+                  id: artId,
+                  callId: item.callId,
+                  kind: 'widget',
+                  placement,
+                  widgetSpec: widgetNorm.value,
+                },
+              ];
+            }
+          }
+        }
+      }
     } else if (item.type === 'tool_result') {
       // Attach persisted tool output onto the matching trace step so historical rows are expandable
       const steps = current.traceSteps ?? [];
@@ -323,6 +425,23 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
             ? `${item.outputText.slice(0, limit)}\n…（输出已截断）`
             : item.outputText;
         if (item.isError) targetStep.status = 'error';
+      }
+      if (item.toolName === 'ask_user_question' && current.questions) {
+        const parsedRes = parseQuestionResolutionFromToolOutput(item.outputText);
+        current.questions = current.questions.map((q) =>
+          q.callId === item.callId
+            ? {
+                ...q,
+                phase: 'resolved',
+                resolution:
+                  parsedRes ??
+                  q.resolution ?? {
+                    status: item.isError ? 'cancelled' : 'submitted',
+                    answers: [],
+                  },
+              }
+            : q
+        );
       }
     } else if (item.type === 'assistant_message' && item.text) {
       const existing = current.streamChunks ?? [];

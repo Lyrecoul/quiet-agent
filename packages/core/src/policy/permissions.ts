@@ -1,4 +1,5 @@
 import type { ApprovalRule, PermissionPresetId } from '../protocol/models.js';
+import { isInteractiveToolName } from '../interactive/types.js';
 import type { ToolRiskLevel } from '../tools/types.js';
 
 export type PolicyAction = 'allow' | 'ask' | 'deny';
@@ -381,6 +382,18 @@ export function evaluateToolPermission(input: {
       riskFlags,
       matchedRuleId: matchedDeny.id,
       matchedBy: 'persistent_rule',
+    };
+  }
+
+  // 1a. Pure interactive UI tools (ask_user_question, render_chart, render_widget)
+  // never mutate the local filesystem, execute commands, or perform network requests.
+  if (riskLevel === 'interactive' || isInteractiveToolName(toolName)) {
+    return {
+      action: 'allow',
+      riskLevel: 'interactive',
+      reason: '纯界面交互工具自动放行',
+      riskFlags,
+      matchedBy: 'preset',
     };
   }
 

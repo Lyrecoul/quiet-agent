@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BarChart3,
   Check,
   ChevronDown,
   ChevronRight,
@@ -8,11 +9,13 @@ import {
   FileText,
   FolderOpen,
   Globe,
+  HelpCircle,
   MessageSquare,
   Search,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
   X,
@@ -44,9 +47,13 @@ const TOOL_META: Record<string, { label: string; shortVerb: string; icon: typeof
   grep_search: { label: '检索工作区', shortVerb: '检索', icon: Search },
   search_web: { label: '联网搜索', shortVerb: '联网搜索', icon: Globe },
   scrape_web: { label: '抓取网页', shortVerb: '抓取网页', icon: FileText },
+  ask_user_question: { label: '向用户提问', shortVerb: '提问', icon: HelpCircle },
+  render_chart: { label: '生成交互图表', shortVerb: '绘图', icon: BarChart3 },
+  render_widget: { label: '生成交互微件', shortVerb: '微件', icon: SlidersHorizontal },
 };
 
 const RISK_META: Record<ToolRiskLevel, { label: string; tone: 'neutral' | 'warn' | 'danger' }> = {
+  interactive: { label: '界面交互', tone: 'neutral' },
   read: { label: '只读', tone: 'neutral' },
   write: { label: '工作区写入', tone: 'warn' },
   command_safe: { label: '安全命令', tone: 'neutral' },

@@ -8,6 +8,7 @@ import type {
   WorkspaceProject,
 } from './domain.js';
 import type { ApprovalDecision, ApprovalResolution, RunEvent } from './events.js';
+import type { UserQuestionResolution } from '../interactive/types.js';
 import type { CompactionItem, ConversationItem } from './items.js';
 import type {
   AgentMode,
@@ -293,6 +294,11 @@ export interface QuietAgentBridge {
     runId: string,
     approvalId: string,
     resolution: ApprovalDecision | ApprovalResolution
+  ): Promise<void>;
+  resolveQuestion?(
+    runId: string,
+    questionId: string,
+    resolution: UserQuestionResolution
   ): Promise<void>;
   onRunEvent(listener: (event: RunEvent) => void): () => void;
 }

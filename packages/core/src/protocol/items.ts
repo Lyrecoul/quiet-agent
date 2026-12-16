@@ -58,6 +58,7 @@ export interface ReasoningItem extends BaseConversationItem {
 export type ToolExecutionStatus =
   | 'streaming_args'
   | 'awaiting_approval'
+  | 'awaiting_input'
   | 'running'
   | 'completed'
   | 'rejected'

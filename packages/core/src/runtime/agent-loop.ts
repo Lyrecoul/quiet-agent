@@ -45,6 +45,11 @@ import {
 } from '../providers/adapter.js';
 import { detectSandboxCapabilities } from '../sandbox/sandbox.js';
 import {
+  formatQuestionResolutionForModel,
+  normalizeAskQuestionSpec,
+} from '../interactive/normalize.js';
+import type { UserQuestionGate, UserQuestionResolution } from '../interactive/types.js';
+import {
   LocalWorkspaceToolExecutor,
   type DocumentExecutionContext,
   type McpExecutionContext,
@@ -127,6 +132,7 @@ export interface AgentLoopParams {
   tools?: LocalToolDefinition[];
   executor?: LocalWorkspaceToolExecutor;
   approvalGate: ApprovalGate;
+  questionGate?: UserQuestionGate;
   sessionAllowedTools?: Set<string>;
   persistentRules?: ApprovalRule[];
   sandboxPolicy?: SandboxPolicyConfig;
@@ -168,6 +174,18 @@ function formatApprovalTarget(toolName: string, args: Record<string, unknown>): 
   }
   if (toolName === 'search_attachment_document') {
     return `search_attachment_document · ${String(args.query ?? '')}`;
+  }
+  if (toolName === 'ask_user_question') {
+    const title = typeof args.title === 'string' && args.title.trim() ? ` · ${args.title.trim()}` : '';
+    return `ask_user_question${title}`;
+  }
+  if (toolName === 'render_chart') {
+    const title = typeof args.title === 'string' && args.title.trim() ? ` · ${args.title.trim()}` : '';
+    return `render_chart${title}`;
+  }
+  if (toolName === 'render_widget') {
+    const title = typeof args.title === 'string' && args.title.trim() ? ` · ${args.title.trim()}` : '';
+    return `render_widget${title}`;
   }
   if (typeof args.path === 'string') return `${toolName} · ${args.path}`;
   return `${toolName}(${JSON.stringify(args).slice(0, 80)})`;
@@ -301,6 +319,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     skills,
     mcp,
     approvalGate,
+    questionGate,
     sandboxPolicy,
     decisionModelConfig,
     decisionModelTarget,
@@ -1191,6 +1210,150 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         }
       }
 
+      if (tc.toolName === 'ask_user_question') {
+        const norm = normalizeAskQuestionSpec(parsedArgs);
+        if (!norm.ok || !questionGate) {
+          const errMessage = !norm.ok
+            ? norm.error
+            : '当前运行环境未挂载用户提问通道（questionGate），无法向用户提问。';
+          const failLabel = !norm.ok ? '提问参数无效' : '提问服务不可用';
+          persist({
+            ...tc,
+            status: 'failed',
+            summaryLabel: failLabel,
+            riskLevel: effectiveRiskLevel,
+            approvalAudit,
+          });
+          yield {
+            type: 'tool_call.failed',
+            runId,
+            itemId: tc.id,
+            callId: tc.callId,
+            errorMessage: errMessage,
+            summaryLabel: failLabel,
+          };
+          const errResult: ToolResultItem = {
+            id: `${stepTurnId}_res_${tc.callId}`,
+            conversationId,
+            turnId: stepTurnId,
+            createdAt: new Date().toISOString(),
+            type: 'tool_result',
+            callId: tc.callId,
+            toolName: tc.toolName,
+            outputText: errMessage,
+            isError: true,
+          };
+          persist(errResult);
+          continue;
+        }
+
+        const spec = norm.value;
+        const questionId = `q_${runId}_${tc.callId}`;
+        const startedAt = Date.now();
+        startedAtByCallId.set(tc.callId, startedAt);
+        const waitingLabel = spec.title
+          ? `等待回答 · ${spec.title}`
+          : `等待用户回答（${spec.questions.length} 题）`;
+        persist({
+          ...tc,
+          status: 'awaiting_input',
+          summaryLabel: waitingLabel,
+          riskLevel: effectiveRiskLevel,
+          approvalAudit,
+        });
+        yield {
+          type: 'tool_call.started',
+          runId,
+          itemId: tc.id,
+          callId: tc.callId,
+          toolName: tc.toolName,
+          summaryLabel: waitingLabel,
+        };
+        yield {
+          type: 'question.required',
+          runId,
+          question: {
+            questionId,
+            runId,
+            callId: tc.callId,
+            spec,
+          },
+        };
+
+        let resolution: UserQuestionResolution;
+        try {
+          resolution = await questionGate.waitForAnswer(questionId, signal);
+        } catch (err) {
+          if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+              yield fev;
+            }
+            yield { type: 'run.cancelled', runId, conversationId };
+            return;
+          }
+          throw err;
+        }
+
+        if (signal.aborted) {
+          for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
+            yield fev;
+          }
+          yield { type: 'run.cancelled', runId, conversationId };
+          return;
+        }
+
+        startedAtByCallId.delete(tc.callId);
+        const durationMs = Date.now() - startedAt;
+        yield {
+          type: 'question.resolved',
+          runId,
+          questionId,
+          resolution,
+        };
+
+        const outputText = formatQuestionResolutionForModel(spec, resolution);
+        const answeredCount = resolution.answers.filter(
+          (a) => a.selectedOptions.length > 0 || Boolean(a.customText?.trim())
+        ).length;
+        const doneLabel =
+          resolution.status === 'skipped'
+            ? '已跳过提问'
+            : answeredCount > 0
+              ? `已回答 ${answeredCount} 个问题`
+              : '已提交回答';
+
+        persist({
+          ...tc,
+          status: 'completed',
+          durationMs,
+          summaryLabel: doneLabel,
+          riskLevel: effectiveRiskLevel,
+          approvalAudit,
+        });
+        yield {
+          type: 'tool_call.completed',
+          runId,
+          itemId: tc.id,
+          callId: tc.callId,
+          durationMs,
+          outputPreview: outputText,
+          summaryLabel: doneLabel,
+        };
+        const questionResultItem: ToolResultItem = {
+          id: `${stepTurnId}_res_${tc.callId}`,
+          conversationId,
+          turnId: stepTurnId,
+          createdAt: new Date().toISOString(),
+          type: 'tool_result',
+          callId: tc.callId,
+          toolName: tc.toolName,
+          outputText,
+          isError: false,
+        };
+        persist(questionResultItem);
+        continue;
+      }
+
       const willRunSandboxed = Boolean(sandboxPlanned && !bypassSandbox);
       const startedAt = Date.now();
       startedAtByCallId.set(tc.callId, startedAt);
@@ -1225,6 +1388,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         const execPromise = executor.execute(tc.toolName, parsedArgs, {
           workspaceRoot,
           conversationId,
+          callId: tc.callId,
           signal,
           sandboxPolicy,
           sandboxCapabilities: sandboxCaps,
@@ -1281,7 +1445,13 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       const durationMs = Date.now() - startedAt;
 
       if (res.artifact) {
-        yield { type: 'artifact.upserted', runId, artifact: res.artifact };
+        yield {
+          type: 'artifact.upserted',
+          runId,
+          artifact: res.artifact,
+          callId: tc.callId,
+          autoOpen: res.artifact.kind !== 'chart' && res.artifact.kind !== 'widget',
+        };
       }
 
       if (res.isError) {
