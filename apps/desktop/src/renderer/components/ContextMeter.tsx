@@ -197,7 +197,7 @@ export function ContextHoverCard({
           }
           onClick={(e) => void handleCompact(e)}
         >
-          <span className="ctx-btn-inner">
+          <span key={btnState} className="ctx-btn-inner">
             <span className="ctx-btn-icon" aria-hidden="true">
               {btnState === 'idle' && (
                 <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">

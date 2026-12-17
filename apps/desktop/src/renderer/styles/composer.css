@@ -202,7 +202,51 @@
 .composer-textarea.has-office-caret {
   caret-color: transparent;
 }
-.composer-textarea::placeholder { color: var(--text-muted); }
+.composer-textarea::placeholder {
+  color: var(--text-muted);
+  transition: opacity 180ms var(--ease-out);
+}
+.composer-textarea.is-clearing-text::placeholder {
+  opacity: 0;
+  transition: none;
+}
+
+/* Ephemeral Upward Text-Clear Ghost on Message Submit */
+.composer-exit-ghost-clip {
+  position: absolute;
+  top: -10px;
+  left: 0;
+  right: 0;
+  padding-top: 10px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 2;
+  mask-image: linear-gradient(to bottom, transparent 0%, black 10px, black 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 10px, black 100%);
+}
+.composer-exit-ghost-text {
+  font-family: inherit;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  will-change: transform, opacity, filter;
+  animation: composerTextClearUp 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+@keyframes composerTextClearUp {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    filter: blur(0px);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -16px, 0);
+    filter: blur(1.5px);
+  }
+}
 
 /* MS Office-style Smooth Gliding & Breathing Stubby Caret */
 .office-caret-clip {
@@ -256,6 +300,8 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .office-caret { transition: opacity 120ms linear; }
+  .composer-exit-ghost-clip { display: none; }
+  .composer-textarea::placeholder { transition: none; }
 }
 
 .composer-toolbar {
@@ -412,14 +458,22 @@
 .env-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   flex-shrink: 0;
 }
-.env-sep {
-  width: 1px;
-  height: 11px;
-  background: var(--border-default);
-  flex-shrink: 0;
+.env-close-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.env-close-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
 }
 
 /* Circular Context Usage Meter + Hover Status Card */
@@ -427,10 +481,10 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
-  padding: 0 7px 0 5px;
-  border-radius: var(--radius-pill);
-  color: var(--text-secondary);
+  height: 28px;
+  padding: 0 7px 0 6px;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
@@ -439,7 +493,7 @@
 }
 .ctx-meter-trigger:hover,
 .ctx-meter-trigger.open {
-  background: var(--bg-surface-hover);
+  background: var(--bg-surface);
   color: var(--text-primary);
 }
 .ctx-ring-svg {
@@ -468,8 +522,8 @@
 /* Context Hover Status Popover (mounted on #composerIsland so env-bar overflow never clips it) */
 .ctx-hover-card {
   position: absolute;
-  right: 12px;
-  bottom: 42px;
+  right: 44px;
+  bottom: 48px;
   width: 268px;
   padding: 12px 13px;
   border-radius: var(--radius-md);
@@ -483,6 +537,9 @@
     opacity 180ms var(--ease-out),
     transform 220ms var(--ease-decel),
     visibility 180ms linear;
+}
+.composer-island.has-env-bar .ctx-hover-card {
+  bottom: 84px;
 }
 .ctx-hover-card.open {
   opacity: 1;
@@ -656,15 +713,20 @@
   background: color-mix(in srgb, var(--status-danger) 16%, transparent);
   color: var(--status-danger);
 }
-.ctx-spinner-svg {
+.ctx-spinner-svg,
+.ctx-ico-spin {
+  transform-origin: center;
   animation: ctxSpin 780ms linear infinite;
 }
-.ctx-check-path {
+.ctx-check-path,
+.ctx-ico-check polyline,
+.ctx-ico-check path {
   stroke-dasharray: 24;
   stroke-dashoffset: 24;
   animation: ctxDrawCheck 260ms var(--ease-decel) 40ms forwards;
 }
-.ctx-hover-card.is-compacting .ctx-bar-seg.hist {
+.ctx-hover-card.is-compacting .ctx-bar-seg.hist,
+.ctx-hover-card.compacting .ctx-bar-seg.hist {
   animation: ctxBarPulse 900ms ease-in-out infinite;
 }
 @keyframes ctxSpin {
@@ -699,29 +761,23 @@
   .composer-toolbar-right {
     gap: 3px;
   }
-  .composer-toolbar .mst-effort-ctx {
-    display: none;
-  }
   .composer-toolbar .mst-main,
   .composer-toolbar .mst-effort {
     padding: 0 6px;
   }
   .composer-toolbar .search-anchor-wrap {
-    margin-left: 1px;
-    gap: 5px;
+    margin-left: 0;
+    gap: 4px;
   }
   .composer-toolbar .search-split-main {
-    padding: 0 6px 0 7px;
-    max-width: 96px;
+    padding: 0 5px 0 6px;
+    max-width: 92px;
   }
   .composer-toolbar .search-split-caret {
-    padding: 0 6px 0 5px;
-  }
-  .composer-toolbar .composer-mode-pill {
-    padding: 0 7px;
+    padding: 0 5px 0 4px;
   }
   .composer-toolbar .perm-trigger-pill {
-    padding: 0 7px;
+    padding: 0 6px;
   }
 }
 
@@ -730,19 +786,7 @@
     display: none;
   }
   .composer-toolbar .search-split-main {
-    padding: 0 7px;
-  }
-  .composer-toolbar .composer-mode-label {
-    display: none;
-  }
-  .composer-toolbar .composer-mode-pill {
-    width: 28px;
-    padding: 0;
-    justify-content: center;
-  }
-  .composer-env-bar .env-hide-btn,
-  .composer-env-bar .env-sep {
-    display: none;
+    padding: 0 6px;
   }
 }
 
@@ -753,13 +797,6 @@
   .composer-toolbar .perm-trigger-pill {
     padding: 0 6px;
     gap: 3px;
-  }
-  .composer-toolbar .composer-toolbar-sep {
-    display: none;
-  }
-  .composer-toolbar .search-anchor-wrap {
-    margin-left: 0;
-    gap: 0;
   }
 }
 

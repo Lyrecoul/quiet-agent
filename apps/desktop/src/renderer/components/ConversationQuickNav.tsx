@@ -1,5 +1,15 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
 import type { ChatTurn } from '../data/seedData';
+import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 
 interface ConversationQuickNavProps {
   turns: readonly ChatTurn[];
@@ -22,9 +32,16 @@ function deriveTurnNavLabel(turn: ChatTurn, index: number): string {
   return `第 ${index + 1} 轮`;
 }
 
+function formatNavIndex(num: number, total: number): string {
+  const pad = total >= 100 ? 3 : 2;
+  return String(num).padStart(pad, '0');
+}
+
 /**
  * Right-edge quick navigation rail inspired by Paper-Editorial minimaps:
- * rests as quiet horizontal tick marks and expands on hover/focus into a floating glass navigator.
+ * - Collapsed rail auto-samples ticks when conversations grow long so it never overflows.
+ * - Expanded floating navigator uses translucent frosted glass, hidden scrollbar with edge fade,
+ *   a gentle hemispherical arc curve, tabular indices, and jump-lock to prevent mid-scroll bounce.
  */
 export const ConversationQuickNav = memo(function ConversationQuickNav({
   turns,
@@ -33,40 +50,145 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
 }: ConversationQuickNavProps) {
   const [expanded, setExpanded] = useState(false);
   const [narrowStage, setNarrowStage] = useState(false);
+  const [maxRailTicks, setMaxRailTicks] = useState(14);
+  const [fadeTop, setFadeTop] = useState(false);
+  const [fadeBottom, setFadeBottom] = useState(false);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(
     turns.length > 0 ? turns[turns.length - 1]!.id : null
   );
+
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const jumpLockRef = useRef<{ targetId: string; expiresAt: number } | null>(null);
+  const curveRafRef = useRef(0);
+  const prevExpandedRef = useRef(false);
+
+  useSmoothWheelScroll(listRef, { rebindKey: `${expanded}:${turns.length}` });
 
   const navItems = useMemo(
     () =>
       turns.map((turn, idx) => ({
         id: turn.id,
+        index: idx + 1,
         label: deriveTurnNavLabel(turn, idx),
         streaming: turn.status === 'streaming',
       })),
     [turns]
   );
 
-  // Hide automatically when split pane leaves insufficient horizontal breathing room
+  const activeIndex = useMemo(() => {
+    if (!activeTurnId) return Math.max(0, navItems.length - 1);
+    const idx = navItems.findIndex((it) => it.id === activeTurnId);
+    return idx >= 0 ? idx : Math.max(0, navItems.length - 1);
+  }, [navItems, activeTurnId]);
+
+  // Sample collapsed rail ticks evenly when turns exceed viewport budget so ticks never overflow
+  const railTicks = useMemo(() => {
+    const n = navItems.length;
+    if (n <= maxRailTicks) {
+      return navItems.map((it, idx) => ({
+        turnId: it.id,
+        label: `${formatNavIndex(it.index, n)} · ${it.label}`,
+        streaming: it.streaming,
+        rangeStart: idx,
+        rangeEnd: idx,
+      }));
+    }
+    const ticks: Array<{
+      turnId: string;
+      label: string;
+      streaming: boolean;
+      rangeStart: number;
+      rangeEnd: number;
+    }> = [];
+    for (let i = 0; i < maxRailTicks; i++) {
+      const rangeStart = Math.floor((i * n) / maxRailTicks);
+      const nextStart = Math.floor(((i + 1) * n) / maxRailTicks);
+      const rangeEnd = Math.max(rangeStart, nextStart - 1);
+      const repIdx =
+        i === maxRailTicks - 1
+          ? n - 1
+          : i === 0
+            ? 0
+            : Math.min(n - 1, Math.floor((rangeStart + rangeEnd) / 2));
+      const rep = navItems[repIdx]!;
+      const anyStreaming = navItems.slice(rangeStart, rangeEnd + 1).some((x) => x.streaming);
+      ticks.push({
+        turnId: rep.id,
+        label: `${formatNavIndex(rep.index, n)} · ${rep.label}`,
+        streaming: anyStreaming,
+        rangeStart,
+        rangeEnd,
+      });
+    }
+    return ticks;
+  }, [navItems, maxRailTicks]);
+
+  // Monitor stage dimensions for narrow hide and collapsed rail capacity
   useEffect(() => {
     const sc = scrollContainerRef.current;
     if (!sc) return;
-    const syncWidth = () => {
+    const syncSize = () => {
       setNarrowStage(sc.clientWidth < 560);
+      const budget = Math.max(8, Math.min(16, Math.floor((sc.clientHeight - 240) / 14)));
+      setMaxRailTicks(budget);
     };
-    syncWidth();
+    syncSize();
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(syncWidth);
+    const ro = new ResizeObserver(syncSize);
     ro.observe(sc);
     return () => ro.disconnect();
   }, [scrollContainerRef]);
 
-  // Track which turn currently anchors the reading viewport
+  // Apply gentle hemispherical arc & top/bottom fade without React re-renders during scroll
+  const applyHemisphereCurve = useCallback(() => {
+    const list = listRef.current;
+    if (!list) return;
+
+    const maxScroll = Math.max(0, list.scrollHeight - list.clientHeight);
+    setFadeTop(list.scrollTop > 4);
+    setFadeBottom(maxScroll - list.scrollTop > 4);
+
+    const listRect = list.getBoundingClientRect();
+    if (listRect.height <= 0) return;
+    const centerY = listRect.top + listRect.height / 2;
+    const halfH = Math.max(1, listRect.height / 2);
+
+    const buttons = list.querySelectorAll<HTMLButtonElement>('.quick-nav-item');
+    for (const btn of buttons) {
+      const rect = btn.getBoundingClientRect();
+      const itemCenterY = rect.top + rect.height / 2;
+      const d = Math.max(-1, Math.min(1, (itemCenterY - centerY) / halfH));
+      const absD = Math.abs(d);
+      // Gentle inward right-aligned curve (max ~12px) and mild depth scale — no text-blurring rotateX
+      const shiftX = Math.pow(absD, 1.85) * 12;
+      const scale = 1 - absD * 0.055;
+      const opacity = 1 - Math.pow(absD, 2) * 0.34;
+      btn.style.transform = `translate3d(${shiftX.toFixed(1)}px, 0, 0) scale(${scale.toFixed(3)})`;
+      btn.style.opacity = opacity.toFixed(3);
+    }
+  }, []);
+
+  const scheduleCurveUpdate = useCallback(() => {
+    if (curveRafRef.current) return;
+    curveRafRef.current = requestAnimationFrame(() => {
+      curveRafRef.current = 0;
+      applyHemisphereCurve();
+    });
+  }, [applyHemisphereCurve]);
+
+  // Track which turn currently anchors the reading viewport (respecting jump-lock)
   const syncActiveTurn = useCallback(() => {
     const sc = scrollContainerRef.current;
     if (!sc || turns.length === 0) return;
+
+    const lock = jumpLockRef.current;
+    if (lock) {
+      if (performance.now() < lock.expiresAt) {
+        return;
+      }
+      jumpLockRef.current = null;
+    }
 
     const distanceFromBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
     if (distanceFromBottom <= 32) {
@@ -106,28 +228,80 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
         syncActiveTurn();
       });
     };
+    const onScrollEnd = () => {
+      jumpLockRef.current = null;
+      syncActiveTurn();
+    };
+    const onUserInteract = () => {
+      jumpLockRef.current = null;
+    };
+
     syncActiveTurn();
     sc.addEventListener('scroll', schedule, { passive: true });
+    sc.addEventListener('scrollend', onScrollEnd, { passive: true });
+    sc.addEventListener('wheel', onUserInteract, { passive: true });
+    sc.addEventListener('pointerdown', onUserInteract, { passive: true });
+    sc.addEventListener('touchstart', onUserInteract, { passive: true });
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
       sc.removeEventListener('scroll', schedule);
+      sc.removeEventListener('scrollend', onScrollEnd);
+      sc.removeEventListener('wheel', onUserInteract);
+      sc.removeEventListener('pointerdown', onUserInteract);
+      sc.removeEventListener('touchstart', onUserInteract);
     };
   }, [scrollContainerRef, syncActiveTurn, turns.length]);
 
   useEffect(() => {
     return () => {
       if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
+      if (curveRafRef.current) cancelAnimationFrame(curveRafRef.current);
     };
   }, []);
 
-  // Keep active row scrolled into view when expanding the floating list on very long conversations
+  // Only center the active row ONCE when transitioning from collapsed -> expanded.
+  // Never fight user scroll inside the popover while it remains open!
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const justOpened = expanded && !prevExpandedRef.current;
+    prevExpandedRef.current = expanded;
+
+    if (!expanded || !list) return;
+    if (justOpened && activeTurnId) {
+      const activeBtn = list.querySelector<HTMLElement>(
+        `[data-nav-turn-id="${CSS.escape(activeTurnId)}"]`
+      );
+      if (activeBtn) {
+        const targetScrollTop =
+          activeBtn.offsetTop - list.clientHeight / 2 + activeBtn.offsetHeight / 2;
+        list.scrollTop = Math.max(0, Math.min(list.scrollHeight - list.clientHeight, targetScrollTop));
+      }
+    }
+    applyHemisphereCurve();
+  }, [expanded, activeTurnId, turns.length, applyHemisphereCurve]);
+
   useEffect(() => {
-    if (!expanded || !activeTurnId || !listRef.current) return;
-    const activeBtn = listRef.current.querySelector<HTMLElement>(
-      `[data-nav-turn-id="${CSS.escape(activeTurnId)}"]`
-    );
-    activeBtn?.scrollIntoView({ block: 'nearest' });
-  }, [expanded, activeTurnId]);
+    const list = listRef.current;
+    if (!expanded || !list) return;
+    const onListScroll = () => scheduleCurveUpdate();
+    list.addEventListener('scroll', onListScroll, { passive: true });
+    const ro = new ResizeObserver(scheduleCurveUpdate);
+    ro.observe(list);
+    return () => {
+      list.removeEventListener('scroll', onListScroll);
+      ro.disconnect();
+    };
+  }, [expanded, scheduleCurveUpdate]);
+
+  const handleSelectNavTurn = (turnId: string) => {
+    // Lock viewport active-turn tracking while smooth-scrolling across intermediate turns
+    jumpLockRef.current = {
+      targetId: turnId,
+      expiresAt: performance.now() + 950,
+    };
+    setActiveTurnId(turnId);
+    onSelectTurn(turnId);
+  };
 
   if (turns.length < 2 || narrowStage) {
     return null;
@@ -146,7 +320,7 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
     leaveTimerRef.current = setTimeout(() => {
       leaveTimerRef.current = null;
       setExpanded(false);
-    }, 140);
+    }, 150);
   };
 
   return (
@@ -162,19 +336,19 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
         }
       }}
     >
-      {/* Collapsed right-edge minimalist tick rail */}
+      {/* Collapsed right-edge minimalist tick rail (auto-sampled for long chats) */}
       <div className="quick-nav-rail" aria-hidden={expanded}>
-        {navItems.map((item) => {
-          const isActive = item.id === activeTurnId;
+        {railTicks.map((tick) => {
+          const isActive = activeIndex >= tick.rangeStart && activeIndex <= tick.rangeEnd;
           return (
             <button
-              key={item.id}
+              key={`${tick.rangeStart}-${tick.turnId}`}
               type="button"
               tabIndex={expanded ? -1 : 0}
-              className={`quick-nav-rail-btn${isActive ? ' active' : ''}${item.streaming ? ' streaming' : ''}`}
-              title={item.label}
-              aria-label={`跳转到：${item.label}`}
-              onClick={() => onSelectTurn(item.id)}
+              className={`quick-nav-rail-btn${isActive ? ' active' : ''}${tick.streaming ? ' streaming' : ''}`}
+              title={tick.label}
+              aria-label={`跳转到：${tick.label}`}
+              onClick={() => handleSelectNavTurn(tick.turnId)}
             >
               <span className="quick-nav-tick" />
             </button>
@@ -182,9 +356,19 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
         })}
       </div>
 
-      {/* Expanded floating glass navigator */}
+      {/* Expanded translucent frosted-glass hemispherical navigator */}
       <div className="quick-nav-popover" aria-hidden={!expanded}>
-        <div className="quick-nav-list" ref={listRef}>
+        <div className="quick-nav-pop-head">
+          <span>对话导航</span>
+          <span className="quick-nav-pop-count mono">
+            {activeIndex + 1} / {navItems.length}
+          </span>
+        </div>
+
+        <div
+          className={`quick-nav-list${fadeTop && fadeBottom ? ' fade-both' : fadeTop ? ' fade-top' : fadeBottom ? ' fade-bottom' : ''}`}
+          ref={listRef}
+        >
           {navItems.map((item) => {
             const isActive = item.id === activeTurnId;
             return (
@@ -194,11 +378,12 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
                 data-nav-turn-id={item.id}
                 tabIndex={expanded ? 0 : -1}
                 className={`quick-nav-item${isActive ? ' active' : ''}${item.streaming ? ' streaming' : ''}`}
-                title={item.label}
-                onClick={() => onSelectTurn(item.id)}
+                title={`${formatNavIndex(item.index, navItems.length)} · ${item.label}`}
+                onClick={() => handleSelectNavTurn(item.id)}
               >
                 {item.streaming && <span className="quick-nav-live-dot" aria-hidden="true" />}
                 <span className="quick-nav-label truncate">{item.label}</span>
+                <span className="quick-nav-idx mono">{formatNavIndex(item.index, navItems.length)}</span>
                 <span className="quick-nav-tick" aria-hidden="true" />
               </button>
             );

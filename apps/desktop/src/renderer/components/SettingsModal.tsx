@@ -208,6 +208,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
   const setReadingMeasure = useAppStore((s) => s.setReadingMeasure);
   const setStickyPromptMode = useAppStore((s) => s.setStickyPromptMode);
   const setAutoPanguSpacing = useAppStore((s) => s.setAutoPanguSpacing);
+  const setAutoOpenArtifactPane = useAppStore((s) => s.setAutoOpenArtifactPane);
   const updateCanvasBackground = useAppStore((s) => s.updateCanvasBackground);
   const pickCanvasBackgroundImage = useAppStore((s) => s.pickCanvasBackgroundImage);
   const uploadCanvasBackgroundFile = useAppStore((s) => s.uploadCanvasBackgroundFile);
@@ -1053,6 +1054,23 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                     aria-label="开启中英文自动加空格"
                     className={`quiet-switch${(settings.autoPanguSpacing ?? true) ? ' on' : ''}`}
                     onClick={() => setAutoPanguSpacing(!(settings.autoPanguSpacing ?? true))}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">有新产物时自动展开右侧预览</div>
+                    <div className="setting-row-desc">
+                      关闭后，Agent 创建或修改文件时不主动弹出右侧分屏，可通过点击文件链接或产出概览随时查看
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.autoOpenArtifactPane ?? false}
+                    aria-label="开启有新产物时自动展开右侧预览"
+                    className={`quiet-switch${(settings.autoOpenArtifactPane ?? false) ? ' on' : ''}`}
+                    onClick={() => setAutoOpenArtifactPane(!(settings.autoOpenArtifactPane ?? false))}
                   />
                 </div>
               </>

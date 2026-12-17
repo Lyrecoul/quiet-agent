@@ -1090,6 +1090,7 @@
 /* Custom Paper Switch (Zero Native Checkbox) */
 .quiet-switch {
   position: relative;
+  display: inline-block;
   width: 34px;
   height: 20px;
   border-radius: var(--radius-pill);
@@ -1117,6 +1118,19 @@
 .quiet-switch.on::after {
   transform: translateX(14px);
   background: var(--accent-fg);
+}
+.quiet-switch.compact {
+  width: 28px;
+  height: 16px;
+}
+.quiet-switch.compact::after {
+  top: 1px;
+  left: 1px;
+  width: 12px;
+  height: 12px;
+}
+.quiet-switch.compact.on::after {
+  transform: translateX(12px);
 }
 
 /* Master-Detail Provider & Model Manager (Quiet Paper Edition) */

@@ -1,9 +1,11 @@
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { BarChart3, Columns2, Download, Table2 } from 'lucide-react';
 import type { ChartScatterPoint, ChartSpec, ChartType } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { CopyIconMorph } from './CopyIconMorph';
+import { GlisseSegmented } from './GlisseSegmented';
 
 const CHART_COLORS = [
   'var(--chart-1)',
@@ -1194,22 +1196,34 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
         </div>
 
         <div className="interactive-actions">
-          {isCartesian && !showTable && (
-            <div className="interactive-type-switch" role="group" aria-label="切换图表类型">
-              {(['line', 'area', 'bar'] as const).map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  className={`interactive-type-btn${activeType === t ? ' active' : ''}`}
-                  onClick={() => setActiveType(t)}
-                >
-                  {t === 'line' ? '折线' : t === 'area' ? '面积' : '柱状'}
-                </button>
-              ))}
-            </div>
-          )}
+          <AnimatePresence initial={false}>
+            {isCartesian && !showTable && (
+              <motion.div
+                key="type-switch"
+                layout
+                initial={{ opacity: 0, scale: 0.94, width: 0 }}
+                animate={{ opacity: 1, scale: 1, width: 'auto' }}
+                exit={{ opacity: 0, scale: 0.94, width: 0 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                className="interactive-collapsible-tool"
+              >
+                <div className="interactive-type-seg" role="group" aria-label="切换图表类型">
+                  <GlisseSegmented<'line' | 'area' | 'bar'>
+                    value={activeType as 'line' | 'area' | 'bar'}
+                    onChange={(t) => setActiveType(t)}
+                    options={[
+                      { value: 'line', label: '折线' },
+                      { value: 'area', label: '面积' },
+                      { value: 'bar', label: '柱状' },
+                    ]}
+                  />
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
-          <button
+          <motion.button
+            layout
             type="button"
             className={`interactive-tool-btn${showTable ? ' active' : ''}`}
             title={showTable ? '返回图表' : '查看数据表'}
@@ -1217,32 +1231,42 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
           >
             <Table2 size={12} strokeWidth={1.6} />
             <span>{showTable ? '图表' : '数据表'}</span>
-          </button>
+          </motion.button>
 
-          <button
+          <motion.button
+            layout
             type="button"
-            className="interactive-tool-btn"
+            className={`interactive-tool-btn${copiedCsv ? ' is-copied' : ''}`}
             title={copiedCsv ? '已复制 CSV' : '复制 CSV 数据'}
             onClick={() => void handleCopyCsv()}
           >
             <CopyIconMorph copied={copiedCsv} size={12} />
             <span>{copiedCsv ? '已复制' : 'CSV'}</span>
-          </button>
+          </motion.button>
 
-          {!showTable && (
-            <button
-              type="button"
-              className="interactive-tool-btn"
-              title="导出 SVG"
-              onClick={handleExportSvg}
-            >
-              <Download size={12} strokeWidth={1.6} />
-              <span>SVG</span>
-            </button>
-          )}
+          <AnimatePresence initial={false}>
+            {!showTable && (
+              <motion.button
+                key="export-svg"
+                layout
+                initial={{ opacity: 0, scale: 0.92, width: 0 }}
+                animate={{ opacity: 1, scale: 1, width: 'auto' }}
+                exit={{ opacity: 0, scale: 0.92, width: 0 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                type="button"
+                className="interactive-tool-btn interactive-collapsible-btn"
+                title="导出 SVG"
+                onClick={handleExportSvg}
+              >
+                <Download size={12} strokeWidth={1.6} />
+                <span>SVG</span>
+              </motion.button>
+            )}
+          </AnimatePresence>
 
           {!inSplitPane && artifactId && (
-            <button
+            <motion.button
+              layout
               type="button"
               className="interactive-tool-btn"
               title="在右侧分屏中展开"
@@ -1250,14 +1274,22 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
             >
               <Columns2 size={12} strokeWidth={1.6} />
               <span>分屏</span>
-            </button>
+            </motion.button>
           )}
         </div>
       </div>
 
       <div className="interactive-stage">
-        {showTable ? (
-          <div className="chart-table-wrap">
+        <AnimatePresence mode="wait" initial={false}>
+          {showTable ? (
+            <motion.div
+              key="table-view"
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="chart-table-wrap"
+            >
             <table className="editorial-table">
               <thead>
                 {activeType === 'scatter' ? (
@@ -1307,10 +1339,16 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
                     ))}
               </tbody>
             </table>
-          </div>
-        ) : (
-          <>
-            <div className="chart-canvas-wrap" ref={stageRef}>
+            </motion.div>
+          ) : (
+            <motion.div
+              key="chart-view"
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            >
+              <div key={activeType} className="chart-canvas-wrap chart-stage-enter" ref={stageRef}>
               {isCartesian
                 ? renderCartesian()
                 : activeType === 'pie' || activeType === 'donut'
@@ -1380,8 +1418,9 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
                     ))}
               </div>
             )}
-          </>
-        )}
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
     </div>
   );

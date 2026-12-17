@@ -601,32 +601,31 @@ export function ModelSelector() {
             {currentModel ? currentModel.displayName : '未启用模型'}
           </span>
         </button>
-        <span className="mst-divider" aria-hidden="true" />
-        <button
-          type="button"
-          className="mst-effort"
-          title={
-            currentModel
-              ? `${formatParam(currentModel)} — 直接调节当前模型思考层级与参数`
-              : '前往配置模型提供方'
-          }
-          onClick={openDrill}
-        >
-          <span>
-            {currentModel ? (
-              hasEffortTag ? (
-                <>
-                  {THINKING_EFFORT_META[resolvedEffort!].shortLabel}
-                  <span className="mst-effort-ctx"> · {currentModel.contextLabel}</span>
-                </>
-              ) : (
-                currentModel.contextLabel
-              )
-            ) : (
-              '去配置'
-            )}
-          </span>
-        </button>
+        {hasEffortTag ? (
+          <>
+            <span className="mst-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="mst-effort"
+              title={`${formatParam(currentModel!)} — 直接调节当前模型思考层级与参数`}
+              onClick={openDrill}
+            >
+              <span>{THINKING_EFFORT_META[resolvedEffort!].shortLabel}</span>
+            </button>
+          </>
+        ) : !currentModel ? (
+          <>
+            <span className="mst-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="mst-effort"
+              title="前往配置模型提供方"
+              onClick={openDrill}
+            >
+              <span>去配置</span>
+            </button>
+          </>
+        ) : null}
       </div>
 
       {/* Bottom-Gravity Model Selector Popover */}

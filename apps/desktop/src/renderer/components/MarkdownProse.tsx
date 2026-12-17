@@ -32,6 +32,7 @@ import {
   preprocessMathMarkdown,
 } from '../utils/mathMarkdown';
 import { formatMathForCopy } from '../utils/mathSelection';
+import { parseLocalFileHref } from '../utils/localLinks';
 
 let lastMermaidIsDark: boolean | null = null;
 function ensureMermaidInit(isDark: boolean) {
@@ -720,16 +721,28 @@ function extractPlainText(node: ReactNode): string {
 function MdLink({ href, children }: { href?: string; children?: ReactNode }) {
   const { streaming } = useContext(StreamBlockContext);
   const targetHref = href ?? '';
+  const localLink = useMemo(() => parseLocalFileHref(targetHref), [targetHref]);
+  const isHashAnchor = targetHref.trim().startsWith('#');
   return (
     <a
       href={targetHref}
-      className="md-link"
-      title={targetHref ? `外部链接：${targetHref}` : undefined}
+      className={localLink ? 'md-link md-link-local' : 'md-link'}
+      title={
+        localLink
+          ? `在右侧分屏预览：${localLink.filePath}${localLink.lineLabel ? ` (${localLink.lineLabel})` : ''}`
+          : targetHref && !isHashAnchor
+            ? `外部链接：${targetHref}`
+            : undefined
+      }
       onClick={(e) => {
         e.preventDefault();
-        if (!targetHref) return;
+        if (!targetHref || isHashAnchor) return;
         const label = extractPlainText(children).trim();
-        useAppStore.getState().requestOpenExternalLink(targetHref, label);
+        if (localLink) {
+          void useAppStore.getState().openLocalFilePreview(targetHref, label);
+        } else {
+          useAppStore.getState().requestOpenExternalLink(targetHref, label);
+        }
       }}
     >
       {streaming ? wrapStreamingLeaves(children, 'a') : children}

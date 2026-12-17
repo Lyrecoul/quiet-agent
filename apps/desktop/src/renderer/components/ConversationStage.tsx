@@ -60,10 +60,13 @@ import { TodoChecklistCard } from './TodoChecklistCard';
 import { TurnOutputsOverview } from './TurnOutputsOverview';
 import { ConversationQuickNav } from './ConversationQuickNav';
 import {
+  countRealTraceSteps,
   deriveSmartWorkDirection,
+  summarizeTraceSteps,
   type ChatTurn,
   type CompactionBannerState,
   type InteractiveSurfaceState,
+  type TraceGroupBlock,
   type TraceStepItem,
 } from '../data/seedData';
 import { formatTokensCompact } from '../utils/time';
@@ -330,14 +333,26 @@ const TraceStepRow = memo(function TraceStepRow({
   onOpenArtifact: (artifactId: string) => void;
   onRequestOpenExternalLink: (url: string, label?: string) => void;
 }) {
-  // Keep heavy detail DOM (<pre> tool outputs up to 8KB+, reasoning traces, web cards)
-  // unmounted while collapsed so multi-step PDF reading never bloats layout or paint cost.
+  // Two-phase mount + visual reveal so CSS grid-template-rows (0fr <-> 1fr) always animates smoothly
+  // both on open (mount body first, then flip `visualExpanded` next frame) and on close (collapse first, then unmount).
   const [renderBody, setRenderBody] = useState(isExpanded);
+  const [visualExpanded, setVisualExpanded] = useState(isExpanded);
   useEffect(() => {
     if (isExpanded) {
       setRenderBody(true);
-      return;
+      let raf1 = 0;
+      let raf2 = 0;
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          setVisualExpanded(true);
+        });
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
     }
+    setVisualExpanded(false);
     if (!renderBody) return;
     const timer = setTimeout(() => setRenderBody(false), 260);
     return () => clearTimeout(timer);
@@ -348,13 +363,16 @@ const TraceStepRow = memo(function TraceStepRow({
   const hasDetails = Boolean(
     step.detail ||
       step.fullCommand ||
+      step.inputPreview ||
+      step.status === 'running' ||
       (step.filePills && step.filePills.length > 0)
   );
   const isRunningStep = step.status === 'running';
 
   return (
     <div
-      className={`trace-step${isExpanded ? ' is-expanded' : ''}${
+      data-trace-step-id={step.id}
+      className={`trace-step${visualExpanded ? ' is-expanded' : ''}${
         step.status === 'error' ? ' is-error' : ''
       }`}
     >
@@ -426,15 +444,17 @@ const TraceStepRow = memo(function TraceStepRow({
       </button>
 
       {hasDetails && (
-        <div className="trace-step-body-shell" aria-hidden={!isExpanded}>
+        <div className="trace-step-body-shell" aria-hidden={!visualExpanded}>
           <div className="trace-step-body-inner">
             {renderBody && (
               <div className="trace-step-body-pad">
                 {desc.isReasoning ? (
-                  <div className="trace-reasoning-card">{step.detail}</div>
+                  <div className="trace-reasoning-card">
+                    {step.detail ? step.detail : <span className="shimmer">正在思考…</span>}
+                  </div>
                 ) : (
                   <div className="trace-tool-card">
-                    {step.fullCommand && (
+                    {step.fullCommand ? (
                       <div className="trace-tool-cmd-bar">
                         <span className="trace-cmd-prompt mono">$</span>
                         <HighlightedCode
@@ -443,8 +463,12 @@ const TraceStepRow = memo(function TraceStepRow({
                           className="trace-cmd-code"
                         />
                       </div>
+                    ) : (
+                      step.inputPreview && (
+                        <pre className="trace-tool-args-bar mono">{step.inputPreview}</pre>
+                      )
                     )}
-                    {step.detail &&
+                    {step.detail ? (
                       (() => {
                         const webPreview =
                           step.status !== 'error'
@@ -547,7 +571,18 @@ const TraceStepRow = memo(function TraceStepRow({
                             {step.detail}
                           </pre>
                         );
-                      })()}
+                      })()
+                    ) : (
+                      isRunningStep && (
+                        <div className="trace-tool-running-hint">
+                          <span className="shimmer">
+                            {step.toolName === 'ask_user_question'
+                              ? '等待您的回答…'
+                              : '正在执行并等待返回…'}
+                          </span>
+                        </div>
+                      )
+                    )}
                     {step.filePills && step.filePills.length > 0 && (
                       <div className="trace-tool-artifacts">
                         {step.filePills.map((pill) => (
@@ -569,6 +604,153 @@ const TraceStepRow = memo(function TraceStepRow({
           </div>
         </div>
       )}
+    </div>
+  );
+});
+
+const TraceGroupView = memo(function TraceGroupView({
+  turnId,
+  block,
+  isStepExpanded,
+  onToggleGroup,
+  onToggleStep,
+  onOpenArtifact,
+  onRequestOpenExternalLink,
+}: {
+  turnId: string;
+  block: TraceGroupBlock;
+  isStepExpanded: (stepId: string) => boolean;
+  onToggleGroup: (turnId: string, blockId: string) => void;
+  onToggleStep: (stepId: string) => void;
+  onOpenArtifact: (artifactId: string) => void;
+  onRequestOpenExternalLink: (url: string, label?: string) => void;
+}) {
+  const [renderTimeline, setRenderTimeline] = useState(Boolean(block.open));
+  const [visualOpen, setVisualOpen] = useState(Boolean(block.open));
+
+  useEffect(() => {
+    if (block.open) {
+      setRenderTimeline(true);
+      let raf1 = 0;
+      let raf2 = 0;
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          setVisualOpen(true);
+        });
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setVisualOpen(false);
+    if (!renderTimeline) return;
+    const timer = setTimeout(() => setRenderTimeline(false), 260);
+    return () => clearTimeout(timer);
+  }, [block.open, renderTimeline]);
+
+  const realStepCount = countRealTraceSteps(block.steps);
+  if (realStepCount === 0) {
+    if (!block.running) return null;
+    return (
+      <div className="trace-block is-placeholder is-running" data-trace-group-id={block.id}>
+        <div className="trace-toggle is-static">
+          {block.focus ? (
+            <Compass size={14} strokeWidth={1.6} className="trace-toggle-ico is-focus" />
+          ) : (
+            <Lightbulb size={14} strokeWidth={1.5} className="trace-toggle-ico" />
+          )}
+          <span className="trace-toggle-heading truncate shimmer">
+            {block.focus || block.summary || '正在分析请求…'}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  const liveDirectionHint = block.running
+    ? deriveSmartWorkDirection(block.steps, undefined)
+    : undefined;
+  const headingText = block.running
+    ? block.focus || liveDirectionHint || block.summary || '正在处理…'
+    : block.focus || block.summary || summarizeTraceSteps(block.steps);
+  const completedMeta =
+    !block.running && block.focus
+      ? block.summary && block.summary !== block.focus
+        ? block.summary
+        : summarizeTraceSteps(block.steps)
+      : undefined;
+  const showLiveSubhint = Boolean(
+    block.running &&
+      block.focus &&
+      liveDirectionHint &&
+      liveDirectionHint !== block.focus
+  );
+
+  return (
+    <div
+      className={`trace-block${visualOpen ? ' open' : ''}${block.running ? ' is-running' : ''}`}
+      data-trace-group-id={block.id}
+    >
+      <button
+        type="button"
+        className="trace-toggle"
+        aria-expanded={Boolean(block.open)}
+        onClick={() => onToggleGroup(turnId, block.id)}
+      >
+        {block.focus ? (
+          <Compass
+            size={14}
+            strokeWidth={1.6}
+            className={`trace-toggle-ico${block.running ? ' is-focus' : ''}`}
+          />
+        ) : (
+          <Lightbulb size={14} strokeWidth={1.5} className="trace-toggle-ico" />
+        )}
+        <span className={`trace-toggle-heading truncate${block.running ? ' shimmer' : ''}`}>
+          {headingText}
+        </span>
+        {showLiveSubhint && (
+          <span className="trace-live-subhint truncate">{liveDirectionHint}</span>
+        )}
+        {block.running && (
+          <span className="trace-step-count mono">{realStepCount} 步</span>
+        )}
+        {completedMeta && (
+          <span className="trace-toggle-meta">· {completedMeta}</span>
+        )}
+        <ChevronDown className="chevron" size={13} strokeWidth={1.5} />
+      </button>
+      <div className="trace-timeline-shell">
+        <div className="trace-timeline-inner">
+          {renderTimeline && (
+            <div className="trace-timeline">
+              {block.steps.map((step) =>
+                step.kind === 'focus' ? (
+                  <div key={step.id} className="trace-phase-row">
+                    <Compass size={12} strokeWidth={1.7} />
+                    <span>{step.label}</span>
+                  </div>
+                ) : (
+                  <TraceStepRow
+                    key={step.id}
+                    step={step}
+                    isExpanded={isStepExpanded(step.id)}
+                    onToggle={onToggleStep}
+                    onOpenArtifact={onOpenArtifact}
+                    onRequestOpenExternalLink={onRequestOpenExternalLink}
+                  />
+                )
+              )}
+              {block.running && !block.steps.some((st) => st.status === 'running') && (
+                <div className="trace-working-foot shimmer">
+                  {block.focus || liveDirectionHint || '正在处理…'}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 });
@@ -609,6 +791,451 @@ const TASK_QUICK_PROMPTS = [
   },
 ];
 
+interface SavedConvScroll {
+  scrollTop: number;
+  anchorTurnId: string | null;
+  anchorOffset: number;
+}
+
+interface StreamActionsHandle {
+  hydrateAroundIndex: (idx: number, radiusBefore?: number, radiusAfter?: number) => boolean;
+}
+
+const PROGRESSIVE_TURN_THRESHOLD = 10;
+const INITIAL_BEFORE = 3;
+const INITIAL_AFTER = 5;
+const DEFAULT_DEFERRED_HEIGHT = 220;
+const IDLE_HYDRATE_BATCH = 3;
+const IDLE_LOOKAHEAD_COUNT = 15;
+
+function isTurnProtectedFromDefer(turn: ChatTurn): boolean {
+  if (turn.status === 'streaming') return true;
+  if (turn.approvals?.some((a) => a.phase === 'pending' || a.phase === 'evaluating')) return true;
+  if (turn.questions?.some((q) => q.phase === 'pending')) return true;
+  return false;
+}
+
+function computeInitialProgressiveWindow(
+  turns: readonly ChatTurn[],
+  savedScroll?: SavedConvScroll
+): { deferredIds: Set<string>; endIdx: number } {
+  const deferredIds = new Set<string>();
+  if (turns.length <= PROGRESSIVE_TURN_THRESHOLD) {
+    return { deferredIds, endIdx: Math.max(0, turns.length - 1) };
+  }
+  const foundIdx = savedScroll?.anchorTurnId
+    ? turns.findIndex((t) => t.id === savedScroll.anchorTurnId)
+    : -1;
+  const anchorIdx = foundIdx >= 0 ? foundIdx : 0;
+  const startIdx = Math.max(0, anchorIdx - INITIAL_BEFORE);
+  const endIdx = Math.min(turns.length - 1, anchorIdx + INITIAL_AFTER);
+  const lastIsStreaming = turns[turns.length - 1]?.status === 'streaming';
+
+  for (let i = 0; i < turns.length; i++) {
+    if (i >= startIdx && i <= endIdx) continue;
+    const t = turns[i]!;
+    if (isTurnProtectedFromDefer(t)) continue;
+    if (lastIsStreaming && i === turns.length - 1) continue;
+    deferredIds.add(t.id);
+  }
+  return { deferredIds, endIdx };
+}
+
+function scheduleIdleTask(fn: () => void): () => void {
+  if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+    const win = window as Window & {
+      requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback: (handle: number) => void;
+    };
+    const id = win.requestIdleCallback(fn, { timeout: 250 });
+    return () => win.cancelIdleCallback(id);
+  }
+  const timer = setTimeout(fn, 48);
+  return () => clearTimeout(timer);
+}
+
+const ConversationLoadingSkeleton = memo(function ConversationLoadingSkeleton() {
+  return (
+    <div
+      className="reading-container stage-loading-skeleton"
+      id="chatStream"
+      aria-busy="true"
+      aria-label="正在加载会话"
+    >
+      <div className="skeleton-turn">
+        <div className="skeleton-user-row">
+          <div className="skeleton-user-pill short" />
+        </div>
+        <div className="skeleton-trace-line" />
+        <div className="skeleton-prose">
+          <div className="skeleton-line w-100" />
+          <div className="skeleton-line w-92" />
+          <div className="skeleton-line w-58" />
+        </div>
+      </div>
+      <div className="skeleton-turn">
+        <div className="skeleton-user-row">
+          <div className="skeleton-user-pill" />
+        </div>
+        <div className="skeleton-prose">
+          <div className="skeleton-line w-100" />
+          <div className="skeleton-line w-82" />
+          <div className="skeleton-line w-92" />
+          <div className="skeleton-line w-58" />
+        </div>
+      </div>
+    </div>
+  );
+});
+
+interface ConversationTurnListProps {
+  turns: readonly ChatTurn[];
+  savedScroll?: SavedConvScroll;
+  stageScrollRef: RefObject<HTMLDivElement | null>;
+  isRestoringScrollRef: MutableRefObject<boolean>;
+  turnHeightCacheRef: MutableRefObject<Map<string, number>>;
+  recordMeasuredTurnHeights: (container: HTMLElement) => void;
+  streamActionsRef: MutableRefObject<StreamActionsHandle | null>;
+  artifacts: Record<string, ArtifactDoc>;
+  navHighlightTurnId: string | null;
+  editingTurnId: string | null;
+  isRunning: boolean;
+  copiedCodeId: string | null;
+  copiedTurnId: string | null;
+  copiedUserId: string | null;
+  editingInitialText: string;
+  editingHasText: boolean;
+  editTextareaRef: RefObject<HTMLTextAreaElement | null>;
+  editComposingRef: MutableRefObject<boolean>;
+  onEditHasTextChange: (hasText: boolean) => void;
+  onSyncEditTextareaHeight: (growOnly?: boolean) => void;
+  onStartEdit: (turn: ChatTurn) => void;
+  onCancelEdit: () => void;
+  onSubmitEdit: () => Promise<void>;
+  onCopyText: (
+    text: string,
+    mode: { kind: 'code'; id: string } | { kind: 'turn'; id: string } | { kind: 'user'; id: string }
+  ) => Promise<void>;
+  onPreviewAttachment: (att: AttachmentItem) => void;
+  onToggleTrace: (turnId: string, blockId?: string) => void;
+  onOpenArtifact: (artifactId: string, options?: { viewMode?: 'source' | 'diff' }) => void;
+  onRequestOpenExternalLink: (url: string, label?: string) => void;
+  onResolveApproval: (turnId: string, approvalId: string, resolution: ApprovalResolution) => void;
+  onResolveQuestion: (
+    turnId: string,
+    questionId: string,
+    resolution: UserQuestionResolution
+  ) => void;
+  onRegenerate: (turnId: string) => void;
+}
+
+const ConversationTurnList = memo(function ConversationTurnList({
+  turns,
+  savedScroll,
+  stageScrollRef,
+  isRestoringScrollRef,
+  turnHeightCacheRef,
+  recordMeasuredTurnHeights,
+  streamActionsRef,
+  artifacts,
+  navHighlightTurnId,
+  editingTurnId,
+  isRunning,
+  copiedCodeId,
+  copiedTurnId,
+  copiedUserId,
+  editingInitialText,
+  editingHasText,
+  editTextareaRef,
+  editComposingRef,
+  onEditHasTextChange,
+  onSyncEditTextareaHeight,
+  onStartEdit,
+  onCancelEdit,
+  onSubmitEdit,
+  onCopyText,
+  onPreviewAttachment,
+  onToggleTrace,
+  onOpenArtifact,
+  onRequestOpenExternalLink,
+  onResolveApproval,
+  onResolveQuestion,
+  onRegenerate,
+}: ConversationTurnListProps) {
+  const initialWindowRef = useRef<{ deferredIds: Set<string>; endIdx: number } | null>(null);
+  if (initialWindowRef.current === null) {
+    initialWindowRef.current = computeInitialProgressiveWindow(turns, savedScroll);
+  }
+
+  const [deferredIds, setDeferredIds] = useState<Set<string>>(
+    () => initialWindowRef.current!.deferredIds
+  );
+  const deferredIdsRef = useRef(deferredIds);
+  deferredIdsRef.current = deferredIds;
+
+  const lateHydratedIdsRef = useRef<Set<string>>(new Set());
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const pendingAnchorRef = useRef<{ turnId: string; preTop: number } | null>(null);
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
+
+  const hydrateIds = useCallback(
+    (ids: Iterable<string>): boolean => {
+      const curDeferred = deferredIdsRef.current;
+      if (curDeferred.size === 0) return false;
+
+      const toHydrate: string[] = [];
+      for (const id of ids) {
+        if (curDeferred.has(id)) {
+          toHydrate.push(id);
+        }
+      }
+      if (toHydrate.length === 0) return false;
+
+      const stageEl = stageScrollRef.current;
+      const listEl = listRef.current;
+      if (stageEl && listEl && !pendingAnchorRef.current) {
+        const scRect = stageEl.getBoundingClientRect();
+        const hydrateSet = new Set(toHydrate);
+        let hasAboveViewportHydration = false;
+        for (const id of toHydrate) {
+          const defEl = listEl.querySelector<HTMLElement>(
+            `.turn-deferred[data-turn-id="${CSS.escape(id)}"]`
+          );
+          if (defEl && defEl.getBoundingClientRect().bottom < scRect.top + 80) {
+            hasAboveViewportHydration = true;
+            break;
+          }
+        }
+        if (hasAboveViewportHydration) {
+          const visibleLimit = scRect.top + 48;
+          const allTurnEls = listEl.querySelectorAll<HTMLElement>('.turn[data-turn-id]');
+          let fallbackAnchor: { turnId: string; preTop: number } | null = null;
+          for (const turnEl of allTurnEls) {
+            const tid = turnEl.dataset.turnId;
+            if (!tid || hydrateSet.has(tid)) continue;
+            const rect = turnEl.getBoundingClientRect();
+            if (!fallbackAnchor && rect.bottom > scRect.top) {
+              fallbackAnchor = { turnId: tid, preTop: rect.top };
+            }
+            if (rect.bottom > visibleLimit) {
+              pendingAnchorRef.current = { turnId: tid, preTop: rect.top };
+              break;
+            }
+          }
+          if (!pendingAnchorRef.current && fallbackAnchor) {
+            pendingAnchorRef.current = fallbackAnchor;
+          }
+        }
+      }
+
+      for (const id of toHydrate) {
+        lateHydratedIdsRef.current.add(id);
+      }
+
+      setDeferredIds((prev) => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const id of toHydrate) {
+          if (next.delete(id)) changed = true;
+        }
+        return changed ? next : prev;
+      });
+      return true;
+    },
+    [stageScrollRef]
+  );
+
+  // Compensate scrollTop synchronously before paint when above-viewport turns hydrate
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    pendingAnchorRef.current = null;
+    const stageEl = stageScrollRef.current;
+    const listEl = listRef.current;
+    if (anchor && stageEl && listEl) {
+      const anchorEl = listEl.querySelector<HTMLElement>(
+        `.turn[data-turn-id="${CSS.escape(anchor.turnId)}"]`
+      );
+      if (anchorEl) {
+        const delta = anchorEl.getBoundingClientRect().top - anchor.preTop;
+        if (Math.abs(delta) > 0.5) {
+          isRestoringScrollRef.current = true;
+          stageEl.scrollTop += delta;
+          requestAnimationFrame(() => {
+            isRestoringScrollRef.current = false;
+          });
+        }
+      }
+    }
+    if (listEl) {
+      recordMeasuredTurnHeights(listEl);
+    }
+  }, [deferredIds, stageScrollRef, isRestoringScrollRef, recordMeasuredTurnHeights]);
+
+  // Expose imperative window-expansion for quick navigation & scroll-to-latest
+  useLayoutEffect(() => {
+    const handle: StreamActionsHandle = {
+      hydrateAroundIndex: (idx: number, radiusBefore = 2, radiusAfter = 4) => {
+        const curTurns = turnsRef.current;
+        if (curTurns.length === 0) return false;
+        const clamped = Math.max(0, Math.min(curTurns.length - 1, idx));
+        const from = Math.max(0, clamped - radiusBefore);
+        const to = Math.min(curTurns.length - 1, clamped + radiusAfter);
+        const ids: string[] = [];
+        for (let i = from; i <= to; i++) {
+          ids.push(curTurns[i]!.id);
+        }
+        return hydrateIds(ids);
+      },
+    };
+    streamActionsRef.current = handle;
+    return () => {
+      if (streamActionsRef.current === handle) {
+        streamActionsRef.current = null;
+      }
+    };
+  }, [hydrateIds, streamActionsRef]);
+
+  // Viewport-driven IntersectionObserver hydration for deferred turns
+  useEffect(() => {
+    if (deferredIds.size === 0 || typeof IntersectionObserver === 'undefined') return;
+    const stageEl = stageScrollRef.current;
+    const listEl = listRef.current;
+    if (!stageEl || !listEl) return;
+
+    const deferredNodes = listEl.querySelectorAll<HTMLElement>('.turn-deferred[data-turn-id]');
+    if (deferredNodes.length === 0) return;
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        const intersecting: string[] = [];
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const tid = (entry.target as HTMLElement).dataset.turnId;
+            if (tid) intersecting.push(tid);
+          }
+        }
+        if (intersecting.length > 0) {
+          hydrateIds(intersecting);
+        }
+      },
+      {
+        root: stageEl,
+        rootMargin: '1200px 0px 1400px 0px',
+      }
+    );
+
+    deferredNodes.forEach((node) => io.observe(node));
+    return () => io.disconnect();
+  }, [deferredIds, turns.length, stageScrollRef, hydrateIds]);
+
+  // Gentle idle lookahead pre-hydration after the 260ms entrance animation finishes
+  useEffect(() => {
+    const initialDeferred = initialWindowRef.current?.deferredIds;
+    if (!initialDeferred || initialDeferred.size === 0) return;
+
+    const startAfterEndIdx = initialWindowRef.current!.endIdx + 1;
+    const lookaheadQueue: string[] = [];
+    for (
+      let i = startAfterEndIdx;
+      i < turnsRef.current.length && lookaheadQueue.length < IDLE_LOOKAHEAD_COUNT;
+      i++
+    ) {
+      const id = turnsRef.current[i]!.id;
+      if (deferredIdsRef.current.has(id)) {
+        lookaheadQueue.push(id);
+      }
+    }
+    if (lookaheadQueue.length === 0) return;
+
+    let cancelled = false;
+    let cancelIdle: (() => void) | null = null;
+    let cursor = 0;
+
+    const pumpNextBatch = () => {
+      if (cancelled) return;
+      const batch: string[] = [];
+      while (cursor < lookaheadQueue.length && batch.length < IDLE_HYDRATE_BATCH) {
+        const id = lookaheadQueue[cursor++]!;
+        if (deferredIdsRef.current.has(id)) {
+          batch.push(id);
+        }
+      }
+      if (batch.length > 0) {
+        hydrateIds(batch);
+      }
+      if (!cancelled && cursor < lookaheadQueue.length && deferredIdsRef.current.size > 0) {
+        cancelIdle = scheduleIdleTask(pumpNextBatch);
+      }
+    };
+
+    const startTimer = setTimeout(() => {
+      if (cancelled) return;
+      cancelIdle = scheduleIdleTask(pumpNextBatch);
+    }, 340);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(startTimer);
+      if (cancelIdle) cancelIdle();
+    };
+  }, [hydrateIds]);
+
+  return (
+    <div ref={listRef} className="reading-container stage-slide-in" id="chatStream">
+      {turns.map((turn) => {
+        if (deferredIds.has(turn.id) && !isTurnProtectedFromDefer(turn)) {
+          const estHeight = turnHeightCacheRef.current.get(turn.id) ?? DEFAULT_DEFERRED_HEIGHT;
+          return (
+            <div
+              key={turn.clientKey ?? turn.id}
+              className="turn turn-deferred"
+              data-turn-id={turn.id}
+              style={{ minHeight: estHeight }}
+              aria-hidden="true"
+            >
+              <div className="turn-deferred-bubble" />
+              <div className="turn-deferred-line" />
+              <div className="turn-deferred-line short" />
+            </div>
+          );
+        }
+        return (
+          <TurnRow
+            key={turn.clientKey ?? turn.id}
+            turn={turn}
+            artifacts={artifacts}
+            lateHydrated={lateHydratedIdsRef.current.has(turn.id)}
+            isNavTarget={navHighlightTurnId === turn.id}
+            isEditing={editingTurnId === turn.id}
+            isRunning={isRunning}
+            copiedCode={copiedCodeId === turn.id}
+            copiedTurn={copiedTurnId === turn.id}
+            copiedUser={copiedUserId === turn.id}
+            editingInitialText={editingTurnId === turn.id ? editingInitialText : ''}
+            editingHasText={editingTurnId === turn.id ? editingHasText : false}
+            editTextareaRef={editTextareaRef}
+            editComposingRef={editComposingRef}
+            onEditHasTextChange={onEditHasTextChange}
+            onSyncEditTextareaHeight={onSyncEditTextareaHeight}
+            onStartEdit={onStartEdit}
+            onCancelEdit={onCancelEdit}
+            onSubmitEdit={onSubmitEdit}
+            onCopyText={onCopyText}
+            onPreviewAttachment={onPreviewAttachment}
+            onToggleTrace={onToggleTrace}
+            onOpenArtifact={onOpenArtifact}
+            onRequestOpenExternalLink={onRequestOpenExternalLink}
+            onResolveApproval={onResolveApproval}
+            onResolveQuestion={onResolveQuestion}
+            onRegenerate={onRegenerate}
+          />
+        );
+      })}
+    </div>
+  );
+});
+
 export function ConversationStage() {
   const activeConvId = useAppStore((s) => s.activeConvId);
   const loadingConvId = useAppStore((s) => s.loadingConvId);
@@ -630,7 +1257,9 @@ export function ConversationStage() {
   const showToast = useAppStore((s) => s.showToast);
 
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
-  const scrollPositionsRef = useRef<Map<string, number>>(new Map());
+  const scrollPositionsRef = useRef<Map<string, SavedConvScroll>>(new Map());
+  const turnHeightCacheRef = useRef<Map<string, number>>(new Map());
+  const streamActionsRef = useRef<StreamActionsHandle | null>(null);
   const activeConvIdRef = useRef<string | null>(activeConvId);
   const restoredConvIdRef = useRef<string | null>(null);
   const isRestoringScrollRef = useRef(false);
@@ -643,6 +1272,8 @@ export function ConversationStage() {
     lastStatus: ChatTurn['status'] | null;
     wasWorking: boolean;
     lastHasProse: boolean;
+    proseCount: number;
+    lastProseId: string | null;
   }>({
     convId: null,
     count: 0,
@@ -650,6 +1281,8 @@ export function ConversationStage() {
     lastStatus: null,
     wasWorking: false,
     lastHasProse: false,
+    proseCount: 0,
+    lastProseId: null,
   });
   const userPausedTraceFollowRef = useRef(false);
   const proseAnchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -677,9 +1310,14 @@ export function ConversationStage() {
   );
   const isEmpty = !activeConvId || (!isLoadingConv && turns.length === 0);
   const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+  const lastTurnProseBlocks = (lastTurn?.blocks ?? []).filter((b) => b.kind === 'prose');
+  const lastProseCount = lastTurnProseBlocks.length;
+  const lastProseBlockId =
+    lastProseCount > 0 ? lastTurnProseBlocks[lastProseCount - 1]!.id : null;
   const lastHasProse = Boolean(
     lastTurn &&
-      ((lastTurn.streamChunks && lastTurn.streamChunks.length > 0) ||
+      (lastProseCount > 0 ||
+        (lastTurn.streamChunks && lastTurn.streamChunks.length > 0) ||
         (lastTurn.proseParagraphs && lastTurn.proseParagraphs.length > 0))
   );
   const hasActiveApproval = Boolean(
@@ -694,27 +1332,47 @@ export function ConversationStage() {
       (Boolean(lastTurn.traceRunning) || hasActiveApproval || hasActiveQuestion)
   );
 
-  const getWorkingTailBottom = useCallback((el: HTMLElement): { workingBottom: number; safeBottom: number } | null => {
-    const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
-    if (!lastTurnEl) return null;
-    const traceEl = lastTurnEl.querySelector<HTMLElement>('.trace-block');
-    const todoEl = lastTurnEl.querySelector<HTMLElement>('.todo-card');
-    const approvalEl = lastTurnEl.querySelector<HTMLElement>('.approval-stack');
-    const questionEl = lastTurnEl.querySelector<HTMLElement>('.question-stack');
-    if (!traceEl && !todoEl && !approvalEl && !questionEl) return null;
-
-    const workingBottom = Math.max(
-      traceEl ? traceEl.getBoundingClientRect().bottom : -Infinity,
-      todoEl ? todoEl.getBoundingClientRect().bottom : -Infinity,
-      approvalEl ? approvalEl.getBoundingClientRect().bottom : -Infinity,
-      questionEl ? questionEl.getBoundingClientRect().bottom : -Infinity
-    );
+  const getViewportBounds = useCallback((el: HTMLElement) => {
+    const topbarH =
+      parseInt(getComputedStyle(document.documentElement).getPropertyValue('--topbar-height'), 10) || 44;
+    const isSticky = document.body.classList.contains('sticky-prompt-mode');
+    const topOffset = isSticky ? topbarH + 4 : topbarH + 28;
     const scRect = el.getBoundingClientRect();
     const dockEl = document.getElementById('composerIsland') ?? document.getElementById('composerDock');
     const dockTop = dockEl ? dockEl.getBoundingClientRect().top : scRect.bottom - 190;
     const safeBottom = Math.min(scRect.bottom - 24, dockTop - 22);
-    return { workingBottom, safeBottom };
+    return { scRect, topOffset, safeBottom };
   }, []);
+
+  const getWorkingTailBottom = useCallback((el: HTMLElement): { workingBottom: number; safeBottom: number } | null => {
+    const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
+    if (!lastTurnEl) return null;
+    const runningTraces = lastTurnEl.querySelectorAll<HTMLElement>('.trace-block.is-running');
+    const activeTrace = runningTraces.length > 0 ? runningTraces[runningTraces.length - 1]! : null;
+    const todoCards = lastTurnEl.querySelectorAll<HTMLElement>('.todo-card');
+    const lastTodo = todoCards.length > 0 ? todoCards[todoCards.length - 1]! : null;
+    const approvalStacks = lastTurnEl.querySelectorAll<HTMLElement>('.approval-stack');
+    const lastApproval = approvalStacks.length > 0 ? approvalStacks[approvalStacks.length - 1]! : null;
+    const questionStacks = lastTurnEl.querySelectorAll<HTMLElement>('.question-stack');
+    const lastQuestion = questionStacks.length > 0 ? questionStacks[questionStacks.length - 1]! : null;
+
+    let traceEl = activeTrace;
+    if (!traceEl && !lastTodo && !lastApproval && !lastQuestion) {
+      const allTraces = lastTurnEl.querySelectorAll<HTMLElement>('.trace-block');
+      traceEl = allTraces.length > 0 ? allTraces[allTraces.length - 1]! : null;
+    }
+
+    if (!traceEl && !lastTodo && !lastApproval && !lastQuestion) return null;
+
+    const workingBottom = Math.max(
+      traceEl ? traceEl.getBoundingClientRect().bottom : -Infinity,
+      lastTodo ? lastTodo.getBoundingClientRect().bottom : -Infinity,
+      lastApproval ? lastApproval.getBoundingClientRect().bottom : -Infinity,
+      lastQuestion ? lastQuestion.getBoundingClientRect().bottom : -Infinity
+    );
+    const { safeBottom } = getViewportBounds(el);
+    return { workingBottom, safeBottom };
+  }, [getViewportBounds]);
 
   const followWorkingTail = useCallback(
     (smooth = false) => {
@@ -742,6 +1400,58 @@ export function ConversationStage() {
     setShowScrollDown(!isEmpty && distanceFromBottom > 120);
   }, [isEmpty]);
 
+  const recordMeasuredTurnHeights = useCallback((container: HTMLElement) => {
+    const cache = turnHeightCacheRef.current;
+    const turnNodes = container.querySelectorAll<HTMLElement>(
+      '.turn[data-turn-id]:not(.turn-deferred)'
+    );
+    for (const node of turnNodes) {
+      const id = node.dataset.turnId;
+      if (!id) continue;
+      const h = node.offsetHeight;
+      if (h > 0) {
+        if (cache.has(id)) cache.delete(id);
+        cache.set(id, h);
+      }
+    }
+    while (cache.size > 600) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }, []);
+
+  const captureVisibleScrollAnchor = useCallback((el: HTMLElement): SavedConvScroll => {
+    const scRect = el.getBoundingClientRect();
+    const topbarH =
+      parseInt(getComputedStyle(document.documentElement).getPropertyValue('--topbar-height'), 10) || 44;
+    const isSticky = document.body.classList.contains('sticky-prompt-mode');
+    const topOffset = isSticky ? topbarH + 4 : topbarH + 28;
+    const visibleLine = scRect.top + topOffset;
+
+    let anchorTurnId: string | null = null;
+    let anchorOffset = 0;
+    const turnEls = el.querySelectorAll<HTMLElement>('.turn[data-turn-id]');
+    for (const turnEl of turnEls) {
+      const rect = turnEl.getBoundingClientRect();
+      if (rect.bottom > visibleLine) {
+        anchorTurnId = turnEl.dataset.turnId ?? null;
+        anchorOffset = rect.top - scRect.top;
+        break;
+      }
+    }
+    if (!anchorTurnId && turnEls.length > 0) {
+      const last = turnEls[turnEls.length - 1]!;
+      anchorTurnId = last.dataset.turnId ?? null;
+      anchorOffset = last.getBoundingClientRect().top - scRect.top;
+    }
+    return {
+      scrollTop: el.scrollTop,
+      anchorTurnId,
+      anchorOffset,
+    };
+  }, []);
+
   // Synchronously restore per-conversation scroll position before paint whenever
   // switching conversations or finishing an async conversation load, while gating
   // scroll recording so browser clamping during DOM swaps never pollutes saved positions.
@@ -765,8 +1475,29 @@ export function ConversationStage() {
       restoredConvIdRef.current = null;
       el.scrollTop = 0;
     } else {
-      const savedTop = scrollPositionsRef.current.get(activeConvId);
-      el.scrollTop = savedTop ?? 0;
+      const saved = scrollPositionsRef.current.get(activeConvId);
+      if (saved) {
+        let restoredByAnchor = false;
+        if (saved.anchorTurnId) {
+          const anchorEl = el.querySelector<HTMLElement>(
+            `.turn[data-turn-id="${CSS.escape(saved.anchorTurnId)}"]`
+          );
+          if (anchorEl) {
+            const scRect = el.getBoundingClientRect();
+            const anchorRect = anchorEl.getBoundingClientRect();
+            el.scrollTop = Math.max(
+              0,
+              el.scrollTop + (anchorRect.top - scRect.top) - saved.anchorOffset
+            );
+            restoredByAnchor = true;
+          }
+        }
+        if (!restoredByAnchor) {
+          el.scrollTop = saved.scrollTop;
+        }
+      } else {
+        el.scrollTop = 0;
+      }
       restoredConvIdRef.current = activeConvId;
     }
 
@@ -787,12 +1518,18 @@ export function ConversationStage() {
   useEffect(() => {
     const el = stageScrollRef.current;
     if (!el) return;
+    let scrollRafId = 0;
     const onScroll = () => {
-      const convId = activeConvIdRef.current;
-      if (convId && restoredConvIdRef.current === convId && !isRestoringScrollRef.current) {
-        scrollPositionsRef.current.set(convId, el.scrollTop);
-      }
-      updateScrollDownCue();
+      if (scrollRafId) return;
+      scrollRafId = requestAnimationFrame(() => {
+        scrollRafId = 0;
+        const convId = activeConvIdRef.current;
+        if (convId && restoredConvIdRef.current === convId && !isRestoringScrollRef.current) {
+          scrollPositionsRef.current.set(convId, captureVisibleScrollAnchor(el));
+          recordMeasuredTurnHeights(el);
+        }
+        updateScrollDownCue();
+      });
     };
     const onPointerDown = () => {
       isRestoringScrollRef.current = false;
@@ -814,11 +1551,19 @@ export function ConversationStage() {
     el.addEventListener('pointerdown', onPointerDown, { passive: true });
     updateScrollDownCue();
     return () => {
+      if (scrollRafId) cancelAnimationFrame(scrollRafId);
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [updateScrollDownCue, getWorkingTailBottom, turns.length, activeConvId]);
+  }, [
+    updateScrollDownCue,
+    getWorkingTailBottom,
+    captureVisibleScrollAnchor,
+    recordMeasuredTurnHeights,
+    turns.length,
+    activeConvId,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -841,6 +1586,15 @@ export function ConversationStage() {
     const scRect = el.getBoundingClientRect();
     const targetRect = targetEl.getBoundingClientRect();
     const targetTop = Math.max(0, el.scrollTop + (targetRect.top - scRect.top) - topOffset);
+    if (behavior === 'smooth') {
+      const dist = targetTop - el.scrollTop;
+      const jumpThreshold = Math.max(1200, el.clientHeight * 3.5);
+      if (Math.abs(dist) > jumpThreshold) {
+        // Pre-position within ~1.4 viewports so long-distance jumps glide smoothly without dragging across dozens of screens
+        const lead = Math.sign(dist) * Math.round(el.clientHeight * 1.4);
+        el.scrollTop = Math.max(0, targetTop - lead);
+      }
+    }
     el.scrollTo({ top: targetTop, behavior });
   }, []);
 
@@ -848,7 +1602,17 @@ export function ConversationStage() {
     (el: HTMLElement) => {
       const lastTurnEl = el.querySelector<HTMLElement>('.turn:last-child');
       if (!lastTurnEl) return;
-      const proseEl = lastTurnEl.querySelector<HTMLElement>('.agent-prose');
+      const proseSegments = lastTurnEl.querySelectorAll<HTMLElement>('.agent-prose');
+      if (proseSegments.length > 1) {
+        const newestProse = proseSegments[proseSegments.length - 1]!;
+        const { scRect, topOffset, safeBottom } = getViewportBounds(el);
+        const proseRect = newestProse.getBoundingClientRect();
+        if (proseRect.top < scRect.top + topOffset || proseRect.top > safeBottom - 120) {
+          scrollElementToTop(newestProse, 'smooth');
+        }
+        return;
+      }
+      const proseEl = proseSegments[0];
       if (proseEl) {
         const turnRect = lastTurnEl.getBoundingClientRect();
         const proseRect = proseEl.getBoundingClientRect();
@@ -859,15 +1623,15 @@ export function ConversationStage() {
       }
       scrollElementToTop(lastTurnEl, 'smooth');
     },
-    [scrollElementToTop]
+    [getViewportBounds, scrollElementToTop]
   );
 
   // Scroll discipline:
   // 1) Anchor to the top of `.turn:last-child` ONCE when sending a new message OR clicking Regenerate.
   // 2) During thinking / tool-calling / approval (`isWorkingPhase`), continuously follow the bottom of
   //    the working content right above the composer island via ResizeObserver unless user scrolls up.
-  // 3) The moment working finishes and final prose begins (trace collapses), smoothly glide back to
-  //    the top of the answer, then NEVER hijack scroll while prose tokens stream in.
+  // 3) The moment working finishes and prose begins (trace collapses), smoothly glide to the
+  //    newest prose segment without hijacking scroll while prose tokens stream in.
   useEffect(() => {
     const prev = prevTurnStateRef.current;
     const next = {
@@ -877,6 +1641,8 @@ export function ConversationStage() {
       lastStatus: lastTurn?.status ?? null,
       wasWorking: isWorkingPhase,
       lastHasProse,
+      proseCount: lastProseCount,
+      lastProseId: lastProseBlockId,
     };
     prevTurnStateRef.current = next;
 
@@ -889,12 +1655,16 @@ export function ConversationStage() {
       lastTurn.status === 'streaming' &&
       ((!sameConv && !hasSavedScroll) || prev.lastStatus !== 'streaming' || turns.length !== prev.count);
 
+    const proseSegAdded =
+      lastProseCount > prev.proseCount ||
+      (lastProseBlockId !== null && lastProseBlockId !== prev.lastProseId);
+
     const transitionedToFinalProse =
       sameConv &&
       prev.lastId === lastTurn.id &&
       lastHasProse &&
       !isWorkingPhase &&
-      (prev.wasWorking || !prev.lastHasProse);
+      (prev.wasWorking || !prev.lastHasProse || proseSegAdded);
 
     const finishedWaterfallTurn =
       sameConv &&
@@ -925,8 +1695,15 @@ export function ConversationStage() {
         if (!lastTurnEl) return;
         const scRect = el.getBoundingClientRect();
         const turnRect = lastTurnEl.getBoundingClientRect();
-        // Only anchor if user hasn't scrolled far up into earlier turns
-        if (turnRect.top <= scRect.bottom + 160) {
+        if (lastProseCount > 1) {
+          proseAnchorTimerRef.current = setTimeout(() => {
+            proseAnchorTimerRef.current = null;
+            if (!userPausedTraceFollowRef.current) {
+              anchorToProseTop(el);
+            }
+            updateScrollDownCue();
+          }, 260);
+        } else if (turnRect.top <= scRect.bottom + 160) {
           scrollElementToTop(lastTurnEl, 'smooth');
           proseAnchorTimerRef.current = setTimeout(() => {
             proseAnchorTimerRef.current = null;
@@ -950,6 +1727,8 @@ export function ConversationStage() {
     lastTurn?.waterfall,
     isWorkingPhase,
     lastHasProse,
+    lastProseCount,
+    lastProseBlockId,
     scrollElementToTop,
     anchorToProseTop,
     updateScrollDownCue,
@@ -957,6 +1736,7 @@ export function ConversationStage() {
 
   // Continuous ResizeObserver-driven auto-follow during thinking / tool-calling / approval
   const traceCount = lastTurn?.traceSteps?.length ?? 0;
+  const blockCount = lastTurn?.blocks?.length ?? 0;
   const todoSig = lastTurn?.todoList?.items.map((it) => `${it.id}:${it.status}`).join(',') ?? '';
   const approvalSig = (lastTurn?.approvals ?? []).map((a) => `${a.id}:${a.phase}`).join(',');
 
@@ -985,42 +1765,69 @@ export function ConversationStage() {
 
     const ro = new ResizeObserver(scheduleTick);
     ro.observe(lastTurnEl);
-    const traceInner = lastTurnEl.querySelector<HTMLElement>('.trace-timeline');
-    const todoCard = lastTurnEl.querySelector<HTMLElement>('.todo-card');
-    const approvalStack = lastTurnEl.querySelector<HTMLElement>('.approval-stack');
-    if (traceInner) ro.observe(traceInner);
-    if (todoCard) ro.observe(todoCard);
-    if (approvalStack) ro.observe(approvalStack);
+    lastTurnEl.querySelectorAll<HTMLElement>('.trace-timeline').forEach((n) => ro.observe(n));
+    lastTurnEl.querySelectorAll<HTMLElement>('.todo-card').forEach((n) => ro.observe(n));
+    lastTurnEl.querySelectorAll<HTMLElement>('.approval-stack').forEach((n) => ro.observe(n));
 
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [isWorkingPhase, traceCount, todoSig, approvalSig, followWorkingTail, updateScrollDownCue]);
+  }, [
+    isWorkingPhase,
+    traceCount,
+    blockCount,
+    todoSig,
+    approvalSig,
+    followWorkingTail,
+    updateScrollDownCue,
+  ]);
 
   const scrollToLatest = useCallback(() => {
     const el = stageScrollRef.current;
     if (!el) return;
     userPausedTraceFollowRef.current = false;
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-  }, []);
+    const didHydrate =
+      turns.length > 0
+        ? (streamActionsRef.current?.hydrateAroundIndex(turns.length - 1, 5, 0) ?? false)
+        : false;
+    if (didHydrate) {
+      requestAnimationFrame(() => {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      });
+    } else {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
+  }, [turns.length]);
 
   const handleJumpToTurn = useCallback(
     (turnId: string) => {
       const el = stageScrollRef.current;
       if (!el) return;
       userPausedTraceFollowRef.current = true;
-      const targetEl = el.querySelector<HTMLElement>(`.turn[data-turn-id="${CSS.escape(turnId)}"]`);
-      if (!targetEl) return;
-      scrollElementToTop(targetEl, 'smooth');
-      if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
-      setNavHighlightTurnId(turnId);
-      navHighlightTimerRef.current = setTimeout(() => {
-        navHighlightTimerRef.current = null;
-        setNavHighlightTurnId((cur) => (cur === turnId ? null : cur));
-      }, 900);
+      const targetIdx = turns.findIndex((t) => t.id === turnId);
+      const didHydrate =
+        targetIdx >= 0
+          ? (streamActionsRef.current?.hydrateAroundIndex(targetIdx, 2, 4) ?? false)
+          : false;
+      const performJump = () => {
+        const targetEl = el.querySelector<HTMLElement>(`.turn[data-turn-id="${CSS.escape(turnId)}"]`);
+        if (!targetEl) return;
+        scrollElementToTop(targetEl, 'smooth');
+        if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
+        setNavHighlightTurnId(turnId);
+        navHighlightTimerRef.current = setTimeout(() => {
+          navHighlightTimerRef.current = null;
+          setNavHighlightTurnId((cur) => (cur === turnId ? null : cur));
+        }, 900);
+      };
+      if (didHydrate) {
+        requestAnimationFrame(performJump);
+      } else {
+        performJump();
+      }
     },
-    [scrollElementToTop]
+    [scrollElementToTop, turns]
   );
 
   const copyText = useCallback(async (
@@ -1117,9 +1924,9 @@ export function ConversationStage() {
   );
 
   const handleToggleTurnTrace = useCallback(
-    (turnId: string) => {
+    (turnId: string, blockId?: string) => {
       if (activeConvId) {
-        toggleTurnTrace(activeConvId, turnId);
+        toggleTurnTrace(activeConvId, turnId, blockId);
       }
     },
     [activeConvId, toggleTurnTrace]
@@ -1212,40 +2019,42 @@ export function ConversationStage() {
             </div>
           </>
         ) : isLoadingConv ? (
-          <div className="reading-container" id="chatStream" aria-busy="true" />
+          <ConversationLoadingSkeleton />
         ) : (
-          <div key={activeConvId} className="reading-container stage-slide-in" id="chatStream">
-            {turns.map((turn) => (
-                <TurnRow
-                  key={turn.id}
-                  turn={turn}
-                  artifacts={artifacts}
-                  isNavTarget={navHighlightTurnId === turn.id}
-                  isEditing={editingTurnId === turn.id}
-                isRunning={Boolean(runningId)}
-                copiedCode={copiedCodeId === turn.id}
-                copiedTurn={copiedTurnId === turn.id}
-                copiedUser={copiedUserId === turn.id}
-                editingInitialText={editingTurnId === turn.id ? editingInitialText : ''}
-                editingHasText={editingTurnId === turn.id ? editingHasText : false}
-                editTextareaRef={editTextareaRef}
-                editComposingRef={editComposingRef}
-                onEditHasTextChange={handleEditHasTextChange}
-                onSyncEditTextareaHeight={syncEditTextareaHeight}
-                onStartEdit={startEditTurn}
-                onCancelEdit={cancelEditTurn}
-                onSubmitEdit={submitEditTurn}
-                onCopyText={copyText}
-                onPreviewAttachment={setPreviewAttachment}
-                onToggleTrace={handleToggleTurnTrace}
-                onOpenArtifact={openArtifact}
-                onRequestOpenExternalLink={requestOpenExternalLink}
-                onResolveApproval={handleResolveApproval}
-                onResolveQuestion={handleResolveQuestion}
-                onRegenerate={handleRegenerateTurn}
-              />
-            ))}
-          </div>
+          <ConversationTurnList
+            key={activeConvId ?? 'active'}
+            turns={turns}
+            savedScroll={activeConvId ? scrollPositionsRef.current.get(activeConvId) : undefined}
+            stageScrollRef={stageScrollRef}
+            isRestoringScrollRef={isRestoringScrollRef}
+            turnHeightCacheRef={turnHeightCacheRef}
+            recordMeasuredTurnHeights={recordMeasuredTurnHeights}
+            streamActionsRef={streamActionsRef}
+            artifacts={artifacts}
+            navHighlightTurnId={navHighlightTurnId}
+            editingTurnId={editingTurnId}
+            isRunning={Boolean(runningId)}
+            copiedCodeId={copiedCodeId}
+            copiedTurnId={copiedTurnId}
+            copiedUserId={copiedUserId}
+            editingInitialText={editingInitialText}
+            editingHasText={editingHasText}
+            editTextareaRef={editTextareaRef}
+            editComposingRef={editComposingRef}
+            onEditHasTextChange={handleEditHasTextChange}
+            onSyncEditTextareaHeight={syncEditTextareaHeight}
+            onStartEdit={startEditTurn}
+            onCancelEdit={cancelEditTurn}
+            onSubmitEdit={submitEditTurn}
+            onCopyText={copyText}
+            onPreviewAttachment={setPreviewAttachment}
+            onToggleTrace={handleToggleTurnTrace}
+            onOpenArtifact={openArtifact}
+            onRequestOpenExternalLink={requestOpenExternalLink}
+            onResolveApproval={handleResolveApproval}
+            onResolveQuestion={handleResolveQuestion}
+            onRegenerate={handleRegenerateTurn}
+          />
         )}
       </div>
 
@@ -1271,7 +2080,15 @@ function formatTurnProseForCopy(turn: ChatTurn): string {
   if (turn.proseBullets) {
     parts.push(...turn.proseBullets.map((b) => `- **${b.bold}**：${b.body}`));
   }
-  if (turn.streamChunks?.length) parts.push(turn.streamChunks.join(''));
+  const blockProse = (turn.blocks ?? [])
+    .filter((b): b is Extract<typeof b, { kind: 'prose' }> => b.kind === 'prose')
+    .map((b) => b.text)
+    .filter((t) => t.length > 0);
+  if (blockProse.length > 0) {
+    parts.push(blockProse.join('\n\n'));
+  } else if (turn.streamChunks?.length) {
+    parts.push(turn.streamChunks.join(''));
+  }
   return parts.join('\n\n');
 }
 
@@ -1376,6 +2193,7 @@ const InteractiveSurfaceStack = memo(function InteractiveSurfaceStack({
 interface TurnRowProps {
   turn: ChatTurn;
   artifacts: Record<string, ArtifactDoc>;
+  lateHydrated?: boolean;
   isNavTarget: boolean;
   isEditing: boolean;
   isRunning: boolean;
@@ -1396,7 +2214,7 @@ interface TurnRowProps {
     mode: { kind: 'code'; id: string } | { kind: 'turn'; id: string } | { kind: 'user'; id: string }
   ) => Promise<void>;
   onPreviewAttachment: (att: AttachmentItem) => void;
-  onToggleTrace: (turnId: string) => void;
+  onToggleTrace: (turnId: string, blockId?: string) => void;
   onOpenArtifact: (artifactId: string, options?: { viewMode?: 'source' | 'diff' }) => void;
   onRequestOpenExternalLink: (url: string, label?: string) => void;
   onResolveApproval: (turnId: string, approvalId: string, resolution: ApprovalResolution) => void;
@@ -1411,6 +2229,7 @@ interface TurnRowProps {
 const TurnRow = memo(function TurnRow({
   turn,
   artifacts,
+  lateHydrated = false,
   isNavTarget,
   isEditing,
   isRunning,
@@ -1435,11 +2254,25 @@ const TurnRow = memo(function TurnRow({
   onResolveQuestion,
   onRegenerate,
 }: TurnRowProps) {
-  const [expandedTraceSteps, setExpandedTraceSteps] = useState<Record<string, boolean>>({});
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [expandedCompactions, setExpandedCompactions] = useState<Record<string, boolean>>({});
+  const [isBubbleEntering, setIsBubbleEntering] = useState(() =>
+    Boolean(turn.justSentAt && Date.now() - turn.justSentAt < 800)
+  );
+
+  useEffect(() => {
+    if (!isBubbleEntering) return;
+    const timer = setTimeout(() => setIsBubbleEntering(false), 420);
+    return () => clearTimeout(timer);
+  }, [isBubbleEntering]);
+
+  const isStepExpanded = useCallback(
+    (stepId: string) => Boolean(expandedSteps[stepId]),
+    [expandedSteps]
+  );
 
   const handleToggleTraceStep = useCallback((stepId: string) => {
-    setExpandedTraceSteps((prev) => ({
+    setExpandedSteps((prev) => ({
       ...prev,
       [stepId]: !prev[stepId],
     }));
@@ -1474,12 +2307,19 @@ const TurnRow = memo(function TurnRow({
   );
 
   const streamedText = turn.streamChunks && turn.streamChunks.length > 0 ? turn.streamChunks.join('') : '';
+  const legacyRealStepCount = countRealTraceSteps(turn.traceSteps ?? []);
   const liveDirectionHint = turn.traceRunning
     ? deriveSmartWorkDirection(turn.traceSteps ?? [], undefined)
     : undefined;
   const traceHeadingText = turn.traceRunning
-    ? turn.currentFocus || turn.traceSummary
-    : turn.traceSummary;
+    ? turn.currentFocus || liveDirectionHint || turn.traceSummary
+    : turn.currentFocus || turn.traceSummary;
+  const legacyCompletedMeta =
+    !turn.traceRunning && turn.currentFocus
+      ? turn.traceSummary && turn.traceSummary !== turn.currentFocus
+        ? turn.traceSummary
+        : summarizeTraceSteps(turn.traceSteps ?? [])
+      : undefined;
   const showLiveSubhint = Boolean(
     turn.traceRunning &&
       turn.currentFocus &&
@@ -1488,7 +2328,7 @@ const TurnRow = memo(function TurnRow({
   );
 
   return (
-    <div className="turn" data-turn-id={turn.id}>
+    <div className={`turn${lateHydrated ? ' is-late-hydrated' : ''}`} data-turn-id={turn.id}>
       {turn.compactionsBefore?.map((banner) => (
         <CompactionBannerItem
           key={banner.id}
@@ -1498,7 +2338,16 @@ const TurnRow = memo(function TurnRow({
         />
       ))}
       <div className={`user-row${isEditing ? ' is-editing' : ''}`}>
-        <div className={`user-bubble-wrap${isEditing ? ' is-editing' : ''}`}>
+        <div
+          className={`user-bubble-wrap${isEditing ? ' is-editing' : ''}${
+            isBubbleEntering && !isEditing ? ' is-bubble-enter' : ''
+          }`}
+          onAnimationEnd={(e) => {
+            if (e.target === e.currentTarget && isBubbleEntering) {
+              setIsBubbleEntering(false);
+            }
+          }}
+        >
           {isEditing ? (
             <div className="user-edit-card">
               <textarea
@@ -1641,174 +2490,293 @@ const TurnRow = memo(function TurnRow({
         </div>
       </div>
 
-      {/* Whisper-quiet Collapsible Thinking & Tool Timeline */}
-      {turn.traceSummary && (
-        <div className={`trace-block${turn.traceOpen ? ' open' : ''}`}>
-          <button
-            type="button"
-            className="trace-toggle"
-            onClick={() => onToggleTrace(turn.id)}
-          >
-            {turn.traceRunning && turn.currentFocus ? (
-              <Compass size={14} strokeWidth={1.6} />
-            ) : (
-              <Lightbulb size={14} strokeWidth={1.5} />
-            )}
-            <span className={turn.traceRunning ? 'shimmer' : ''}>{traceHeadingText}</span>
-            {showLiveSubhint && (
-              <span className="trace-live-subhint truncate">{liveDirectionHint}</span>
-            )}
-            <ChevronDown className="chevron" size={13} strokeWidth={1.5} />
-          </button>
-          <div className="trace-timeline-shell">
-            <div className="trace-timeline-inner">
-              <div className="trace-timeline">
-                {(turn.traceSteps ?? []).map((step) =>
-                  step.kind === 'focus' ? (
-                    <div key={step.id} className="trace-phase-row">
-                      <Compass size={12} strokeWidth={1.7} />
-                      <span>{step.label}</span>
-                    </div>
-                  ) : (
-                    <TraceStepRow
-                      key={step.id}
-                      step={step}
-                      isExpanded={Boolean(expandedTraceSteps[step.id])}
-                      onToggle={handleToggleTraceStep}
-                      onOpenArtifact={onOpenArtifact}
-                      onRequestOpenExternalLink={onRequestOpenExternalLink}
-                    />
-                  )
-                )}
-                {turn.traceRunning &&
-                  !(turn.traceSteps ?? []).some((st) => st.status === 'running') && (
-                    <div className="trace-working-foot shimmer">
-                      {turn.currentFocus || '正在处理…'}
-                    </div>
-                  )}
-              </div>
+      {/* Chronological Interleaved Execution Timeline, Prose, Approvals, Questions & Surfaces */}
+      {turn.blocks ? (
+        <>
+          {turn.blocks.map((block, idx) => {
+            switch (block.kind) {
+              case 'trace':
+                return (
+                  <TraceGroupView
+                    key={block.id}
+                    turnId={turn.id}
+                    block={block}
+                    isStepExpanded={isStepExpanded}
+                    onToggleGroup={onToggleTrace}
+                    onToggleStep={handleToggleTraceStep}
+                    onOpenArtifact={onOpenArtifact}
+                    onRequestOpenExternalLink={onRequestOpenExternalLink}
+                  />
+                );
+              case 'prose':
+                return block.text.length > 0 ? (
+                  <article
+                    key={block.id}
+                    className="agent-prose agent-prose-segment"
+                    data-prose-block-id={block.id}
+                  >
+                    <ErrorBoundary
+                      variant="inline"
+                      resetKey={`${turn.id}_${block.id}`}
+                      fallbackText={block.text}
+                    >
+                      <MarkdownProse
+                        content={block.text}
+                        streaming={
+                          turn.status === 'streaming' &&
+                          !turn.traceRunning &&
+                          idx === turn.blocks!.length - 1
+                        }
+                        mode={turn.waterfall ? 'waterfall' : 'stream'}
+                      />
+                    </ErrorBoundary>
+                  </article>
+                ) : null;
+              case 'approval': {
+                const callSet = new Set(block.callIds);
+                const blockApprovals = (turn.approvals ?? []).filter((a) =>
+                  callSet.has(a.callId)
+                );
+                return blockApprovals.length > 0 ? (
+                  <ApprovalStack
+                    key={block.id}
+                    approvals={blockApprovals}
+                    onResolve={handleResolveTurnApproval}
+                  />
+                ) : null;
+              }
+              case 'question': {
+                const callSet = new Set(block.callIds);
+                const blockQuestions = (turn.questions ?? []).filter((q) =>
+                  callSet.has(q.callId)
+                );
+                return blockQuestions.length > 0 ? (
+                  <QuestionStack
+                    key={block.id}
+                    questions={blockQuestions}
+                    onResolve={handleResolveTurnQuestion}
+                  />
+                ) : null;
+              }
+              case 'surface': {
+                const idSet = new Set(block.surfaceIds);
+                const blockSurfaces = (turn.interactiveSurfaces ?? []).filter((s) =>
+                  idSet.has(s.id)
+                );
+                return blockSurfaces.length > 0 ? (
+                  <InteractiveSurfaceStack key={block.id} surfaces={blockSurfaces} />
+                ) : null;
+              }
+              case 'todo':
+                return turn.todoList && turn.todoList.items.length > 0 ? (
+                  <TodoChecklistCard key={block.id} todoList={turn.todoList} />
+                ) : null;
+              default:
+                return null;
+            }
+          })}
+
+          {turn.status === 'error' && turn.errorMessage && (
+            <div className="turn-error-banner" role="alert">
+              <span className="turn-error-text">{turn.errorMessage}</span>
+              {!isRunning && (
+                <button
+                  type="button"
+                  className="turn-error-retry-btn"
+                  onClick={() => onRegenerate(turn.id)}
+                >
+                  <RotateCcw size={12} strokeWidth={1.7} />
+                  <span>重试</span>
+                </button>
+              )}
             </div>
-          </div>
-        </div>
-      )}
-
-      {turn.todoList && turn.todoList.items.length > 0 && (
-        <TodoChecklistCard todoList={turn.todoList} />
-      )}
-
-      {/* Inline Minimalist Paper Approvals: collapsed 1-line history + active pending cards */}
-      {turn.approvals && turn.approvals.length > 0 && (
-        <ApprovalStack
-          approvals={turn.approvals}
-          onResolve={handleResolveTurnApproval}
-        />
-      )}
-
-      {/* Inline Interactive User Questions */}
-      {turn.questions && turn.questions.length > 0 && (
-        <QuestionStack
-          questions={turn.questions}
-          onResolve={handleResolveTurnQuestion}
-        />
-      )}
-
-      {beforeProseSurfaces.length > 0 && (
-        <InteractiveSurfaceStack surfaces={beforeProseSurfaces} />
-      )}
-
-      {/* Frameless Editorial Serif Response */}
-      <article className="agent-prose">
-        {turn.proseParagraphs?.map((p, idx) => (
-          <p key={idx}>{p}</p>
-        ))}
-
-        {turn.proseHeading && <h2>{turn.proseHeading}</h2>}
-
-        {turn.proseBullets && (
-          <ul>
-            {turn.proseBullets.map((b, idx) => (
-              <li key={idx}>
-                <strong>{b.bold}</strong>：{b.body}
-              </li>
-            ))}
-          </ul>
-        )}
-
-        {turn.table && (
-          <div className="editorial-table-wrap">
-            <table className="editorial-table">
-              <thead>
-                <tr>
-                  {turn.table.headers.map((h) => (
-                    <th key={h}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {turn.table.rows.map((row, rIdx) => (
-                  <tr key={rIdx}>
-                    {row.map((cell, cIdx) => (
-                      <td key={cIdx}>{cIdx === 0 ? <strong>{cell}</strong> : cell}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {turn.codeBlock && (
-          <div className="code-card">
-            <div className="code-header">
-              <span className="mono">{turn.codeBlock.title}</span>
+          )}
+        </>
+      ) : (
+        <>
+          {/* Legacy / Static Turn Fallback */}
+          {turn.traceSummary && (
+            <div className={`trace-block${turn.traceOpen ? ' open' : ''}`}>
               <button
                 type="button"
-                className="btn-ghost"
-                style={{ height: 22, fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                onClick={() => void onCopyText(turn.codeBlock!.code, { kind: 'code', id: turn.id })}
+                className="trace-toggle"
+                onClick={() => onToggleTrace(turn.id)}
               >
-                <CopyIconMorph copied={copiedCode} size={12} />
-                <span>{copiedCode ? '已复制' : '复制'}</span>
+                {turn.currentFocus ? (
+                  <Compass
+                    size={14}
+                    strokeWidth={1.6}
+                    className={`trace-toggle-ico${turn.traceRunning ? ' is-focus' : ''}`}
+                  />
+                ) : (
+                  <Lightbulb size={14} strokeWidth={1.5} className="trace-toggle-ico" />
+                )}
+                <span className={`trace-toggle-heading truncate${turn.traceRunning ? ' shimmer' : ''}`}>
+                  {traceHeadingText}
+                </span>
+                {showLiveSubhint && (
+                  <span className="trace-live-subhint truncate">{liveDirectionHint}</span>
+                )}
+                {turn.traceRunning && legacyRealStepCount > 0 && (
+                  <span className="trace-step-count mono">{legacyRealStepCount} 步</span>
+                )}
+                {legacyCompletedMeta && (
+                  <span className="trace-toggle-meta">· {legacyCompletedMeta}</span>
+                )}
+                <ChevronDown className="chevron" size={13} strokeWidth={1.5} />
               </button>
+              <div className="trace-timeline-shell">
+                <div className="trace-timeline-inner">
+                  {turn.traceOpen && (
+                    <div className="trace-timeline">
+                      {(turn.traceSteps ?? []).map((step) =>
+                        step.kind === 'focus' ? (
+                          <div key={step.id} className="trace-phase-row">
+                            <Compass size={12} strokeWidth={1.7} />
+                            <span>{step.label}</span>
+                          </div>
+                        ) : (
+                          <TraceStepRow
+                            key={step.id}
+                            step={step}
+                            isExpanded={isStepExpanded(step.id)}
+                            onToggle={handleToggleTraceStep}
+                            onOpenArtifact={onOpenArtifact}
+                            onRequestOpenExternalLink={onRequestOpenExternalLink}
+                          />
+                        )
+                      )}
+                      {turn.traceRunning &&
+                        !(turn.traceSteps ?? []).some((st) => st.status === 'running') && (
+                          <div className="trace-working-foot shimmer">
+                            {turn.currentFocus || liveDirectionHint || '正在处理…'}
+                          </div>
+                        )}
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
-            <HighlightedCode
-              code={turn.codeBlock.code}
-              language={turn.codeBlock.language}
-              streaming={turn.codeBlock.streaming}
+          )}
+
+          {turn.todoList && turn.todoList.items.length > 0 && (
+            <TodoChecklistCard todoList={turn.todoList} />
+          )}
+
+          {turn.approvals && turn.approvals.length > 0 && (
+            <ApprovalStack
+              approvals={turn.approvals}
+              onResolve={handleResolveTurnApproval}
             />
-          </div>
-        )}
+          )}
 
-        {/* Streamed Markdown prose with Demo-grade Ink Blur-Reveal & Spotlight Waterfall */}
-        {streamedText.length > 0 && (
-          <ErrorBoundary variant="inline" resetKey={turn.id} fallbackText={streamedText}>
-            <MarkdownProse
-              content={streamedText}
-              streaming={turn.status === 'streaming'}
-              mode={turn.waterfall ? 'waterfall' : 'stream'}
+          {turn.questions && turn.questions.length > 0 && (
+            <QuestionStack
+              questions={turn.questions}
+              onResolve={handleResolveTurnQuestion}
             />
-          </ErrorBoundary>
-        )}
+          )}
 
-        {afterProseSurfaces.length > 0 && (
-          <InteractiveSurfaceStack surfaces={afterProseSurfaces} />
-        )}
+          {beforeProseSurfaces.length > 0 && (
+            <InteractiveSurfaceStack surfaces={beforeProseSurfaces} />
+          )}
 
-        {turn.status === 'error' && turn.errorMessage && (
-          <div
-            style={{
-              borderLeft: '2px solid var(--status-danger)',
-              background: 'rgba(198, 67, 62, 0.06)',
-              padding: '10px 14px',
-              borderRadius: 'var(--radius-sm)',
-              fontSize: 13,
-              color: 'var(--status-danger)',
-            }}
-          >
-            {turn.errorMessage}
-          </div>
-        )}
-      </article>
+          {/* Frameless Editorial Serif Response */}
+          <article className="agent-prose">
+            {turn.proseParagraphs?.map((p, idx) => (
+              <p key={idx}>{p}</p>
+            ))}
+
+            {turn.proseHeading && <h2>{turn.proseHeading}</h2>}
+
+            {turn.proseBullets && (
+              <ul>
+                {turn.proseBullets.map((b, idx) => (
+                  <li key={idx}>
+                    <strong>{b.bold}</strong>：{b.body}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {turn.table && (
+              <div className="editorial-table-wrap">
+                <table className="editorial-table">
+                  <thead>
+                    <tr>
+                      {turn.table.headers.map((h) => (
+                        <th key={h}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {turn.table.rows.map((row, rIdx) => (
+                      <tr key={rIdx}>
+                        {row.map((cell, cIdx) => (
+                          <td key={cIdx}>{cIdx === 0 ? <strong>{cell}</strong> : cell}</td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {turn.codeBlock && (
+              <div className="code-card">
+                <div className="code-header">
+                  <span className="mono">{turn.codeBlock.title}</span>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ height: 22, fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    onClick={() => void onCopyText(turn.codeBlock!.code, { kind: 'code', id: turn.id })}
+                  >
+                    <CopyIconMorph copied={copiedCode} size={12} />
+                    <span>{copiedCode ? '已复制' : '复制'}</span>
+                  </button>
+                </div>
+                <HighlightedCode
+                  code={turn.codeBlock.code}
+                  language={turn.codeBlock.language}
+                  streaming={turn.codeBlock.streaming}
+                />
+              </div>
+            )}
+
+            {/* Streamed Markdown prose with Demo-grade Ink Blur-Reveal & Spotlight Waterfall */}
+            {streamedText.length > 0 && (
+              <ErrorBoundary variant="inline" resetKey={turn.id} fallbackText={streamedText}>
+                <MarkdownProse
+                  content={streamedText}
+                  streaming={turn.status === 'streaming'}
+                  mode={turn.waterfall ? 'waterfall' : 'stream'}
+                />
+              </ErrorBoundary>
+            )}
+
+            {afterProseSurfaces.length > 0 && (
+              <InteractiveSurfaceStack surfaces={afterProseSurfaces} />
+            )}
+
+            {turn.status === 'error' && turn.errorMessage && (
+              <div className="turn-error-banner" role="alert">
+                <span className="turn-error-text">{turn.errorMessage}</span>
+                {!isRunning && (
+                  <button
+                    type="button"
+                    className="turn-error-retry-btn"
+                    onClick={() => onRegenerate(turn.id)}
+                  >
+                    <RotateCcw size={12} strokeWidth={1.7} />
+                    <span>重试</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </article>
+        </>
+      )}
 
       <TurnOutputsOverview
         fileChanges={turn.fileChanges}

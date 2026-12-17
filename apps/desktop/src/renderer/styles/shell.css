@@ -1054,6 +1054,19 @@ body.sticky-prompt-mode .paper-sheet.has-paper-bg .user-bubble-actions {
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
 }
+.paper-sheet.has-paper-bg .todo-card,
+.paper-sheet.has-paper-bg .outputs-overview-card,
+.paper-sheet.has-paper-bg .question-card,
+.paper-sheet.has-paper-bg .question-resolved,
+.paper-sheet.has-paper-bg .interactive-card {
+  background: color-mix(in srgb, var(--bg-elevated) 46%, transparent);
+  border-color: color-mix(in srgb, var(--border-default) 68%, transparent);
+  backdrop-filter: blur(12px) saturate(135%);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+}
+.paper-sheet.has-paper-bg .interactive-stage {
+  background: color-mix(in srgb, var(--bg-canvas) 54%, transparent);
+}
 .paper-sheet.has-paper-bg .trace-reasoning-card,
 .paper-sheet.has-paper-bg .trace-tool-card,
 .paper-sheet.has-paper-bg .approval-history-detail-card {

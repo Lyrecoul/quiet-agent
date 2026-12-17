@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { unlink, writeFile } from 'node:fs/promises';
+import { open as openFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, shell } from 'electron';
 import {
@@ -26,6 +26,7 @@ import {
   DocumentValidationError,
   extractLeadingSkillInvocations,
   fetchModelsDevCatalog,
+  formatFriendlyNetworkError,
   generateConversationTitle,
   INTERACTIVE_TOOLS,
   isSearchProviderReady,
@@ -69,6 +70,8 @@ import {
   type ProviderConfig,
   type ProviderId,
   type RunEvent,
+  type ReadLocalFilePreviewInput,
+  type ReadLocalFilePreviewResult,
   type SandboxCapabilities,
   type SaveCanvasBackgroundInput,
   type SaveMcpServerInput,
@@ -1383,6 +1386,141 @@ function registerIpcHandlers(): void {
     if (!root) return [];
     return listWorkspaceFilesAsync(root, query ?? '', 40);
   });
+  ipcMain.handle(
+    'workspace:readFileForPreview',
+    async (_e, input: ReadLocalFilePreviewInput): Promise<ReadLocalFilePreviewResult> => {
+      const rawInput = (input?.filePath ?? '').trim();
+      if (!rawInput) {
+        return { ok: false, error: '文件路径为空，无法预览' };
+      }
+
+      const expanded = rawInput.startsWith('~/') || rawInput === '~'
+        ? join(homedir(), rawInput.slice(2))
+        : rawInput;
+
+      const projectRoot = input?.projectId ? storage.getProjectRootById(input.projectId) : undefined;
+      let targetPath = expanded;
+      if (!isAbsolute(expanded)) {
+        if (!projectRoot) {
+          return { ok: false, error: '当前项目未绑定本地目录，无法解析相对路径' };
+        }
+        targetPath = resolve(projectRoot, expanded);
+      } else {
+        targetPath = resolve(expanded);
+      }
+
+      const lowerNorm = targetPath.replace(/\\/g, '/').toLowerCase();
+      if (
+        lowerNorm.includes('/.ssh/') ||
+        lowerNorm.endsWith('/etc/shadow') ||
+        lowerNorm.endsWith('/etc/gshadow') ||
+        lowerNorm.endsWith('/secrets.enc.json')
+      ) {
+        return { ok: false, error: '出于安全策略限制，禁止预览敏感凭据文件' };
+      }
+
+      try {
+        const st = await stat(targetPath);
+        if (!st.isFile()) {
+          return { ok: false, error: '目标路径是目录或非常规文件，暂不支持文本预览' };
+        }
+
+        const MAX_PREVIEW_BYTES = 512 * 1024;
+        const readBytes = Math.min(st.size, MAX_PREVIEW_BYTES);
+        const fh = await openFile(targetPath, 'r');
+        let buf: Buffer;
+        try {
+          buf = Buffer.allocUnsafe(readBytes);
+          const { bytesRead } = await fh.read(buf, 0, readBytes, 0);
+          buf = buf.subarray(0, bytesRead);
+        } finally {
+          await fh.close();
+        }
+
+        const probeLen = Math.min(buf.length, 4096);
+        for (let i = 0; i < probeLen; i++) {
+          if (buf[i] === 0) {
+            return { ok: false, error: '该文件为二进制格式，暂不支持在侧边栏直接文本预览' };
+          }
+        }
+
+        const truncated = st.size > MAX_PREVIEW_BYTES;
+        let content = buf.toString('utf8');
+        if (truncated) {
+          content += `\n\n// …文件体积超过 512 KB，预览已截断（完整大小 ${Math.round(st.size / 1024)} KB）`;
+        }
+
+        const ext = targetPath.split('.').pop()?.toLowerCase() ?? '';
+        const langMap: Record<string, string> = {
+          ts: 'typescript',
+          tsx: 'tsx',
+          mts: 'typescript',
+          cts: 'typescript',
+          js: 'javascript',
+          jsx: 'jsx',
+          mjs: 'javascript',
+          cjs: 'javascript',
+          json: 'json',
+          css: 'css',
+          scss: 'css',
+          html: 'html',
+          htm: 'html',
+          xml: 'xml',
+          svg: 'xml',
+          md: 'markdown',
+          markdown: 'markdown',
+          mdx: 'markdown',
+          py: 'python',
+          rs: 'rust',
+          go: 'go',
+          java: 'java',
+          c: 'c',
+          h: 'c',
+          cpp: 'cpp',
+          cc: 'cpp',
+          hpp: 'cpp',
+          sh: 'bash',
+          bash: 'bash',
+          zsh: 'bash',
+          yaml: 'yaml',
+          yml: 'yaml',
+          toml: 'toml',
+          ini: 'ini',
+          sql: 'sql',
+          vue: 'html',
+          svelte: 'html',
+        };
+        const isMarkdown = ext === 'md' || ext === 'markdown' || ext === 'mdx';
+        const displayPath =
+          projectRoot && !relative(projectRoot, targetPath).startsWith('..')
+            ? relative(projectRoot, targetPath).replace(/\\/g, '/')
+            : targetPath;
+
+        return {
+          ok: true,
+          title: basename(targetPath),
+          resolvedPath: targetPath,
+          displayPath,
+          kind: isMarkdown ? 'markdown' : 'code',
+          language: langMap[ext] ?? 'text',
+          content,
+          truncated,
+        };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT') {
+          return { ok: false, error: `未找到本地文件：${rawInput}` };
+        }
+        if (code === 'EACCES' || code === 'EPERM') {
+          return { ok: false, error: `无权限读取该文件：${rawInput}` };
+        }
+        return {
+          ok: false,
+          error: `读取本地文件失败：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+  );
 
   ipcMain.handle('conversations:list', (_e, projectId?: string) => storage.listConversations(projectId));
   ipcMain.handle(
@@ -1956,7 +2094,7 @@ function registerIpcHandlers(): void {
               runId,
               conversationId: input.conversationId,
               code: 'network',
-              message: err instanceof Error ? err.message : String(err),
+              message: formatFriendlyNetworkError(err),
               retryable: true,
             });
           }

@@ -4,7 +4,6 @@ import {
   ArrowDown,
   ArrowUp,
   BookOpen,
-  Bot,
   FileCode2,
   GitBranch,
   MessageSquare,
@@ -14,7 +13,6 @@ import {
   ShieldOff,
   Sparkles,
   Square,
-  Terminal,
   X,
 } from 'lucide-react';
 import { DEFAULT_SANDBOX_POLICY, formatComplexityReasons } from '@quiet-agent/core';
@@ -102,6 +100,13 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [suggestIdx, setSuggestIdx] = useState(0);
   const [ctxCardOpen, setCtxCardOpen] = useState(false);
+  const [exitingDraft, setExitingDraft] = useState<{
+    id: number;
+    text: string;
+    scrollTop: number;
+    height: number;
+  } | null>(null);
+  const exitGhostTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ctxCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ctxLoadingRef = useRef(false);
 
@@ -144,7 +149,41 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
         clearTimeout(ctxCloseTimerRef.current);
         ctxCloseTimerRef.current = null;
       }
+      if (exitGhostTimerRef.current) {
+        clearTimeout(exitGhostTimerRef.current);
+        exitGhostTimerRef.current = null;
+      }
     };
+  }, []);
+
+  useEffect(() => {
+    if (draft.length > 0 && exitingDraft !== null) {
+      if (exitGhostTimerRef.current) {
+        clearTimeout(exitGhostTimerRef.current);
+        exitGhostTimerRef.current = null;
+      }
+      setExitingDraft(null);
+    }
+  }, [draft, exitingDraft]);
+
+  const triggerDraftExitGhost = useCallback((rawText: string) => {
+    if (!rawText.trim()) return;
+    const scrollTop = textareaRef.current?.scrollTop ?? 0;
+    const height = textareaRef.current?.clientHeight || 26;
+    if (exitGhostTimerRef.current) {
+      clearTimeout(exitGhostTimerRef.current);
+      exitGhostTimerRef.current = null;
+    }
+    setExitingDraft({
+      id: Date.now(),
+      text: rawText,
+      scrollTop,
+      height,
+    });
+    exitGhostTimerRef.current = setTimeout(() => {
+      exitGhostTimerRef.current = null;
+      setExitingDraft(null);
+    }, 280);
   }, []);
 
   // Detect active `/` slash command or `@` file mention trigger
@@ -420,7 +459,9 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
   const canSend = Boolean(draft.trim() || attachments.length > 0) && !runningId;
 
   const handleSubmit = async () => {
-    if (attachments.length === 0 && draft.trim() === '/title') {
+    const rawText = textareaRef.current?.value ?? draft;
+    if (attachments.length === 0 && rawText.trim() === '/title') {
+      triggerDraftExitGhost(rawText);
       setDraft('');
       if (!activeConvId) {
         showToast('当前尚无对话内容，无法生成标题');
@@ -429,6 +470,8 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       await generateConversationTitle(activeConvId, { force: true });
       return;
     }
+    if (!canSend) return;
+    triggerDraftExitGhost(rawText);
     await sendMessage();
   };
 
@@ -448,7 +491,7 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       )}
 
       <div
-        className="composer-island glass-island"
+        className={`composer-island glass-island${showEnvBar ? ' has-env-bar' : ''}`}
         id="composerIsland"
       >
         {/* Elevated Paper Popover for @ File Mentions & / Slash Commands */}
@@ -549,7 +592,7 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
           <div className="composer-caret-stage" ref={caretStageRef}>
             <textarea
               ref={textareaRef}
-              className="composer-textarea"
+              className={`composer-textarea${exitingDraft ? ' is-clearing-text' : ''}`}
               rows={1}
               defaultValue={draft}
               placeholder={
@@ -608,6 +651,32 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
                 }
               }}
             />
+            {exitingDraft && (
+              <div
+                key={exitingDraft.id}
+                className="composer-exit-ghost-clip"
+                style={{ height: exitingDraft.height + 10 }}
+                aria-hidden="true"
+              >
+                <div
+                  className="composer-exit-ghost-text"
+                  style={
+                    exitingDraft.scrollTop > 0
+                      ? { marginTop: -exitingDraft.scrollTop }
+                      : undefined
+                  }
+                  onAnimationEnd={() => {
+                    if (exitGhostTimerRef.current) {
+                      clearTimeout(exitGhostTimerRef.current);
+                      exitGhostTimerRef.current = null;
+                    }
+                    setExitingDraft(null);
+                  }}
+                >
+                  {exitingDraft.text}
+                </div>
+              </div>
+            )}
             <div className="office-caret-clip" aria-hidden="true">
               <div className="office-caret" ref={caretRef}>
                 <div className="office-caret-bar" />
@@ -633,43 +702,17 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
           </div>
 
           <div className="composer-toolbar-right">
-            {agentMode === 'task' ? (
-              <>
-                {!centered && (
-                  <button
-                    type="button"
-                    className="composer-mode-pill is-task"
-                    title="当前为自主任务模式（已启用本地工作区工具），点击切回纯对话模式"
-                    onClick={() => setAgentMode('chat')}
-                  >
-                    <Bot size={13} strokeWidth={1.6} />
-                    <span className="composer-mode-label">自主任务</span>
-                  </button>
-                )}
-                <PermissionSelector />
-              </>
-            ) : (
-              <button
-                type="button"
-                className="composer-mode-pill"
-                title="当前为纯对话模式（不挂载本地工作区工具），点击切换为自主任务模式"
-                onClick={() => setAgentMode('task')}
-              >
-                <MessageSquare size={12.5} strokeWidth={1.6} />
-                <span className="composer-mode-label">纯对话</span>
-              </button>
-            )}
+            <PermissionSelector />
 
             <BackgroundTasksPopover />
 
-            <button
-              type="button"
-              className={`canvas-icon-btn${showEnvBar ? ' active' : ''}`}
-              title="显示/隐藏底部工程环境条"
-              onClick={() => setShowEnvBar(!showEnvBar)}
-            >
-              <Terminal size={15} strokeWidth={1.5} />
-            </button>
+            {!centered && (
+              <ContextMeterTrigger
+                onOpen={openCtxCard}
+                onScheduleClose={scheduleCloseCtxCard}
+                onToggle={() => setCtxCardOpen((v) => !v)}
+              />
+            )}
 
             {runningId ? (
               <button
@@ -755,19 +798,14 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
                 )}
               </div>
               <div className="env-right">
-                <ContextMeterTrigger
-                  onOpen={openCtxCard}
-                  onScheduleClose={scheduleCloseCtxCard}
-                  onToggle={() => setCtxCardOpen((v) => !v)}
-                />
-                <span className="env-sep" aria-hidden="true" />
                 <button
                   type="button"
-                  className="btn-ghost env-hide-btn"
-                  style={{ height: 20, fontSize: 11, padding: '0 6px' }}
+                  className="env-close-btn"
+                  title="隐藏工程环境条"
+                  aria-label="隐藏工程环境条"
                   onClick={() => setShowEnvBar(false)}
                 >
-                  隐藏工程条
+                  <X size={12} strokeWidth={1.7} />
                 </button>
               </div>
             </div>

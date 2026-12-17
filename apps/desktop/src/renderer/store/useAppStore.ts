@@ -81,20 +81,36 @@ import {
   type WorkspaceProject,
 } from '@quiet-agent/core';
 import {
+  appendProseToBlocks,
+  AUTO_COLLAPSE_TRACE_STEP_LIMIT,
   conversationItemsToTurns,
+  countRealTraceSteps,
   deriveSmartWorkDirection,
+  ensureOpenTraceGroup,
+  ensureTodoBlock,
+  finalizeRunningTraceGroups,
+  findTraceStepInBlocks,
   formatCompactDuration,
+  formatToolInputPreview,
   INITIAL_PROJECTS,
   INITIAL_PROVIDERS,
   summarizeTraceSteps,
+  updateTraceStepInBlocks,
+  upsertApprovalBlock,
+  upsertQuestionBlock,
+  upsertSurfaceBlock,
   upsertTurnFileChange,
   type ApprovalItemState,
   type ChatTurn,
   type InteractiveSurfaceState,
   type QuestionItemState,
+  type TraceGroupBlock,
+  type TraceStepItem,
+  type TurnBlock,
 } from '../data/seedData';
 import { analyzeExternalLink } from '../components/ExternalLinkModal';
 import { DocumentAttachmentError, readFileAsAttachment } from '../utils/attachments';
+import { parseLocalFileHref } from '../utils/localLinks';
 
 export type ActivePopover =
   | null
@@ -196,12 +212,21 @@ const browserFixture = new FixtureProviderAdapter();
 let activeBrowserAbort: AbortController | null = null;
 const activeRunMeta = new Map<string, { convId: string; turnId: string }>();
 const terminatedRunIds = new Set<string>();
+const pendingToolArgsByCallId = new Map<string, { runId: string; argsJson: string }>();
 let pendingStartRun: { convId: string; tempTurnId: string } | null = null;
 let isStartingRun = false;
 let hydrateInFlight: Promise<void> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let canvasBgSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let cancelWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+let selectConvSecondaryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelPendingSelectConvSecondary(): void {
+  if (selectConvSecondaryTimer !== null) {
+    clearTimeout(selectConvSecondaryTimer);
+    selectConvSecondaryTimer = null;
+  }
+}
 
 const MAX_CACHED_CONVERSATIONS_IN_RENDERER = 12;
 const recentConvOrder: string[] = [];
@@ -366,20 +391,71 @@ function finalizeInterruptedTurn(
         ? '已中断'
         : '执行失败';
 
+  const finalizedBlocks: TurnBlock[] | undefined = turn.blocks
+    ? turn.blocks
+        .filter((b) => !(b.kind === 'trace' && b.steps.length === 0))
+        .map((b) => {
+          if (b.kind !== 'trace') return b;
+          const nextSteps = b.steps.map((st) => {
+            if (st.status !== 'running') return st;
+            if (st.kind === 'reasoning') {
+              return { ...st, status: 'done' as const };
+            }
+            const nextLabel = st.label
+              .replace(/^正在执行\s*/, isCancel ? '已中断 ' : '执行失败 ')
+              .replace(/^正在/, isCancel ? '已中断' : '执行失败');
+            return {
+              ...st,
+              label: nextLabel,
+              status: 'error' as const,
+              detail: st.detail || fallbackDetail,
+            };
+          });
+          return {
+            ...b,
+            running: false,
+            open: false,
+            userToggled: false,
+            steps: nextSteps,
+            summary: nextSteps.length > 0 ? summarizeTraceSteps(nextSteps) : b.summary,
+          };
+        })
+    : undefined;
+
   return {
     ...turn,
     status: nextStatus,
     traceRunning: false,
+    traceOpen: false,
     traceSummary: nextSummary,
     traceSteps: finalizedSteps,
+    ...(finalizedBlocks ? { blocks: finalizedBlocks } : {}),
+    activeTraceStepId: undefined,
     approvals: finalizedApprovals,
     questions: finalizedQuestions,
     ...(nextStatus === 'error' ? { errorMessage } : {}),
   };
 }
 
+function clearPendingToolArgsForRun(runId: string): void {
+  for (const [callId, entry] of pendingToolArgsByCallId.entries()) {
+    if (entry.runId === runId) {
+      pendingToolArgsByCallId.delete(callId);
+    }
+  }
+}
+
+function parsePendingArgsSafe(raw: string): Record<string, unknown> {
+  try {
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
 function markRunTerminated(runId: string): void {
   clearCancelWatchdog();
+  clearPendingToolArgsForRun(runId);
   activeRunMeta.delete(runId);
   terminatedRunIds.add(runId);
   if (terminatedRunIds.size > 64) {
@@ -508,6 +584,7 @@ interface AppState {
   setPlanReviewPolicy: (policy: PlanReviewPolicy) => void;
   setQueueBehavior: (behavior: QueueBehavior) => void;
   setShowEnvBar: (show: boolean) => void;
+  setAutoOpenArtifactPane: (enabled: boolean) => void;
   setAgentMode: (mode: AgentMode) => void;
 
   toggleSidebar: () => void;
@@ -620,12 +697,13 @@ interface AppState {
     questionId: string,
     resolution: UserQuestionResolution
   ) => void;
-  toggleTurnTrace: (convId: string, turnId: string) => void;
+  toggleTurnTrace: (convId: string, turnId: string, blockId?: string) => void;
   applyBackgroundTasks: (tasks: BackgroundTaskSnapshot[]) => void;
   stopBackgroundTask: (taskId: string) => Promise<void>;
   removeBackgroundTask: (taskId: string) => Promise<void>;
 
   openArtifact: (artifactId: string, options?: { viewMode?: 'source' | 'diff' }) => void;
+  openLocalFilePreview: (href: string, label?: string) => Promise<void>;
   setArtifactViewMode: (artifactId: string, mode: 'source' | 'diff') => void;
   closeArtifact: (artifactId: string) => void;
   createScratchArtifact: () => void;
@@ -1233,6 +1311,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ settings: { ...s.settings, showEnvBar } }));
     void window.quietAgent?.updateSettings?.({ showEnvBar });
   },
+  setAutoOpenArtifactPane: (autoOpenArtifactPane) => {
+    set((s) => ({ settings: { ...s.settings, autoOpenArtifactPane } }));
+    void window.quietAgent?.updateSettings?.({ autoOpenArtifactPane });
+  },
   setAgentMode: (activeAgentMode) => {
     const prev = get();
     if (prev.settings.activeAgentMode === activeAgentMode) return;
@@ -1247,10 +1329,6 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     set((s) => ({
       settings: { ...s.settings, activeAgentMode },
-      activePopover:
-        activeAgentMode === 'chat' && s.activePopover === 'permission'
-          ? null
-          : s.activePopover,
     }));
 
     if (hasActiveRunHere) {
@@ -1387,6 +1465,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectConversation: (convId) => {
     const conv = get().conversations.find((c) => c.id === convId);
     if (!conv) return;
+    cancelPendingSelectConvSecondary();
     touchRecentConv(convId);
     const needsLoad = Boolean(
       window.quietAgent?.getConversationItems && get().turnsByConv[convId] === undefined
@@ -1411,6 +1490,23 @@ export const useAppStore = create<AppState>((set, get) => ({
         artifacts: pruned.artifacts,
       };
     });
+
+    const runSecondaryConversationLoads = (targetConvId: string) => {
+      if (get().activeConvId !== targetConvId) return;
+      if (window.quietAgent?.listArtifacts) {
+        void window.quietAgent.listArtifacts(targetConvId).then((docs) => {
+          if (docs.length > 0) {
+            set((s) => {
+              const nextArtifacts = { ...s.artifacts };
+              for (const doc of docs) nextArtifacts[doc.id] = doc;
+              return { artifacts: nextArtifacts };
+            });
+          }
+        });
+      }
+      void get().refreshSessionAllowRules(targetConvId);
+      void get().refreshContextUsage(targetConvId);
+    };
 
     // Load persisted items & artifacts from Electron Main when switching conversations
     if (needsLoad && window.quietAgent?.getConversationItems) {
@@ -1448,24 +1544,20 @@ export const useAppStore = create<AppState>((set, get) => ({
           set((s) => ({
             loadingConvId: s.loadingConvId === convId ? null : s.loadingConvId,
           }));
+        })
+        .finally(() => {
+          runSecondaryConversationLoads(convId);
         });
+    } else {
+      selectConvSecondaryTimer = setTimeout(() => {
+        selectConvSecondaryTimer = null;
+        runSecondaryConversationLoads(convId);
+      }, 100);
     }
-    if (window.quietAgent?.listArtifacts) {
-      void window.quietAgent.listArtifacts(convId).then((docs) => {
-        if (docs.length > 0) {
-          set((s) => {
-            const nextArtifacts = { ...s.artifacts };
-            for (const doc of docs) nextArtifacts[doc.id] = doc;
-            return { artifacts: nextArtifacts };
-          });
-        }
-      });
-    }
-    void get().refreshSessionAllowRules(convId);
-    void get().refreshContextUsage(convId);
   },
 
   startNewConversation: () => {
+    cancelPendingSelectConvSecondary();
     set((s) => ({
       activeConvId: null,
       activePopover: null,
@@ -1480,7 +1572,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
-  startNewConversationInProject: (projectId) =>
+  startNewConversationInProject: (projectId) => {
+    cancelPendingSelectConvSecondary();
     set((s) => ({
       activeProjectId: projectId,
       activeConvId: null,
@@ -1494,7 +1587,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         historyTokens: 0,
         cacheHitRatio: 0,
       },
-    })),
+    }));
+  },
 
   renameConversation: (convId, newTitle) => {
     const clean = newTitle.trim();
@@ -2849,13 +2943,24 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  toggleTurnTrace: (convId, turnId) =>
+  toggleTurnTrace: (convId, turnId, blockId) =>
     set((s) => ({
       turnsByConv: {
         ...s.turnsByConv,
-        [convId]: (s.turnsByConv[convId] ?? []).map((t) =>
-          t.id === turnId ? { ...t, traceOpen: !t.traceOpen } : t
-        ),
+        [convId]: (s.turnsByConv[convId] ?? []).map((t) => {
+          if (t.id !== turnId) return t;
+          if (blockId && t.blocks) {
+            return {
+              ...t,
+              blocks: t.blocks.map((b) =>
+                b.kind === 'trace' && b.id === blockId
+                  ? { ...b, open: !b.open, userToggled: true }
+                  : b
+              ),
+            };
+          }
+          return { ...t, traceOpen: !t.traceOpen };
+        }),
       },
     })),
 
@@ -2897,6 +3002,78 @@ export const useAppStore = create<AppState>((set, get) => ({
           : {}),
       };
     }),
+
+  openLocalFilePreview: async (href, label) => {
+    const parsed = parseLocalFileHref(href);
+    if (!parsed) {
+      get().requestOpenExternalLink(href, label);
+      return;
+    }
+
+    const state = get();
+    const convId = state.activeConvId ?? 'scratch';
+    const normalizePathForMatch = (p: string) =>
+      p.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    const targetNorm = normalizePathForMatch(parsed.filePath);
+
+    const existingArtifact = Object.values(state.artifacts).find((art) => {
+      if (!art.filePath) return false;
+      const artNorm = normalizePathForMatch(art.filePath);
+      return (
+        artNorm === targetNorm ||
+        artNorm.endsWith(`/${targetNorm}`) ||
+        targetNorm.endsWith(`/${artNorm}`)
+      );
+    });
+
+    if (window.quietAgent?.readLocalFilePreview) {
+      const res = await window.quietAgent.readLocalFilePreview({
+        projectId: state.activeProjectId,
+        filePath: parsed.filePath,
+      });
+      if (res.ok && res.content !== undefined) {
+        const stableId =
+          existingArtifact?.id ??
+          `local_${normalizePathForMatch(res.resolvedPath ?? parsed.filePath).replace(/[^a-z0-9]+/g, '_').slice(-64)}`;
+        const baseDisplayPath = res.displayPath ?? parsed.filePath;
+        const displayPathWithLine = parsed.lineLabel
+          ? `${baseDisplayPath} · ${parsed.lineLabel}`
+          : baseDisplayPath;
+        const nextDoc: ArtifactDoc = {
+          id: stableId,
+          conversationId: existingArtifact?.conversationId ?? convId,
+          title: res.title ?? existingArtifact?.title ?? parsed.filePath.split(/[\\/]/).pop() ?? '本地文件',
+          kind: res.kind ?? 'code',
+          language: res.language ?? 'text',
+          filePath: displayPathWithLine,
+          content: res.content,
+          ...(existingArtifact?.diff ? { diff: existingArtifact.diff } : {}),
+          ...(existingArtifact?.changeType ? { changeType: existingArtifact.changeType } : {}),
+          ...(existingArtifact?.addedLines !== undefined ? { addedLines: existingArtifact.addedLines } : {}),
+          ...(existingArtifact?.removedLines !== undefined ? { removedLines: existingArtifact.removedLines } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+        set((s) => ({
+          artifacts: { ...s.artifacts, [stableId]: nextDoc },
+        }));
+        get().openArtifact(stableId, { viewMode: 'source' });
+        return;
+      }
+
+      if (existingArtifact) {
+        get().openArtifact(existingArtifact.id, { viewMode: 'source' });
+        return;
+      }
+      get().showToast(res.error ?? '无法在侧边栏预览该本地文件');
+      return;
+    }
+
+    if (existingArtifact) {
+      get().openArtifact(existingArtifact.id, { viewMode: 'source' });
+      return;
+    }
+    get().showToast('当前预览模式不支持读取本地文件系统');
+  },
 
   setArtifactViewMode: (artifactId, mode) =>
     set((s) => ({
@@ -3050,8 +3227,70 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
 
     switch (ev.type) {
+      case 'item.added':
+        if (ev.item.type === 'tool_call') {
+          pendingToolArgsByCallId.set(ev.item.callId, {
+            runId: ev.runId,
+            argsJson: ev.item.argumentsJson ?? '',
+          });
+        }
+        break;
+      case 'tool_call.arguments_delta': {
+        const prev = pendingToolArgsByCallId.get(ev.callId);
+        pendingToolArgsByCallId.set(ev.callId, {
+          runId: ev.runId,
+          argsJson: (prev?.argsJson ?? '') + ev.delta,
+        });
+        break;
+      }
       case 'reasoning.delta':
         patchTurn((t) => {
+          const prevBlocks = t.blocks ?? [];
+          const existingStep = findTraceStepInBlocks(prevBlocks, ev.itemId);
+          let nextBlocks: TurnBlock[];
+          let nextActiveStepId = t.activeTraceStepId;
+          if (existingStep) {
+            nextBlocks = updateTraceStepInBlocks(prevBlocks, ev.itemId, (st) => ({
+              ...st,
+              detail: (st.detail ?? '') + ev.delta,
+            }));
+            if (!existingStep.detail && ev.delta.length > 0 && !nextActiveStepId) {
+              nextActiveStepId = ev.itemId;
+            }
+          } else {
+            const ensured = ensureOpenTraceGroup(prevBlocks, ev.itemId, {
+              open: false,
+              running: true,
+              summary: '正在思考…',
+              inheritFocus: t.currentFocus,
+            });
+            const grp = ensured.blocks[ensured.groupIndex] as TraceGroupBlock;
+            const newStep: TraceStepItem = {
+              id: ev.itemId,
+              kind: 'reasoning',
+              label: '思考过程',
+              detail: ev.delta,
+              status: 'running',
+            };
+            const nextGrpSteps = [...grp.steps, newStep];
+            const effectiveFocus = grp.focus ?? t.currentFocus;
+            const nextOpen = grp.userToggled
+              ? grp.open
+              : countRealTraceSteps(nextGrpSteps) <= AUTO_COLLAPSE_TRACE_STEP_LIMIT;
+            ensured.blocks[ensured.groupIndex] = {
+              ...grp,
+              focus: effectiveFocus,
+              open: nextOpen,
+              running: true,
+              summary: deriveSmartWorkDirection(nextGrpSteps, effectiveFocus) ?? '正在思考…',
+              steps: nextGrpSteps,
+            };
+            nextBlocks = ensured.blocks;
+            if (ev.delta.length > 0) {
+              nextActiveStepId = ev.itemId;
+            }
+          }
+
           const prevSteps = t.traceSteps ?? [];
           const existingIdx = prevSteps.findIndex((st) => st.id === ev.itemId);
           let steps: typeof prevSteps;
@@ -3074,7 +3313,15 @@ export const useAppStore = create<AppState>((set, get) => ({
               },
             ];
           }
-          return { ...t, traceRunning: true, traceOpen: true, traceSummary: '正在思考…', traceSteps: steps };
+          return {
+            ...t,
+            traceRunning: true,
+            traceOpen: false,
+            traceSummary: deriveSmartWorkDirection(steps, t.currentFocus) ?? '正在思考…',
+            traceSteps: steps,
+            blocks: nextBlocks,
+            activeTraceStepId: nextActiveStepId,
+          };
         });
         break;
       case 'reasoning.completed':
@@ -3091,6 +3338,13 @@ export const useAppStore = create<AppState>((set, get) => ({
                 }
               : st
           ),
+          blocks: updateTraceStepInBlocks(t.blocks ?? [], ev.itemId, (st) => ({
+            ...st,
+            kind: 'reasoning',
+            status: 'done',
+            durationMs: ev.durationMs,
+            durationLabel: formatCompactDuration(ev.durationMs),
+          })),
         }));
         break;
       case 'approval.evaluating':
@@ -3109,12 +3363,18 @@ export const useAppStore = create<AppState>((set, get) => ({
           };
           if (existingIdx >= 0) list[existingIdx] = entry;
           else list.push(entry);
+          const evalSummary = `决策模型 (${ev.modelName}) 正在评估风险…`;
+          const nextBlocks = upsertApprovalBlock(t.blocks ?? [], ev.callId).map((b) =>
+            b.kind === 'trace' && b.running && b.steps.length === 0
+              ? { ...b, summary: evalSummary }
+              : b
+          );
           return {
             ...t,
             traceRunning: true,
-            traceOpen: true,
-            traceSummary: `决策模型 (${ev.modelName}) 正在评估风险…`,
+            traceSummary: evalSummary,
             approvals: list,
+            blocks: nextBlocks,
           };
         });
         break;
@@ -3146,14 +3406,20 @@ export const useAppStore = create<AppState>((set, get) => ({
           };
           if (existingIdx >= 0) list[existingIdx] = entry;
           else list.push(entry);
+          const waitSummary = ev.approval.bypassSandboxRequested
+            ? '等待审批：申请沙盒外运行'
+            : `等待审批：${ev.approval.toolName}`;
+          const nextBlocks = upsertApprovalBlock(t.blocks ?? [], ev.approval.callId).map((b) =>
+            b.kind === 'trace' && b.running && b.steps.length === 0
+              ? { ...b, summary: waitSummary }
+              : b
+          );
           return {
             ...t,
             traceRunning: true,
-            traceOpen: true,
-            traceSummary: ev.approval.bypassSandboxRequested
-              ? '等待审批：申请沙盒外运行'
-              : `等待审批：${ev.approval.toolName}`,
+            traceSummary: waitSummary,
             approvals: list,
+            blocks: nextBlocks,
           };
         });
         break;
@@ -3220,6 +3486,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           return {
             ...t,
             approvals: list,
+            blocks: upsertApprovalBlock(t.blocks ?? [], ev.callId),
           };
         });
         set((s) => {
@@ -3249,11 +3516,11 @@ export const useAppStore = create<AppState>((set, get) => ({
           return {
             ...t,
             traceRunning: true,
-            traceOpen: true,
             traceSummary: ev.question.spec.title
               ? `等待回答：${ev.question.spec.title}`
               : '等待您的回答…',
             questions: list,
+            blocks: upsertQuestionBlock(t.blocks ?? [], ev.question.callId),
           };
         });
         break;
@@ -3295,11 +3562,34 @@ export const useAppStore = create<AppState>((set, get) => ({
             existingIdx >= 0
               ? steps.map((st, idx) => (idx === existingIdx ? focusStep : st))
               : [...steps, focusStep];
+
+          const isStreaming = t.status === 'streaming';
+          const ensured = ensureOpenTraceGroup(t.blocks ?? [], ev.callId, {
+            open: false,
+            running: isStreaming,
+          });
+          const grp = ensured.blocks[ensured.groupIndex] as TraceGroupBlock;
+          const grpExistingIdx = grp.steps.findIndex((st) => st.id === ev.callId);
+          const nextGrpSteps =
+            grpExistingIdx >= 0
+              ? grp.steps.map((st, idx) => (idx === grpExistingIdx ? focusStep : st))
+              : [...grp.steps, focusStep];
+          const isLive = grp.running || isStreaming;
+          ensured.blocks[ensured.groupIndex] = {
+            ...grp,
+            focus: ev.focus,
+            running: isLive,
+            steps: nextGrpSteps,
+            summary: isLive ? ev.focus : grp.summary,
+          };
+
           return {
             ...t,
             currentFocus: ev.focus,
             traceSteps: nextSteps,
-            traceSummary: t.traceRunning ? ev.focus : t.traceSummary,
+            traceRunning: isStreaming ? true : t.traceRunning,
+            traceSummary: isStreaming ? ev.focus : t.traceSummary,
+            blocks: ensured.blocks,
           };
         });
         break;
@@ -3307,6 +3597,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         patchTurn((t) => ({
           ...t,
           todoList: ev.todoList,
+          blocks: ensureTodoBlock(t.blocks ?? [], turnId),
         }));
         break;
       case 'tool_call.started': {
@@ -3347,76 +3638,108 @@ export const useAppStore = create<AppState>((set, get) => ({
                                         : ev.toolName === 'search_attachment_document'
                                           ? '正在检索文档内容…'
                                           : ev.summaryLabel;
+        const rawArgs = pendingToolArgsByCallId.get(ev.callId)?.argsJson ?? '';
+        const parsedArgs = parsePendingArgsSafe(rawArgs);
+        const inputPreview = formatToolInputPreview(ev.toolName, parsedArgs);
         patchTurn((t) => {
           const cleanedTarget =
             ev.toolName === 'run_command'
               ? ev.fullCommand
               : ev.summaryLabel.replace(/^正在执行\s+/, '').trim();
-          const nextSteps = [
-            ...(t.traceSteps ?? []),
-            {
-              id: ev.callId,
-              kind: 'tool' as const,
-              toolName: ev.toolName,
-              targetLabel: cleanedTarget || undefined,
-              label: ev.summaryLabel,
-              fullCommand: ev.fullCommand,
-              status: 'running' as const,
-              sandboxed: ev.sandboxed,
-              sandboxBackend: ev.sandboxBackend,
-              parallelGroupId: ev.parallelGroupId,
-              parallelBatchSize: ev.parallelBatchSize,
-              backgroundTaskId: ev.backgroundTaskId,
-            },
-          ];
+          const newStep: TraceStepItem = {
+            id: ev.callId,
+            kind: 'tool',
+            toolName: ev.toolName,
+            targetLabel: cleanedTarget || undefined,
+            label: ev.summaryLabel,
+            fullCommand: ev.fullCommand,
+            inputPreview,
+            status: 'running',
+            sandboxed: ev.sandboxed,
+            sandboxBackend: ev.sandboxBackend,
+            parallelGroupId: ev.parallelGroupId,
+            parallelBatchSize: ev.parallelBatchSize,
+            backgroundTaskId: ev.backgroundTaskId,
+          };
+          const nextSteps = [...(t.traceSteps ?? []), newStep];
+
+          const ensured = ensureOpenTraceGroup(t.blocks ?? [], ev.callId, {
+            open: false,
+            running: true,
+            inheritFocus: t.currentFocus,
+          });
+          const grp = ensured.blocks[ensured.groupIndex] as TraceGroupBlock;
+          const existingGrpIdx = grp.steps.findIndex((st) => st.id === ev.callId);
+          const nextGrpSteps =
+            existingGrpIdx >= 0
+              ? grp.steps.map((st, idx) => (idx === existingGrpIdx ? newStep : st))
+              : [...grp.steps, newStep];
+          const effectiveFocus = grp.focus ?? t.currentFocus;
+          const nextOpen = grp.userToggled
+            ? grp.open
+            : countRealTraceSteps(nextGrpSteps) <= AUTO_COLLAPSE_TRACE_STEP_LIMIT;
+          ensured.blocks[ensured.groupIndex] = {
+            ...grp,
+            focus: effectiveFocus,
+            open: nextOpen,
+            running: true,
+            steps: nextGrpSteps,
+            summary: deriveSmartWorkDirection(nextGrpSteps, effectiveFocus) ?? runningHeadline,
+          };
+
           return {
             ...t,
             traceRunning: true,
-            traceOpen: true,
+            traceOpen: false,
             traceSummary:
               deriveSmartWorkDirection(nextSteps, t.currentFocus) ?? runningHeadline,
             traceSteps: nextSteps,
+            blocks: ensured.blocks,
+            activeTraceStepId: ev.callId,
           };
         });
         break;
       }
       case 'tool_call.completed':
+        pendingToolArgsByCallId.delete(ev.callId);
         patchTurn((t) => {
+          const prevBlocks = t.blocks ?? [];
           const isSilentMetaTool =
             ev.artifactId === undefined &&
-            t.traceSteps?.every((st) => st.id !== ev.callId) &&
-            (ev.summaryLabel === t.currentFocus ||
-              Boolean(ev.summaryLabel?.startsWith('更新任务清单')));
+            ev.fileChange === undefined &&
+            !findTraceStepInBlocks(prevBlocks, ev.callId) &&
+            (t.traceSteps?.every((st) => st.id !== ev.callId) ?? true);
           if (isSilentMetaTool) {
             return t;
           }
+          const applyCompleted = (st: TraceStepItem): TraceStepItem => ({
+            ...st,
+            kind: 'tool',
+            label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '已执行 '),
+            status: 'done',
+            detail: ev.outputPreview,
+            durationMs: ev.durationMs,
+            durationLabel: formatCompactDuration(ev.durationMs),
+            sandboxed: ev.sandboxed ?? st.sandboxed,
+            sandboxBackend: ev.sandboxBackend ?? st.sandboxBackend,
+            parallelGroupId: ev.parallelGroupId ?? st.parallelGroupId,
+            parallelBatchSize: ev.parallelBatchSize ?? st.parallelBatchSize,
+            backgroundTaskId: ev.backgroundTaskId ?? st.backgroundTaskId,
+            filePills: ev.artifactId
+              ? [{ label: get().artifacts[ev.artifactId]?.title ?? ev.artifactId, artifactId: ev.artifactId }]
+              : st.filePills,
+          });
           const nextSteps = (t.traceSteps ?? []).map((st) =>
-            st.id === ev.callId
-              ? {
-                  ...st,
-                  kind: 'tool' as const,
-                  label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '已执行 '),
-                  status: 'done' as const,
-                  detail: ev.outputPreview,
-                  durationMs: ev.durationMs,
-                  durationLabel: formatCompactDuration(ev.durationMs),
-                  sandboxed: ev.sandboxed ?? st.sandboxed,
-                  sandboxBackend: ev.sandboxBackend ?? st.sandboxBackend,
-                  parallelGroupId: ev.parallelGroupId ?? st.parallelGroupId,
-                  parallelBatchSize: ev.parallelBatchSize ?? st.parallelBatchSize,
-                  backgroundTaskId: ev.backgroundTaskId ?? st.backgroundTaskId,
-                  filePills: ev.artifactId
-                    ? [{ label: get().artifacts[ev.artifactId]?.title ?? ev.artifactId, artifactId: ev.artifactId }]
-                    : st.filePills,
-                }
-              : st
+            st.id === ev.callId ? applyCompleted(st) : st
           );
+          const nextBlocks = updateTraceStepInBlocks(prevBlocks, ev.callId, applyCompleted);
           const nextFileChanges = ev.fileChange
             ? upsertTurnFileChange(t.fileChanges, ev.fileChange, ev.diffPreview)
             : t.fileChanges;
           return {
             ...t,
             traceSteps: nextSteps,
+            blocks: nextBlocks,
             fileChanges: nextFileChanges,
             traceSummary: t.traceRunning
               ? deriveSmartWorkDirection(nextSteps, t.currentFocus) ?? t.traceSummary
@@ -3425,39 +3748,67 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
         break;
       case 'tool_call.failed':
+        pendingToolArgsByCallId.delete(ev.callId);
         patchTurn((t) => {
           const steps = t.traceSteps ? [...t.traceSteps] : [];
           const hasStep = steps.some((st) => st.id === ev.callId);
           const dur = formatCompactDuration(ev.durationMs);
+          const applyFailed = (st: TraceStepItem): TraceStepItem => ({
+            ...st,
+            kind: 'tool',
+            label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '执行失败 '),
+            status: 'error',
+            detail: ev.errorMessage,
+            durationMs: ev.durationMs ?? st.durationMs,
+            durationLabel: dur ?? st.durationLabel,
+          });
+          const newFailedStep: TraceStepItem = {
+            id: ev.callId,
+            kind: 'tool',
+            label: ev.summaryLabel ?? '工具调用未执行',
+            status: 'error',
+            detail: ev.errorMessage,
+            durationMs: ev.durationMs,
+            durationLabel: dur,
+          };
           const nextSteps = hasStep
-            ? steps.map((st) =>
-                st.id === ev.callId
-                  ? {
-                      ...st,
-                      kind: 'tool' as const,
-                      label: ev.summaryLabel ?? st.label.replace(/^正在执行\s*/, '执行失败 '),
-                      status: 'error' as const,
-                      detail: ev.errorMessage,
-                      durationMs: ev.durationMs ?? st.durationMs,
-                      durationLabel: dur ?? st.durationLabel,
-                    }
-                  : st
-              )
-            : [
-                ...steps,
-                {
-                  id: ev.callId,
-                  kind: 'tool' as const,
-                  label: ev.summaryLabel ?? '工具调用未执行',
-                  status: 'error' as const,
-                  detail: ev.errorMessage,
-                  durationMs: ev.durationMs,
-                  durationLabel: dur,
-                },
-              ];
+            ? steps.map((st) => (st.id === ev.callId ? applyFailed(st) : st))
+            : [...steps, newFailedStep];
+
+          const prevBlocks = t.blocks ?? [];
+          let nextBlocks: TurnBlock[];
+          let nextActiveStepId = t.activeTraceStepId;
+          if (findTraceStepInBlocks(prevBlocks, ev.callId)) {
+            nextBlocks = updateTraceStepInBlocks(prevBlocks, ev.callId, applyFailed);
+          } else {
+            const ensured = ensureOpenTraceGroup(prevBlocks, ev.callId, {
+              open: false,
+              running: true,
+              inheritFocus: t.currentFocus,
+            });
+            const grp = ensured.blocks[ensured.groupIndex] as TraceGroupBlock;
+            const nextGrpSteps = [...grp.steps, newFailedStep];
+            const effectiveFocus = grp.focus ?? t.currentFocus;
+            const nextOpen = grp.userToggled
+              ? grp.open
+              : countRealTraceSteps(nextGrpSteps) <= AUTO_COLLAPSE_TRACE_STEP_LIMIT;
+            ensured.blocks[ensured.groupIndex] = {
+              ...grp,
+              focus: effectiveFocus,
+              open: nextOpen,
+              running: true,
+              steps: nextGrpSteps,
+              summary: deriveSmartWorkDirection(nextGrpSteps, effectiveFocus) ?? grp.summary,
+            };
+            nextBlocks = ensured.blocks;
+            nextActiveStepId = ev.callId;
+          }
+
           return {
             ...t,
             traceSteps: nextSteps,
+            blocks: nextBlocks,
+            activeTraceStepId: nextActiveStepId,
             traceSummary: t.traceRunning
               ? deriveSmartWorkDirection(nextSteps, t.currentFocus) ?? t.traceSummary
               : t.traceSummary,
@@ -3465,10 +3816,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
         break;
       case 'artifact.upserted': {
-        const shouldAutoOpen =
-          ev.autoOpen ?? (ev.artifact.kind !== 'chart' && ev.artifact.kind !== 'widget');
+        const allowAutoOpen =
+          ev.autoOpen === true ||
+          (ev.autoOpen !== false &&
+            Boolean(get().settings.autoOpenArtifactPane) &&
+            ev.artifact.kind !== 'chart' &&
+            ev.artifact.kind !== 'widget');
         set((s) => {
-          const openArtifactIds = shouldAutoOpen
+          const openArtifactIds = allowAutoOpen
             ? s.openArtifactIds.includes(ev.artifact.id)
               ? s.openArtifactIds
               : [...s.openArtifactIds, ev.artifact.id]
@@ -3476,7 +3831,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           return {
             artifacts: { ...s.artifacts, [ev.artifact.id]: ev.artifact },
             openArtifactIds,
-            ...(shouldAutoOpen
+            ...(allowAutoOpen
               ? {
                   activeArtifactId: ev.artifact.id,
                   artifactPaneOpen: true,
@@ -3505,7 +3860,11 @@ export const useAppStore = create<AppState>((set, get) => ({
                 idx >= 0
                   ? existing.map((item, i) => (i === idx ? nextItem : item))
                   : [...existing, nextItem];
-              return { ...t, interactiveSurfaces: nextSurfaces };
+              return {
+                ...t,
+                interactiveSurfaces: nextSurfaces,
+                blocks: upsertSurfaceBlock(t.blocks ?? [], ev.artifact.id),
+              };
             });
           } catch {
             // Ignore malformed interactive artifact JSON
@@ -3515,6 +3874,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       case 'text.delta':
         patchTurn((t) => {
+          const prevBlocks = t.blocks ?? [];
+          const endsWithProse =
+            prevBlocks.length > 0 && prevBlocks[prevBlocks.length - 1]!.kind === 'prose';
+          if (!endsWithProse && ev.delta.trim().length === 0) {
+            return t;
+          }
           const prevText = t.streamChunks && t.streamChunks.length > 0 ? t.streamChunks.join('') : '';
           let sep = '';
           if (t.lastTextItemId && t.lastTextItemId !== ev.itemId && prevText.length > 0) {
@@ -3535,10 +3900,12 @@ export const useAppStore = create<AppState>((set, get) => ({
           const steps = t.traceSteps ?? [];
           return {
             ...t,
-            // Auto-collapse thinking timeline once prose starts appearing (DESIGN_SPEC Module 5)
+            // Auto-collapse active thinking timeline once prose starts appearing
             traceRunning: false,
             traceOpen: false,
             traceSummary: t.traceRunning ? summarizeTraceSteps(steps) : t.traceSummary,
+            blocks: appendProseToBlocks(prevBlocks, ev.itemId, ev.delta),
+            activeTraceStepId: undefined,
             streamChunks: [nextText],
             lastTextItemId: ev.itemId,
           };
@@ -3591,16 +3958,37 @@ export const useAppStore = create<AppState>((set, get) => ({
         break;
       case 'run.completed':
         markRunTerminated(ev.runId);
-        patchTurn((t) => ({
-          ...t,
-          status: 'completed',
-          finishReason: ev.finishReason,
-          traceRunning: false,
-          traceSummary:
-            ev.finishReason === 'tool_limit'
-              ? `${t.traceSummary ?? '已完成思考'} · 已达单轮工具上限`
-              : t.traceSummary,
-        }));
+        patchTurn((t) => {
+          let finalizedBlocks = finalizeRunningTraceGroups(t.blocks ?? [], {
+            collapse: true,
+            dropEmpty: true,
+          });
+          if (ev.finishReason === 'tool_limit') {
+            const lastTraceIdx = [...finalizedBlocks].reverse().findIndex((b) => b.kind === 'trace');
+            if (lastTraceIdx >= 0) {
+              const realIdx = finalizedBlocks.length - 1 - lastTraceIdx;
+              const grp = finalizedBlocks[realIdx] as TraceGroupBlock;
+              finalizedBlocks = finalizedBlocks.slice();
+              finalizedBlocks[realIdx] = {
+                ...grp,
+                summary: `${grp.summary ?? '已完成思考'} · 已达单轮工具上限`,
+              };
+            }
+          }
+          return {
+            ...t,
+            status: 'completed',
+            finishReason: ev.finishReason,
+            traceRunning: false,
+            traceOpen: false,
+            activeTraceStepId: undefined,
+            blocks: finalizedBlocks,
+            traceSummary:
+              ev.finishReason === 'tool_limit'
+                ? `${t.traceSummary ?? '已完成思考'} · 已达单轮工具上限`
+                : t.traceSummary,
+          };
+        });
         set((s) => ({
           runningId: s.runningId === ev.runId ? null : s.runningId,
           runningConvId: s.runningId === ev.runId ? null : s.runningConvId,
@@ -3622,6 +4010,30 @@ export const useAppStore = create<AppState>((set, get) => ({
           pendingQuestionConvId:
             s.pendingQuestionConvId === convId ? null : s.pendingQuestionConvId,
         }));
+        break;
+      case 'run.retrying':
+        patchTurn((t) => {
+          const retryMsg = `${ev.reason}，正在自动重试（${ev.attempt}/${ev.maxAttempts}）…`;
+          const prevBlocks = t.blocks ?? [];
+          let nextBlocks = prevBlocks;
+          const lastTraceIdx = [...prevBlocks].reverse().findIndex((b) => b.kind === 'trace');
+          if (lastTraceIdx >= 0) {
+            const realIdx = prevBlocks.length - 1 - lastTraceIdx;
+            const grp = prevBlocks[realIdx] as TraceGroupBlock;
+            if (grp.running) {
+              nextBlocks = prevBlocks.slice();
+              nextBlocks[realIdx] = {
+                ...grp,
+                summary: retryMsg,
+              };
+            }
+          }
+          return {
+            ...t,
+            traceSummary: retryMsg,
+            blocks: nextBlocks,
+          };
+        });
         break;
       case 'run.error':
         markRunTerminated(ev.runId);
@@ -3698,13 +4110,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       const tempTurnId = `turn_${Date.now()}`;
       const newTurn: ChatTurn = {
         id: tempTurnId,
+        clientKey: tempTurnId,
+        justSentAt: Date.now(),
         userText: prompt,
         attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
         timestamp: '刚刚',
         traceRunning: true,
-        traceOpen: true,
+        traceOpen: false,
         traceSummary: '正在分析请求…',
         traceSteps: [],
+        blocks: [
+          {
+            kind: 'trace',
+            id: `tg_init_${tempTurnId}`,
+            summary: '正在分析请求…',
+            running: true,
+            open: false,
+            steps: [],
+          },
+        ],
         streamChunks: [],
         waterfall: s.settings.outputMode === 'waterfall',
         status: 'streaming',
@@ -3777,15 +4201,29 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       const freshLocalId = `turn_${Date.now()}`;
+      const initialRegenSummary =
+        overridePrompt !== undefined ? '正在分析修改后的请求…' : '正在重新生成…';
       const resetTurn: ChatTurn = {
         id: freshLocalId,
+        clientKey: freshLocalId,
+        justSentAt: Date.now(),
         userText: nextPrompt,
         attachments: preservedAttachments.length > 0 ? preservedAttachments : undefined,
         timestamp: '刚刚',
         traceRunning: true,
-        traceOpen: true,
-        traceSummary: overridePrompt !== undefined ? '正在分析修改后的请求…' : '正在重新生成…',
+        traceOpen: false,
+        traceSummary: initialRegenSummary,
         traceSteps: [],
+        blocks: [
+          {
+            kind: 'trace',
+            id: `tg_init_${freshLocalId}`,
+            summary: initialRegenSummary,
+            running: true,
+            open: false,
+            steps: [],
+          },
+        ],
         streamChunks: [],
         waterfall: s.settings.outputMode === 'waterfall',
         status: 'streaming',
@@ -3914,9 +4352,7 @@ async function launchTurnRun(
         turnsByConv: {
           ...prev.turnsByConv,
           [convId]: (prev.turnsByConv[convId] ?? []).map((t) =>
-            t.id === tempTurnId
-              ? { ...t, status: 'error', traceRunning: false, errorMessage: msg }
-              : t
+            t.id === tempTurnId ? finalizeInterruptedTurn(t, 'error', msg) : t
           ),
         },
       }));

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { Code2, Columns2, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { MAX_WIDGET_HEIGHT, MIN_WIDGET_HEIGHT, type WidgetSpec } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
@@ -323,7 +324,7 @@ export const InteractiveWidgetCard = memo(function InteractiveWidgetCard({
 
           <button
             type="button"
-            className="interactive-tool-btn"
+            className={`interactive-tool-btn${copiedHtml ? ' is-copied' : ''}`}
             title={copiedHtml ? '已复制 HTML' : '复制 HTML 源码'}
             onClick={() => void handleCopyHtml()}
           >
@@ -350,24 +351,40 @@ export const InteractiveWidgetCard = memo(function InteractiveWidgetCard({
       )}
 
       <div className="interactive-stage">
-        {showSource ? (
-          <div className="widget-source-pre">
-            <HighlightedCode code={spec.html} language="html" />
-          </div>
-        ) : (
-          <div className="widget-iframe-wrap">
-            <iframe
-              key={resetEpoch}
-              ref={iframeRef}
-              title={spec.title}
-              sandbox="allow-scripts"
-              srcDoc={initialSrcDoc}
-              className="widget-iframe"
-              style={{ height: frameHeight }}
-              onLoad={pushLiveTheme}
-            />
-          </div>
-        )}
+        <AnimatePresence mode="wait" initial={false}>
+          {showSource ? (
+            <motion.div
+              key="widget-src"
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="widget-source-pre"
+            >
+              <HighlightedCode code={spec.html} language="html" />
+            </motion.div>
+          ) : (
+            <motion.div
+              key="widget-live"
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="widget-iframe-wrap"
+            >
+              <iframe
+                key={resetEpoch}
+                ref={iframeRef}
+                title={spec.title}
+                sandbox="allow-scripts"
+                srcDoc={initialSrcDoc}
+                className="widget-iframe"
+                style={{ height: frameHeight }}
+                onLoad={pushLiveTheme}
+              />
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
     </div>
   );

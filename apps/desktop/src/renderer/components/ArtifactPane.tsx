@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { BarChart3, Code2, FileText, SlidersHorizontal, X } from 'lucide-react';
+import { BarChart3, Code2, FileText, PanelRightOpen, SlidersHorizontal, X } from 'lucide-react';
 import type { ChartSpec, WidgetSpec } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
@@ -20,9 +20,11 @@ export function ArtifactPane() {
   const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
   const artifactPaneWidthPx = useAppStore((s) => s.artifactPaneWidthPx);
   const artifactViewModeById = useAppStore((s) => s.artifactViewModeById);
+  const autoOpenArtifactPane = useAppStore((s) => s.settings.autoOpenArtifactPane ?? false);
 
   const openArtifact = useAppStore((s) => s.openArtifact);
   const setArtifactViewMode = useAppStore((s) => s.setArtifactViewMode);
+  const setAutoOpenArtifactPane = useAppStore((s) => s.setAutoOpenArtifactPane);
   const closeArtifact = useAppStore((s) => s.closeArtifact);
   const toggleArtifactPane = useAppStore((s) => s.toggleArtifactPane);
   const setArtifactPaneWidth = useAppStore((s) => s.setArtifactPaneWidth);
@@ -231,6 +233,20 @@ export function ArtifactPane() {
             </div>
 
             <div className="artifact-header-actions">
+              <button
+                type="button"
+                className={`canvas-icon-btn${autoOpenArtifactPane ? ' active' : ''}`}
+                style={{ width: 26, height: 26 }}
+                aria-pressed={autoOpenArtifactPane}
+                title={
+                  autoOpenArtifactPane
+                    ? '自动弹出预览：已开启（生成或修改文件时自动展开分屏，点击关闭）'
+                    : '自动弹出预览：已关闭（仅点击链接或概览时展开，点击开启）'
+                }
+                onClick={() => setAutoOpenArtifactPane(!autoOpenArtifactPane)}
+              >
+                <PanelRightOpen size={13.5} strokeWidth={1.6} />
+              </button>
               <button
                 type="button"
                 className="canvas-icon-btn"

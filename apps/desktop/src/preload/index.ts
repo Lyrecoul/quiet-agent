@@ -125,6 +125,8 @@ const bridge: QuietAgentBridge = {
   pickLocalDirectory: () => ipcRenderer.invoke('dialog:pickDirectory'),
   listWorkspaceFiles: (projectId: string, query?: string) =>
     ipcRenderer.invoke('workspace:listFiles', projectId, query),
+  readLocalFilePreview: (input: { projectId?: string; filePath: string }) =>
+    ipcRenderer.invoke('workspace:readFileForPreview', input),
 
   listConversations: (projectId?: string) => ipcRenderer.invoke('conversations:list', projectId),
   createConversation: (input: {

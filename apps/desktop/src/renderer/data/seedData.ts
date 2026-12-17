@@ -30,6 +30,7 @@ export interface TraceStepItem {
   label: string;
   detail?: string;
   fullCommand?: string;
+  inputPreview?: string;
   status: 'running' | 'done' | 'error';
   durationMs?: number;
   durationLabel?: string;
@@ -40,6 +41,54 @@ export interface TraceStepItem {
   parallelBatchSize?: number;
   backgroundTaskId?: string;
 }
+
+export interface TraceGroupBlock {
+  kind: 'trace';
+  id: string;
+  summary?: string;
+  focus?: string;
+  running?: boolean;
+  open?: boolean;
+  userToggled?: boolean;
+  steps: TraceStepItem[];
+}
+
+export interface ProseBlock {
+  kind: 'prose';
+  id: string;
+  text: string;
+}
+
+export interface ApprovalBlock {
+  kind: 'approval';
+  id: string;
+  callIds: string[];
+}
+
+export interface QuestionBlock {
+  kind: 'question';
+  id: string;
+  callIds: string[];
+}
+
+export interface SurfaceBlock {
+  kind: 'surface';
+  id: string;
+  surfaceIds: string[];
+}
+
+export interface TodoBlock {
+  kind: 'todo';
+  id: string;
+}
+
+export type TurnBlock =
+  | TraceGroupBlock
+  | ProseBlock
+  | ApprovalBlock
+  | QuestionBlock
+  | SurfaceBlock
+  | TodoBlock;
 
 export interface TurnFileChangeItem {
   path: string;
@@ -92,6 +141,18 @@ function shortTargetName(raw?: string): string | undefined {
   return firstLine.length > 36 ? `${firstLine.slice(0, 35)}…` : firstLine;
 }
 
+export const AUTO_COLLAPSE_TRACE_STEP_LIMIT = 5;
+
+export function countRealTraceSteps(steps: readonly TraceStepItem[]): number {
+  let count = 0;
+  for (const st of steps) {
+    if (st.kind !== 'focus' && st.toolName !== 'update_focus' && st.toolName !== 'update_todos') {
+      count++;
+    }
+  }
+  return count;
+}
+
 export function deriveSmartWorkDirection(
   steps: readonly TraceStepItem[],
   currentFocus?: string
@@ -100,7 +161,49 @@ export function deriveSmartWorkDirection(
     return currentFocus.trim();
   }
   const running = steps.filter((st) => st.kind === 'tool' && st.status === 'running');
-  if (running.length === 0) return undefined;
+  if (running.length === 0) {
+    const completedTools = steps.filter((st) => st.kind === 'tool' && st.status !== 'running');
+    if (completedTools.length > 0) {
+      const editTools = completedTools.filter(
+        (st) => st.toolName === 'edit_file' || st.toolName === 'write_file'
+      );
+      if (editTools.length > 0) {
+        if (editTools.length === 1) {
+          const t = shortTargetName(editTools[0]!.targetLabel);
+          const base = t?.includes('/') || t?.includes('\\') ? t.split(/[\\/]/).pop() || t : t;
+          return base ? `已更新 · ${base}，正在整理…` : '已更新文件，正在整理…';
+        }
+        return `已修改 ${editTools.length} 处文件，正在继续处理…`;
+      }
+      const cmdTools = completedTools.filter((st) => st.toolName === 'run_command');
+      if (cmdTools.length > 0) {
+        return '已执行命令，正在分析结果…';
+      }
+      const readTools = completedTools.filter(
+        (st) =>
+          st.toolName === 'read_file' ||
+          st.toolName === 'list_dir' ||
+          st.toolName === 'grep_search' ||
+          st.toolName === 'search_web' ||
+          st.toolName === 'scrape_web' ||
+          st.toolName === 'read_attachment_pages' ||
+          st.toolName === 'search_attachment_document'
+      );
+      if (readTools.length > 0) {
+        if (readTools.length === 1) {
+          const t = shortTargetName(readTools[0]!.targetLabel);
+          const base = t?.includes('/') || t?.includes('\\') ? t.split(/[\\/]/).pop() || t : t;
+          return base ? `已查阅 · ${base}，正在分析…` : '已查阅资料，正在分析…';
+        }
+        return `已查阅 ${readTools.length} 处资料，正在分析…`;
+      }
+      return `已完成 ${completedTools.length} 步工具调用，正在整理…`;
+    }
+    if (steps.some((st) => st.kind === 'reasoning' && st.status === 'running')) {
+      return '正在思考分析…';
+    }
+    return undefined;
+  }
   if (running.length >= 2) {
     const readOnlyTools = new Set([
       'read_file',
@@ -267,6 +370,10 @@ export interface CompactionBannerState {
 
 export interface ChatTurn {
   id: string;
+  /** Stable React key across optimistic tempTurnId -> persisted turnId swap. */
+  clientKey?: string;
+  /** Epoch ms timestamp set when the user sends/edits a prompt to play the rise-in entrance once. */
+  justSentAt?: number;
   userText: string;
   attachments?: AttachmentItem[];
   timestamp: string;
@@ -274,6 +381,8 @@ export interface ChatTurn {
   traceRunning?: boolean;
   traceOpen?: boolean;
   traceSteps?: TraceStepItem[];
+  blocks?: TurnBlock[];
+  activeTraceStepId?: string;
   currentFocus?: string;
   todoList?: TodoListSpec;
   fileChanges?: TurnFileChangeItem[];
@@ -316,6 +425,307 @@ function parseArgsSafe(raw: string): Record<string, unknown> {
   }
 }
 
+function formatPreviewArgValue(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  let text: string;
+  if (typeof value === 'string') {
+    if (!value.trim()) return undefined;
+    text = value.replace(/\s+/g, ' ').trim();
+  } else if (typeof value === 'number' || typeof value === 'boolean') {
+    text = String(value);
+  } else {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      return undefined;
+    }
+    if (!text || text === '{}' || text === '[]') return undefined;
+  }
+  return text.length > 220 ? `${text.slice(0, 219)}…` : text;
+}
+
+/**
+ * Formats tool call arguments into a compact, readable `key: value` preview for expanded step details.
+ */
+export function formatToolInputPreview(
+  toolName: string,
+  args: Record<string, unknown>
+): string | undefined {
+  if (toolName === 'run_command') {
+    const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined;
+    return cwd ? `cwd: ${cwd}` : undefined;
+  }
+
+  const lines: string[] = [];
+  for (const [key, val] of Object.entries(args)) {
+    const formatted = formatPreviewArgValue(val);
+    if (formatted !== undefined) {
+      lines.push(`${key}: ${formatted}`);
+    }
+  }
+  if (lines.length === 0) return undefined;
+  const joined = lines.join('\n');
+  return joined.length > 600 ? `${joined.slice(0, 599)}…` : joined;
+}
+
+export function joinProseText(prevText: string, nextText: string): string {
+  if (!prevText) return nextText;
+  if (!nextText) return prevText;
+  const endsTwo = prevText.endsWith('\n\n');
+  const endsOne = !endsTwo && prevText.endsWith('\n');
+  const startsTwo = nextText.startsWith('\n\n');
+  const startsOne = !startsTwo && nextText.startsWith('\n');
+  const sep =
+    endsTwo || startsTwo
+      ? ''
+      : endsOne && startsOne
+        ? ''
+        : endsOne || startsOne
+          ? '\n'
+          : '\n\n';
+  return prevText + sep + nextText;
+}
+
+/**
+ * Finds or creates the active tail `TraceGroupBlock`, keeping an adjacent trailing `ApprovalBlock`
+ * paired beneath its trace group without splitting contiguous tool phases.
+ */
+export function ensureOpenTraceGroup(
+  blocks: readonly TurnBlock[],
+  idSeed: string,
+  options: { open: boolean; running: boolean; summary?: string; inheritFocus?: string }
+): { blocks: TurnBlock[]; groupIndex: number } {
+  const next = blocks.slice();
+  const lastIdx = next.length - 1;
+  const last = lastIdx >= 0 ? next[lastIdx] : undefined;
+
+  if (last?.kind === 'trace') {
+    next[lastIdx] = {
+      ...last,
+      running: options.running,
+      open: last.userToggled ? last.open : options.open ? true : last.open,
+      focus: last.focus ?? options.inheritFocus,
+      summary: last.summary ?? options.summary,
+    };
+    return { blocks: next, groupIndex: lastIdx };
+  }
+
+  if (last?.kind === 'approval') {
+    const prevIdx = lastIdx - 1;
+    const prev = prevIdx >= 0 ? next[prevIdx] : undefined;
+    if (prev?.kind === 'trace') {
+      next[prevIdx] = {
+        ...prev,
+        running: options.running,
+        open: prev.userToggled ? prev.open : options.open ? true : prev.open,
+        focus: prev.focus ?? options.inheritFocus,
+        summary: prev.summary ?? options.summary,
+      };
+      return { blocks: next, groupIndex: prevIdx };
+    }
+    if (options.running) {
+      for (let i = 0; i < next.length; i++) {
+        const b = next[i]!;
+        if (b.kind === 'trace' && b.running) {
+          next[i] = {
+            ...b,
+            running: false,
+            open: false,
+            userToggled: false,
+            summary: b.steps.length > 0 ? summarizeTraceSteps(b.steps) : b.summary,
+          };
+        }
+      }
+    }
+    const created: TraceGroupBlock = {
+      kind: 'trace',
+      id: `tg_${idSeed}`,
+      summary: options.summary,
+      focus: options.inheritFocus,
+      running: options.running,
+      open: options.open,
+      steps: [],
+    };
+    next.splice(lastIdx, 0, created);
+    return { blocks: next, groupIndex: lastIdx };
+  }
+
+  if (options.running) {
+    for (let i = 0; i < next.length; i++) {
+      const b = next[i]!;
+      if (b.kind === 'trace' && b.running) {
+        next[i] = {
+          ...b,
+          running: false,
+          open: false,
+          userToggled: false,
+          summary: b.steps.length > 0 ? summarizeTraceSteps(b.steps) : b.summary,
+        };
+      }
+    }
+  }
+
+  const created: TraceGroupBlock = {
+    kind: 'trace',
+    id: `tg_${idSeed}`,
+    summary: options.summary,
+    focus: options.inheritFocus,
+    running: options.running,
+    open: options.open,
+    steps: [],
+  };
+  next.push(created);
+  return { blocks: next, groupIndex: next.length - 1 };
+}
+
+/**
+ * Marks running trace groups as completed, optionally collapsing and pruning empty placeholders.
+ */
+export function finalizeRunningTraceGroups(
+  blocks: readonly TurnBlock[],
+  options?: { collapse?: boolean; dropEmpty?: boolean }
+): TurnBlock[] {
+  const collapse = options?.collapse !== false;
+  const dropEmpty = Boolean(options?.dropEmpty);
+  const out: TurnBlock[] = [];
+  for (const block of blocks) {
+    if (block.kind !== 'trace') {
+      out.push(block);
+      continue;
+    }
+    const nextRunning = false;
+    if (dropEmpty && countRealTraceSteps(block.steps) === 0) {
+      continue;
+    }
+    const finalizedSteps = block.steps;
+    const nextSummary =
+      finalizedSteps.length > 0 ? summarizeTraceSteps(finalizedSteps) : block.summary;
+    out.push({
+      ...block,
+      running: nextRunning,
+      summary: nextSummary,
+      ...(collapse && (block.running || !block.userToggled) ? { open: false, userToggled: false } : {}),
+    });
+  }
+  return out;
+}
+
+export function upsertApprovalBlock(blocks: readonly TurnBlock[], callId: string): TurnBlock[] {
+  if (blocks.some((b) => b.kind === 'approval' && b.callIds.includes(callId))) {
+    return blocks as TurnBlock[];
+  }
+  const next = blocks.slice();
+  const lastIdx = next.length - 1;
+  const last = lastIdx >= 0 ? next[lastIdx] : undefined;
+  if (last?.kind === 'approval') {
+    next[lastIdx] = { ...last, callIds: [...last.callIds, callId] };
+    return next;
+  }
+  next.push({ kind: 'approval', id: `ab_${callId}`, callIds: [callId] });
+  return next;
+}
+
+export function upsertQuestionBlock(blocks: readonly TurnBlock[], callId: string): TurnBlock[] {
+  if (blocks.some((b) => b.kind === 'question' && b.callIds.includes(callId))) {
+    return blocks as TurnBlock[];
+  }
+  const next = blocks.slice();
+  const lastIdx = next.length - 1;
+  const last = lastIdx >= 0 ? next[lastIdx] : undefined;
+  if (last?.kind === 'question') {
+    next[lastIdx] = { ...last, callIds: [...last.callIds, callId] };
+    return next;
+  }
+  next.push({ kind: 'question', id: `qb_${callId}`, callIds: [callId] });
+  return next;
+}
+
+export function upsertSurfaceBlock(blocks: readonly TurnBlock[], surfaceId: string): TurnBlock[] {
+  if (blocks.some((b) => b.kind === 'surface' && b.surfaceIds.includes(surfaceId))) {
+    return blocks as TurnBlock[];
+  }
+  const next = blocks.slice();
+  const lastIdx = next.length - 1;
+  const last = lastIdx >= 0 ? next[lastIdx] : undefined;
+  if (last?.kind === 'surface') {
+    next[lastIdx] = { ...last, surfaceIds: [...last.surfaceIds, surfaceId] };
+    return next;
+  }
+  next.push({ kind: 'surface', id: `sb_${surfaceId}`, surfaceIds: [surfaceId] });
+  return next;
+}
+
+export function ensureTodoBlock(blocks: readonly TurnBlock[], turnId: string): TurnBlock[] {
+  if (blocks.some((b) => b.kind === 'todo')) {
+    return blocks as TurnBlock[];
+  }
+  return [...blocks, { kind: 'todo', id: `todo_${turnId}` }];
+}
+
+export function appendProseToBlocks(
+  blocks: readonly TurnBlock[],
+  itemId: string,
+  delta: string
+): TurnBlock[] {
+  const next = finalizeRunningTraceGroups(blocks, { collapse: true, dropEmpty: true });
+  const lastIdx = next.length - 1;
+  const last = lastIdx >= 0 ? next[lastIdx] : undefined;
+  if (last?.kind === 'prose') {
+    const nextText = last.id === itemId ? last.text + delta : joinProseText(last.text, delta);
+    next[lastIdx] = { ...last, text: nextText };
+    return next;
+  }
+  next.push({ kind: 'prose', id: itemId, text: delta });
+  return next;
+}
+
+export function findTraceStepInBlocks(
+  blocks: readonly TurnBlock[],
+  stepId: string
+): TraceStepItem | undefined {
+  for (const block of blocks) {
+    if (block.kind !== 'trace') continue;
+    const found = block.steps.find((st) => st.id === stepId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export function updateTraceStepInBlocks(
+  blocks: readonly TurnBlock[],
+  stepId: string,
+  updater: (step: TraceStepItem) => TraceStepItem
+): TurnBlock[] {
+  let changed = false;
+  const next = blocks.map((block) => {
+    if (block.kind !== 'trace') return block;
+    const idx = block.steps.findIndex((st) => st.id === stepId);
+    if (idx < 0) return block;
+    changed = true;
+    const nextSteps = block.steps.slice();
+    nextSteps[idx] = updater(nextSteps[idx]!);
+    const nextSummary = block.running
+      ? deriveSmartWorkDirection(nextSteps, block.focus) ?? block.summary
+      : summarizeTraceSteps(nextSteps);
+    return {
+      ...block,
+      steps: nextSteps,
+      summary: nextSummary,
+    };
+  });
+  return changed ? next : (blocks as TurnBlock[]);
+}
+
+export function getAllTraceStepsFromBlocks(blocks: readonly TurnBlock[]): TraceStepItem[] {
+  const steps: TraceStepItem[] = [];
+  for (const block of blocks) {
+    if (block.kind === 'trace') {
+      steps.push(...block.steps);
+    }
+  }
+  return steps;
+}
+
 function formatTargetLabel(toolName: string, args: Record<string, unknown>): string {
   if (toolName === 'run_command') {
     const cmd = String(args.command ?? '');
@@ -339,6 +749,29 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
   let current: ChatTurn | null = null;
   let pendingLeadingCompactions: CompactionBannerState[] = [];
 
+  const finalizeCurrentBlocks = (turn: ChatTurn | null) => {
+    if (!turn?.blocks) return;
+    turn.blocks = turn.blocks
+      .filter((b) => !(b.kind === 'trace' && countRealTraceSteps(b.steps) === 0))
+      .map((b) =>
+        b.kind === 'trace'
+          ? {
+              ...b,
+              running: false,
+              open: false,
+              userToggled: false,
+              summary: b.steps.length > 0 ? summarizeTraceSteps(b.steps) : b.summary,
+            }
+          : b
+      );
+    turn.traceSteps = getAllTraceStepsFromBlocks(turn.blocks);
+    if (turn.traceSteps.length > 0) {
+      turn.traceSummary = summarizeTraceSteps(turn.traceSteps);
+    }
+    turn.traceOpen = false;
+    turn.traceRunning = false;
+  };
+
   for (const item of items) {
     if (item.type === 'compaction') {
       const banner: CompactionBannerState = {
@@ -360,12 +793,14 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
     }
 
     if (item.type === 'user_message') {
+      finalizeCurrentBlocks(current);
       current = {
         id: item.turnId,
         userText: item.text,
         attachments: item.attachments && item.attachments.length > 0 ? item.attachments : undefined,
         timestamp: new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         traceSteps: [],
+        blocks: [],
         approvals: [],
         questions: [],
         interactiveSurfaces: [],
@@ -381,18 +816,30 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
     if (!current) continue;
 
     if (item.type === 'reasoning' && item.text) {
-      current.traceSteps = [
-        ...(current.traceSteps ?? []),
-        {
-          id: item.id,
-          kind: 'reasoning',
-          label: '思考过程',
-          detail: item.text,
-          status: 'done',
-          durationMs: item.durationMs,
-          durationLabel: formatCompactDuration(item.durationMs),
-        },
-      ];
+      const step: TraceStepItem = {
+        id: item.id,
+        kind: 'reasoning',
+        label: '思考过程',
+        detail: item.text,
+        status: 'done',
+        durationMs: item.durationMs,
+        durationLabel: formatCompactDuration(item.durationMs),
+      };
+      const ensured = ensureOpenTraceGroup(current.blocks ?? [], item.id, {
+        open: false,
+        running: false,
+      });
+      const grp = ensured.blocks[ensured.groupIndex] as TraceGroupBlock;
+      const nextSteps = [...grp.steps, step];
+      ensured.blocks[ensured.groupIndex] = {
+        ...grp,
+        steps: nextSteps,
+        summary: summarizeTraceSteps(nextSteps),
+        open: false,
+        running: false,
+      };
+      current.blocks = ensured.blocks;
+      current.traceSteps = [...(current.traceSteps ?? []), step];
       current.traceSummary = summarizeTraceSteps(current.traceSteps);
       current.traceOpen = false;
     } else if (item.type === 'tool_call') {
@@ -401,16 +848,29 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         const focusNorm = normalizeFocusUpdate(parsedArgs);
         if (focusNorm.ok) {
           current.currentFocus = focusNorm.value.focus;
-          current.traceSteps = [
-            ...(current.traceSteps ?? []),
-            {
-              id: item.callId,
-              kind: 'focus',
-              toolName: 'update_focus',
-              label: focusNorm.value.focus,
-              status: 'done',
-            },
-          ];
+          const focusStep: TraceStepItem = {
+            id: item.callId,
+            kind: 'focus',
+            toolName: 'update_focus',
+            label: focusNorm.value.focus,
+            status: 'done',
+          };
+          const ensured = ensureOpenTraceGroup(current.blocks ?? [], item.callId, {
+            open: false,
+            running: false,
+          });
+          const grp = ensured.blocks[ensured.groupIndex] as TraceGroupBlock;
+          const nextSteps = [...grp.steps, focusStep];
+          ensured.blocks[ensured.groupIndex] = {
+            ...grp,
+            focus: focusNorm.value.focus,
+            steps: nextSteps,
+            summary: summarizeTraceSteps(nextSteps),
+            open: false,
+            running: false,
+          };
+          current.blocks = ensured.blocks;
+          current.traceSteps = [...(current.traceSteps ?? []), focusStep];
           current.traceSummary = summarizeTraceSteps(current.traceSteps);
           current.traceOpen = false;
         }
@@ -420,6 +880,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         const todoNorm = normalizeTodoListSpec(parsedArgs);
         if (todoNorm.ok) {
           current.todoList = todoNorm.value;
+          current.blocks = ensureTodoBlock(current.blocks ?? [], current.id);
         }
         continue;
       }
@@ -427,6 +888,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         item.toolName === 'run_command' && typeof parsedArgs.command === 'string'
           ? parsedArgs.command.trim()
           : undefined;
+      const inputPreview = formatToolInputPreview(item.toolName, parsedArgs);
       const targetLabel =
         item.toolName === 'run_command'
           ? fullCommand
@@ -467,27 +929,40 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         item.status === 'streaming_args'
           ? '工具调用已中断，未完成执行。'
           : undefined;
-      current.traceSteps = [
-        ...(current.traceSteps ?? []),
-        {
-          id: item.callId,
-          kind: 'tool',
-          toolName: item.toolName,
-          targetLabel,
-          label: stepLabel,
-          fullCommand,
-          detail: fallbackDetail,
-          status: isErrorOrInterrupted ? 'error' : 'done',
-          durationMs: item.durationMs,
-          durationLabel: formatCompactDuration(item.durationMs),
-          sandboxed: item.sandboxed,
-          sandboxBackend: item.sandboxBackend,
-          filePills: item.artifactId ? [{ label: item.artifactId, artifactId: item.artifactId }] : undefined,
-          parallelGroupId: item.parallelGroupId,
-          parallelBatchSize: item.parallelBatchSize,
-          backgroundTaskId: item.backgroundTaskId,
-        },
-      ];
+      const toolStep: TraceStepItem = {
+        id: item.callId,
+        kind: 'tool',
+        toolName: item.toolName,
+        targetLabel,
+        label: stepLabel,
+        fullCommand,
+        inputPreview,
+        detail: fallbackDetail,
+        status: isErrorOrInterrupted ? 'error' : 'done',
+        durationMs: item.durationMs,
+        durationLabel: formatCompactDuration(item.durationMs),
+        sandboxed: item.sandboxed,
+        sandboxBackend: item.sandboxBackend,
+        filePills: item.artifactId ? [{ label: item.artifactId, artifactId: item.artifactId }] : undefined,
+        parallelGroupId: item.parallelGroupId,
+        parallelBatchSize: item.parallelBatchSize,
+        backgroundTaskId: item.backgroundTaskId,
+      };
+      const ensured = ensureOpenTraceGroup(current.blocks ?? [], item.callId, {
+        open: false,
+        running: false,
+      });
+      const grp = ensured.blocks[ensured.groupIndex] as TraceGroupBlock;
+      const nextSteps = [...grp.steps, toolStep];
+      ensured.blocks[ensured.groupIndex] = {
+        ...grp,
+        steps: nextSteps,
+        summary: summarizeTraceSteps(nextSteps),
+        open: false,
+        running: false,
+      };
+      current.blocks = ensured.blocks;
+      current.traceSteps = [...(current.traceSteps ?? []), toolStep];
 
       if (item.approvalAudit) {
         const isAuto = item.approvalAudit.decision === 'auto_approved';
@@ -524,6 +999,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
                 : undefined,
           },
         ];
+        current.blocks = upsertApprovalBlock(current.blocks, item.callId);
       }
 
       current.traceSummary = summarizeTraceSteps(current.traceSteps);
@@ -563,6 +1039,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
                   : undefined,
             },
           ];
+          current.blocks = upsertQuestionBlock(current.blocks, item.callId);
         }
       } else if (
         (item.toolName === 'render_chart' || item.toolName === 'render_widget') &&
@@ -588,6 +1065,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
                 },
               ];
             }
+            current.blocks = upsertSurfaceBlock(current.blocks, artId);
           }
         } else {
           const widgetNorm = normalizeWidgetSpec(parsedArgs);
@@ -606,6 +1084,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
                 },
               ];
             }
+            current.blocks = upsertSurfaceBlock(current.blocks, artId);
           }
         }
       }
@@ -617,11 +1096,19 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         const isWebTool =
           targetStep.toolName === 'search_web' || targetStep.toolName === 'scrape_web';
         const limit = isWebTool ? 32_000 : 8_000;
-        targetStep.detail =
+        const formattedDetail =
           item.outputText.length > limit
             ? `${item.outputText.slice(0, limit)}\n…（输出已截断）`
             : item.outputText;
+        targetStep.detail = formattedDetail;
         if (item.isError) targetStep.status = 'error';
+        if (current.blocks) {
+          current.blocks = updateTraceStepInBlocks(current.blocks, item.callId, (st) => ({
+            ...st,
+            detail: formattedDetail,
+            ...(item.isError ? { status: 'error' as const } : {}),
+          }));
+        }
       }
       if (item.toolName === 'ask_user_question' && current.questions) {
         const parsedRes = parseQuestionResolutionFromToolOutput(item.outputText);
@@ -640,21 +1127,26 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
             : q
         );
       }
-    } else if (item.type === 'assistant_message' && item.text) {
-      const existing = current.streamChunks ?? [];
-      if (existing.length > 0) {
-        const prev = existing[existing.length - 1]!;
-        const sep =
-          prev.endsWith('\n\n') || item.text.startsWith('\n\n')
-            ? ''
-            : prev.endsWith('\n') || item.text.startsWith('\n')
-              ? '\n'
-              : '\n\n';
-        current.streamChunks = sep ? [...existing, sep, item.text] : [...existing, item.text];
-      } else {
-        current.streamChunks = [item.text];
+    } else if (item.type === 'assistant_message') {
+      if (item.text) {
+        const existing = current.streamChunks ?? [];
+        if (existing.length > 0) {
+          const prev = existing[existing.length - 1]!;
+          const sep =
+            prev.endsWith('\n\n') || item.text.startsWith('\n\n')
+              ? ''
+              : prev.endsWith('\n') || item.text.startsWith('\n')
+                ? '\n'
+                : '\n\n';
+          current.streamChunks = sep ? [...existing, sep, item.text] : [...existing, item.text];
+        } else {
+          current.streamChunks = [item.text];
+        }
+        current.lastTextItemId = item.id;
+        if (item.text.trim().length > 0) {
+          current.blocks = appendProseToBlocks(current.blocks ?? [], item.id, item.text);
+        }
       }
-      current.lastTextItemId = item.id;
       if (item.status === 'error' && item.errorMessage) {
         current.status = 'error';
         current.errorMessage = item.errorMessage;
@@ -662,5 +1154,6 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
     }
   }
 
+  finalizeCurrentBlocks(current);
   return turns;
 }

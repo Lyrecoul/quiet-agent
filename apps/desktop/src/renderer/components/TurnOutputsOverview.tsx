@@ -185,9 +185,13 @@ export const TurnOutputsOverview = memo(function TurnOutputsOverview({
                     </div>
                   </div>
 
-                  {diffText && isDiffOpen && (
-                    <div className="output-inline-diff-wrap">
-                      <UnifiedDiffView diff={diffText} />
+                  {diffText && (
+                    <div className={`output-diff-shell${isDiffOpen ? ' open' : ''}`} aria-hidden={!isDiffOpen}>
+                      <div className="output-diff-inner">
+                        <div className="output-inline-diff-wrap">
+                          <UnifiedDiffView diff={diffText} />
+                        </div>
+                      </div>
                     </div>
                   )}
                 </div>

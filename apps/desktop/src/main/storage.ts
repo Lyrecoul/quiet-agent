@@ -257,6 +257,10 @@ export class LocalHarnessStorage {
         typeof storedSettings.autoPanguSpacing === 'boolean'
           ? storedSettings.autoPanguSpacing
           : DEFAULT_USER_SETTINGS.autoPanguSpacing,
+      autoOpenArtifactPane:
+        typeof storedSettings.autoOpenArtifactPane === 'boolean'
+          ? storedSettings.autoOpenArtifactPane
+          : DEFAULT_USER_SETTINGS.autoOpenArtifactPane,
       sandbox: {
         ...DEFAULT_SANDBOX_POLICY,
         ...(storedSettings.sandbox ?? {}),

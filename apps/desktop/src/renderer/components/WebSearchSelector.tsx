@@ -37,7 +37,6 @@ export function WebSearchSelector() {
 
   return (
     <div className="search-anchor-wrap">
-      <span className="composer-toolbar-sep" aria-hidden="true" />
       <div className="perm-aligned-anchor">
         <div
           className={`search-split-pill${isOpen ? ' open' : ''}${isOn ? ' is-active' : ''}`}
