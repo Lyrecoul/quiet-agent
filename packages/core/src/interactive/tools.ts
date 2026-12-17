@@ -220,7 +220,7 @@ export const INTERACTIVE_TOOLS: LocalToolDefinition[] = [
   {
     name: 'update_focus',
     description:
-      'Update the concise live status headline shown above running tool calls (3-8 words describing your high-level goal for the current phase, e.g. "排查路由拦截与状态同步" or "Inspecting auth token refresh flow"). Call in parallel with the first tool call of a new phase on multi-step tasks (3+ tool calls); skip for trivial single-step lookups.',
+      'Update the concise live status headline shown above running tool calls (3-8 words describing your high-level goal for the current phase, e.g. "排查路由拦截与状态同步" or "Inspecting auth token refresh flow"). Call in parallel with the first tool call of a new phase on multi-step tasks (2+ tool calls); skip for trivial single-step lookups.',
     defaultRisk: 'interactive',
     concurrency: 'shared',
     parameters: {
@@ -288,7 +288,7 @@ Quiet Agent provides five safe, zero-approval interactive UI tools available in 
 1. \`ask_user_question\`: Present structured single-select, multi-select, or open text questions when requirements are ambiguous, design trade-offs need confirmation, or interactive clarification saves back-and-forth turns. Keep questions concise and mark the best default option with \`recommended: true\` when helpful.
 2. \`render_chart\`: Render interactive SVG charts (\`line\`, \`bar\`, \`area\`, \`pie\`, \`donut\`, \`scatter\`, \`radar\`) inline with hover readouts, legend filtering, data table view, CSV copy, and SVG export. Prefer \`render_chart\` over static ASCII charts whenever presenting quantitative comparisons, trends, or distributions.
 3. \`render_widget\`: Render self-contained interactive HTML/SVG/CSS/JS widgets (simulators, calculators, interactive explorers, visualizers) in a sandboxed iframe. Never load external scripts/fonts/CDNs (strict offline CSP is active) and never use \`alert()\`, \`confirm()\`, or \`prompt()\`. Style widgets cleanly with Quiet Agent's injected paper CSS variables (\`--bg-canvas\`, \`--bg-surface\`, \`--text-primary\`, \`--text-secondary\`, \`--text-muted\`, \`--border-subtle\`, \`--border-default\`, \`--accent\`, \`--accent-fg\`, \`--accent-soft\`, \`--font-sans\`, \`--font-mono\`, \`--chart-1\`..\`--chart-6\`).
-4. \`update_focus\`: On multi-step tasks (3+ tool calls), call in parallel alongside the first tool call of a new phase to show a concise high-level working direction headline in the conversation's language (update when transitioning between phases such as investigating -> editing -> verifying; skip for trivial 1-step replies).
+4. \`update_focus\`: On multi-step tasks (2+ tool calls), call in parallel alongside the first tool call of a new phase to show a concise high-level working direction headline in the conversation's language (update when transitioning between phases such as investigating -> editing -> verifying; skip for trivial 1-step replies).
 5. \`update_todos\`: When carrying out a structured multi-step task or plan (3-12 steps), call in parallel with the first tool call of a step to keep a live checklist card updated in the conversation. Always pass the full ordered list, marking active step(s) \`in_progress\` and completed steps \`done\` (then mark all \`done\` before your final reply; skip for simple Q&A).
 </interactive_ui_tools>`;
 }

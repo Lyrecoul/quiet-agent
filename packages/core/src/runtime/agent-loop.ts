@@ -41,8 +41,15 @@ import type {
 import {
   isNonTerminalToolStatus,
   type ProviderAdapter,
+  type ProviderStreamRequest,
   type ResolvedCredentials,
 } from '../providers/adapter.js';
+import {
+  formatFriendlyNetworkError,
+  isRetryableNetworkError,
+  isTimeoutError,
+  sleepAbortable,
+} from '../shared/http.js';
 import { detectSandboxCapabilities } from '../sandbox/sandbox.js';
 import {
   formatQuestionResolutionForModel,
@@ -160,6 +167,10 @@ export interface AgentLoopParams {
   autoCompact?: boolean;
   /** Fraction of model context window that triggers auto-compaction (default: 0.80). */
   autoCompactThreshold?: number;
+  /** Maximum automatic retries for transient timeouts/network/5xx/429 errors before emitting output (default: 3). */
+  maxRetries?: number;
+  /** Base exponential backoff delay in ms for automatic retries (default: 1200). */
+  retryBaseDelayMs?: number;
   maxSteps?: number;
   signal: AbortSignal;
   onPersistItem?: (item: ConversationItem, options?: { streaming?: boolean }) => void;
@@ -377,6 +388,8 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   const persistentRules: ApprovalRule[] = [...(params.persistentRules ?? [])];
   const sandboxCaps = params.sandboxCapabilities ?? detectSandboxCapabilities();
   const maxSteps = params.maxSteps ?? 24;
+  const maxRetries = Math.max(0, params.maxRetries ?? 3);
+  const retryBaseDelayMs = Math.max(0, params.retryBaseDelayMs ?? 1_200);
   const history: ConversationItem[] = [...params.initialHistory];
   const historyIndexById = new Map<string, number>();
   const rebuildHistoryIndex = () => {
@@ -513,6 +526,123 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
     return emitted;
   };
 
+  const classifyRetryReason = (errOrEvent: unknown, code?: string): string => {
+    if (code === 'rate_limited') return '服务限流';
+    if (isTimeoutError(errOrEvent)) return '请求超时';
+    if (code === 'provider_error') return '上游服务暂时异常';
+    return '网络连接波动';
+  };
+
+  /**
+   * Streams a single LLM step with automatic exponential-backoff retry on transient
+   * timeouts, network drops, 429 rate limits, and 5xx errors — ONLY when no substantive
+   * output (`item.added` / `*.delta`) has been emitted yet in that attempt.
+   */
+  async function* streamStepWithRetry(
+    streamRequest: ProviderStreamRequest,
+    suppressRepeatedRunStarted: boolean
+  ): AsyncIterable<RunEvent> {
+    let emittedRunStarted = suppressRepeatedRunStarted;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      let emittedSubstantiveOutput = false;
+      let retrySignal: { reason: string } | null = null;
+      let terminalErrorEvent: Extract<RunEvent, { type: 'run.error' }> | null = null;
+
+      try {
+        for await (const ev of adapter.stream(streamRequest)) {
+          if (ev.type === 'run.started') {
+            if (!emittedRunStarted) {
+              emittedRunStarted = true;
+              yield ev;
+            }
+            continue;
+          }
+
+          if (
+            ev.type === 'item.added' ||
+            ev.type === 'text.delta' ||
+            ev.type === 'reasoning.delta' ||
+            ev.type === 'tool_call.arguments_delta'
+          ) {
+            emittedSubstantiveOutput = true;
+            yield ev;
+            continue;
+          }
+
+          if (ev.type === 'run.cancelled') {
+            yield ev;
+            return;
+          }
+
+          if (ev.type === 'run.error') {
+            if (ev.retryable && !emittedSubstantiveOutput && !signal.aborted && attempt < maxRetries) {
+              retrySignal = { reason: classifyRetryReason(ev.message, ev.code) };
+              break;
+            }
+            const friendlyMsg =
+              attempt > 0 && ev.retryable
+                ? `${ev.message}（已自动重试 ${attempt} 次）`
+                : ev.message;
+            terminalErrorEvent = { ...ev, message: friendlyMsg };
+            break;
+          }
+
+          yield ev;
+        }
+
+        if (terminalErrorEvent) {
+          yield terminalErrorEvent;
+          return;
+        }
+
+        if (!retrySignal) {
+          return;
+        }
+      } catch (err) {
+        if (signal.aborted || (err instanceof Error && err.name === 'AbortError' && !isTimeoutError(err))) {
+          throw err;
+        }
+        const canRetry =
+          !emittedSubstantiveOutput &&
+          attempt < maxRetries &&
+          isRetryableNetworkError(err, signal);
+        if (!canRetry) {
+          const friendly = formatFriendlyNetworkError(err);
+          const message =
+            attempt > 0 && isRetryableNetworkError(err, signal)
+              ? `${friendly}（已自动重试 ${attempt} 次）`
+              : friendly;
+          yield {
+            type: 'run.error',
+            runId,
+            conversationId,
+            code: 'network',
+            message,
+            retryable: isRetryableNetworkError(err, signal),
+          };
+          return;
+        }
+        retrySignal = { reason: classifyRetryReason(err) };
+      }
+
+      // Compute exponential backoff with light jitter before the next attempt
+      const jitter = retryBaseDelayMs > 0 ? Math.floor(Math.random() * Math.min(350, retryBaseDelayMs * 0.35)) : 0;
+      const delayMs = retryBaseDelayMs * Math.pow(2, attempt) + jitter;
+      const nextAttempt = attempt + 1;
+      yield {
+        type: 'run.retrying',
+        runId,
+        conversationId,
+        attempt: nextAttempt,
+        maxAttempts: maxRetries,
+        delayMs,
+        reason: retrySignal.reason,
+      };
+      await sleepAbortable(delayMs, signal);
+    }
+  }
+
   try {
   for (let step = 0; step < maxSteps; step++) {
     if (signal.aborted) {
@@ -601,19 +731,22 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       ? `${systemPrompt}\n\n${bgStatusSection}`
       : systemPrompt;
 
-    for await (const ev of adapter.stream({
-      runId,
-      conversationId,
-      turnId: stepTurnId,
-      provider,
-      model,
-      credentials,
-      systemPrompt: effectiveSystemPrompt,
-      items: effectiveItems,
-      tools,
-      thinkingEffort,
-      signal,
-    })) {
+    for await (const ev of streamStepWithRetry(
+      {
+        runId,
+        conversationId,
+        turnId: stepTurnId,
+        provider,
+        model,
+        credentials,
+        systemPrompt: effectiveSystemPrompt,
+        items: effectiveItems,
+        tools,
+        thinkingEffort,
+        signal,
+      },
+      step > 0
+    )) {
       if (ev.type === 'run.started') {
         if (step === 0) yield ev;
         continue;
@@ -1893,20 +2026,23 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
   let wrapAssistantItemId: string | null = null;
   let wrapEmittedProse = '';
 
-  for await (const ev of adapter.stream({
-    runId,
-    conversationId,
-    turnId: wrapUpTurnId,
-    provider,
-    model,
-    credentials,
-    systemPrompt: `${systemPrompt}\n\n[System Note] Tool step limit (${maxSteps}) reached. Tool calling is disabled for this turn; summarize completed work and next steps in plain Markdown.`,
-    items: wrapUpItems,
-    tools,
-    toolChoice: 'none',
-    thinkingEffort,
-    signal,
-  })) {
+  for await (const ev of streamStepWithRetry(
+    {
+      runId,
+      conversationId,
+      turnId: wrapUpTurnId,
+      provider,
+      model,
+      credentials,
+      systemPrompt: `${systemPrompt}\n\n[System Note] Tool step limit (${maxSteps}) reached. Tool calling is disabled for this turn; summarize completed work and next steps in plain Markdown.`,
+      items: wrapUpItems,
+      tools,
+      toolChoice: 'none',
+      thinkingEffort,
+      signal,
+    },
+    true
+  )) {
     if (ev.type === 'run.started' || ev.type === 'run.completed') {
       continue;
     }
@@ -2030,14 +2166,14 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
 
   yield { type: 'run.completed', runId, conversationId, finishReason: 'tool_limit' };
   } catch (err) {
-    if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+    if (signal.aborted || (err instanceof Error && err.name === 'AbortError' && !isTimeoutError(err))) {
       for (const fev of finalizeDanglingItems('工具调用已被用户手动中断，未完成执行。', 'cancelled')) {
         yield fev;
       }
       yield { type: 'run.cancelled', runId, conversationId };
       return;
     }
-    const errMsg = err instanceof Error ? err.message : String(err);
+    const errMsg = formatFriendlyNetworkError(err);
     for (const fev of finalizeDanglingItems(`工具调用因执行异常中止：${errMsg}`, 'failed')) {
       yield fev;
     }
@@ -2047,7 +2183,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
       conversationId,
       code: 'network',
       message: errMsg,
-      retryable: true,
+      retryable: isRetryableNetworkError(err, signal),
     };
   } finally {
     // Safety net even if the caller terminates the async generator early (e.g. `.return()`):

@@ -279,6 +279,7 @@ export interface UserSettings {
   readingMeasure: ReadingMeasureId;
   stickyPromptMode: boolean;
   autoPanguSpacing: boolean;
+  autoOpenArtifactPane: boolean;
   outputMode: OutputMode;
   permissionPreset: PermissionPresetId;
   planReviewPolicy: PlanReviewPolicy;
@@ -308,11 +309,12 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   readingMeasure: 'standard',
   stickyPromptMode: false,
   autoPanguSpacing: true,
+  autoOpenArtifactPane: false,
   outputMode: 'stream',
   permissionPreset: 'auto',
   planReviewPolicy: 'always_ask',
   queueBehavior: 'queue',
-  showEnvBar: true,
+  showEnvBar: false,
   activeModelId: 'gemini-4-neon',
   activeThinkingEffort: 'high',
   activeAgentMode: 'chat',

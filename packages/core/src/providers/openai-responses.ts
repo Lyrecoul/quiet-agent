@@ -13,7 +13,7 @@ import {
 } from './adapter.js';
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
 import { buildUserMessageTextWithAttachments, getAttachmentImages } from './attachments.js';
-import { fetchWithConnectTimeout, fetchWithTimeout } from '../shared/http.js';
+import { fetchWithConnectTimeout, fetchWithTimeout, formatFriendlyNetworkError } from '../shared/http.js';
 
 const DEFAULT_OPENAI_BASE = 'https://api.openai.com/v1';
 
@@ -177,7 +177,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        message: err instanceof Error ? err.message : String(err),
+        message: formatFriendlyNetworkError(err),
       };
     }
   }
@@ -319,7 +319,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         signal,
         body: JSON.stringify(payload),
       },
-      30_000
+      45_000
     );
 
     if (!res.ok) {
@@ -330,7 +330,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         conversationId,
         code: res.status === 401 ? 'auth_failed' : res.status === 429 ? 'rate_limited' : 'provider_error',
         message: formatProviderHttpError('OpenAI Responses 请求失败', res.status, errText),
-        retryable: res.status === 429 || res.status >= 500,
+        retryable: res.status === 408 || res.status === 429 || res.status >= 500,
       };
       return;
     }
@@ -352,7 +352,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     let activeReasoningId: string | null = null;
     let activeReasoningRemoteId: string | null = null;
 
-    for await (const frame of parseSseStream(res.body, signal)) {
+    for await (const frame of parseSseStream(res.body, signal, { idleTimeoutMs: 120_000 })) {
       if (frame.data === '[DONE]') break;
       let ev: Record<string, unknown>;
       try {

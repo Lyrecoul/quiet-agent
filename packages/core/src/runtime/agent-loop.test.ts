@@ -2522,4 +2522,144 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
     expect(editCompleted?.diffPreview).toContain('+beta_v2');
     expect(events[events.length - 1]?.type).toBe('run.completed');
   });
+
+  it('automatically retries transient timeouts and translates exhausted timeout errors to Chinese', async () => {
+    let attempts = 0;
+    const flakyAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(req): AsyncIterable<RunEvent> {
+        attempts++;
+        if (attempts === 1) {
+          throw new DOMException('Request timed out after 45000ms', 'TimeoutError');
+        }
+        yield {
+          type: 'run.started',
+          runId: req.runId,
+          conversationId: req.conversationId,
+          turnId: req.turnId,
+          modelId: req.model.id,
+          timestamp: new Date().toISOString(),
+        };
+        const msgId = `${req.turnId}_msg`;
+        yield {
+          type: 'item.added',
+          runId: req.runId,
+          item: {
+            id: msgId,
+            conversationId: req.conversationId,
+            turnId: req.turnId,
+            createdAt: new Date().toISOString(),
+            type: 'assistant_message',
+            text: '',
+            status: 'streaming',
+            modelId: req.model.id,
+          },
+        };
+        yield { type: 'text.delta', runId: req.runId, itemId: msgId, delta: '重试成功' };
+        yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+      },
+    };
+
+    const okEvents: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_retry_ok',
+      conversationId: 'c_retry',
+      turnId: 't_retry_1',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: flakyAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      approvalGate: new PendingApprovalRegistry(),
+      maxRetries: 2,
+      retryBaseDelayMs: 5,
+      signal: new AbortController().signal,
+    })) {
+      okEvents.push(ev);
+    }
+
+    expect(attempts).toBe(2);
+    expect(okEvents.some((e) => e.type === 'run.retrying' && e.attempt === 1 && e.reason === '请求超时')).toBe(true);
+    expect(okEvents.some((e) => e.type === 'text.delta' && e.delta === '重试成功')).toBe(true);
+    expect(okEvents[okEvents.length - 1]?.type).toBe('run.completed');
+
+    // Exhausted retries should emit a translated Chinese error with retry count
+    const alwaysTimeoutAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(): AsyncIterable<RunEvent> {
+        throw new DOMException('Request timed out after 45000ms', 'TimeoutError');
+      },
+    };
+    const failEvents: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_retry_fail',
+      conversationId: 'c_retry',
+      turnId: 't_retry_2',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: alwaysTimeoutAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      approvalGate: new PendingApprovalRegistry(),
+      maxRetries: 2,
+      retryBaseDelayMs: 5,
+      signal: new AbortController().signal,
+    })) {
+      failEvents.push(ev);
+    }
+    expect(failEvents.filter((e) => e.type === 'run.retrying')).toHaveLength(2);
+    const errEv = failEvents.find((e): e is Extract<RunEvent, { type: 'run.error' }> => e.type === 'run.error');
+    expect(errEv?.message).toContain('请求连接超时');
+    expect(errEv?.message).toContain('已自动重试 2 次');
+
+    // Manual abort must cancel immediately without retrying
+    const ac = new AbortController();
+    let abortAttempts = 0;
+    const abortingAdapter: ProviderAdapter = {
+      protocol: 'fixture',
+      async testConnection() {
+        return { ok: true, latencyMs: 1, message: 'ok' };
+      },
+      async *stream(): AsyncIterable<RunEvent> {
+        abortAttempts++;
+        ac.abort();
+        throw new DOMException('Aborted', 'AbortError');
+      },
+    };
+    const cancelEvents: RunEvent[] = [];
+    for await (const ev of runAgentLoop({
+      runId: 'run_retry_abort',
+      conversationId: 'c_retry',
+      turnId: 't_retry_3',
+      provider: fixtureProvider,
+      model: DEFAULT_MODEL_CATALOG[0]!,
+      credentials: { mode: 'none' },
+      adapter: abortingAdapter,
+      systemPrompt: 'sys',
+      initialHistory: [],
+      thinkingEffort: null,
+      permissionPreset: 'auto',
+      approvalGate: new PendingApprovalRegistry(),
+      maxRetries: 3,
+      retryBaseDelayMs: 5,
+      signal: ac.signal,
+    })) {
+      cancelEvents.push(ev);
+    }
+    expect(abortAttempts).toBe(1);
+    expect(cancelEvents.some((e) => e.type === 'run.retrying')).toBe(false);
+    expect(cancelEvents[cancelEvents.length - 1]?.type).toBe('run.cancelled');
+  });
 });

@@ -12,7 +12,7 @@ import {
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
 import { buildUserMessageTextWithAttachments, getAttachmentImages } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
-import { fetchWithConnectTimeout, fetchWithTimeout } from '../shared/http.js';
+import { fetchWithConnectTimeout, fetchWithTimeout, formatFriendlyNetworkError } from '../shared/http.js';
 
 const DEFAULT_COMPAT_BASE = 'https://api.deepseek.com/v1';
 
@@ -213,7 +213,7 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        message: err instanceof Error ? err.message : String(err),
+        message: formatFriendlyNetworkError(err),
       };
     }
   }
@@ -327,7 +327,7 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
         signal,
         body: JSON.stringify(payload),
       },
-      30_000
+      45_000
     );
 
     if (!res.ok) {
@@ -338,7 +338,7 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
         conversationId,
         code: res.status === 401 ? 'auth_failed' : res.status === 429 ? 'rate_limited' : 'provider_error',
         message: formatProviderHttpError('Chat Compat 请求失败', res.status, errText),
-        retryable: res.status === 429 || res.status >= 500,
+        retryable: res.status === 408 || res.status === 429 || res.status >= 500,
       };
       return;
     }
@@ -388,7 +388,7 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
       reasoningText = '';
     };
 
-    for await (const frame of parseSseStream(res.body, signal)) {
+    for await (const frame of parseSseStream(res.body, signal, { idleTimeoutMs: 120_000 })) {
       if (frame.data === '[DONE]') break;
       let chunk: Record<string, unknown>;
       try {

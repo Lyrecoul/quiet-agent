@@ -16,7 +16,7 @@ import {
   parseImageDataUrl,
 } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
-import { fetchWithConnectTimeout, fetchWithTimeout } from '../shared/http.js';
+import { fetchWithConnectTimeout, fetchWithTimeout, formatFriendlyNetworkError } from '../shared/http.js';
 
 const DEFAULT_GEMINI_BASE = 'https://generativelanguage.googleapis.com';
 
@@ -213,7 +213,7 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        message: err instanceof Error ? err.message : String(err),
+        message: formatFriendlyNetworkError(err),
       };
     }
   }
@@ -340,7 +340,7 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
         signal,
         body: JSON.stringify(body),
       },
-      30_000
+      45_000
     );
 
     if (!res.ok) {
@@ -351,7 +351,7 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
         conversationId,
         code: res.status === 401 || res.status === 403 ? 'auth_failed' : res.status === 429 ? 'rate_limited' : 'provider_error',
         message: formatProviderHttpError('Google Gemini 请求失败', res.status, errText),
-        retryable: res.status === 429 || res.status >= 500,
+        retryable: res.status === 408 || res.status === 429 || res.status >= 500,
       };
       return;
     }
@@ -372,7 +372,7 @@ export class GoogleGeminiAdapter implements ProviderAdapter {
     let toolCounter = 0;
     let latestUsage: { promptTokenCount?: number; cachedContentTokenCount?: number } | undefined;
 
-    for await (const frame of parseSseStream(res.body, signal)) {
+    for await (const frame of parseSseStream(res.body, signal, { idleTimeoutMs: 120_000 })) {
       let chunk: Record<string, unknown>;
       try {
         chunk = JSON.parse(frame.data) as Record<string, unknown>;

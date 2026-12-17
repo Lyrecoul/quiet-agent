@@ -239,6 +239,15 @@ export type RunEvent =
       conversationId: string;
     }
   | {
+      type: 'run.retrying';
+      runId: string;
+      conversationId: string;
+      attempt: number;
+      maxAttempts: number;
+      delayMs: number;
+      reason: string;
+    }
+  | {
       type: 'run.error';
       runId: string;
       conversationId: string;

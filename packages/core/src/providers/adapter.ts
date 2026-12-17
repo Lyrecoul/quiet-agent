@@ -440,14 +440,72 @@ export function sanitizeItemsForProtocol(
   });
 }
 
+const HTTP_STATUS_LABELS: Record<number, string> = {
+  400: '请求参数无效',
+  401: '认证失败（请检查 API Key）',
+  403: '访问被拒绝（无权限或区域受限）',
+  404: '接口地址或模型不存在',
+  408: '请求超时',
+  413: '请求体过大（请精简上下文或附件）',
+  422: '请求参数校验失败',
+  429: '请求过于频繁或额度不足',
+  500: '服务内部错误',
+  502: '上游网关错误',
+  503: '服务暂时不可用或过载',
+  504: '上游网关超时',
+};
+
+function translateProviderErrorDetail(msg: string): string {
+  const trimmed = msg.trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+
+  const hints: string[] = [];
+  if (
+    lower.includes('context_length_exceeded') ||
+    lower.includes('maximum context length') ||
+    lower.includes('prompt is too long') ||
+    lower.includes('too many tokens')
+  ) {
+    hints.push('上下文长度超出模型上限，请尝试压缩上下文或减少附件');
+  } else if (lower.includes('insufficient_quota') || lower.includes('exceeded your current quota')) {
+    hints.push('账户余额或可用额度不足');
+  } else if (
+    lower.includes('invalid_api_key') ||
+    lower.includes('incorrect api key') ||
+    lower.includes('invalid x-api-key') ||
+    lower.includes('api key not valid')
+  ) {
+    hints.push('API Key 无效或已过期');
+  } else if (lower.includes('model_not_found') || lower.includes('does not exist') || lower.includes('not found for api version')) {
+    hints.push('指定模型不存在或当前账号无权调用');
+  } else if (lower.includes('rate_limit') || lower.includes('rate limit') || lower.includes('too many requests')) {
+    hints.push('触发速率限制，请稍后再试');
+  } else if (lower.includes('overloaded')) {
+    hints.push('上游模型服务当前负载过高，请稍后重试');
+  } else if (lower.includes('timed out') || lower.includes('timeout')) {
+    hints.push('上游处理超时');
+  } else if (lower.includes('connection reset') || lower.includes('bad gateway')) {
+    hints.push('上游网关连接异常');
+  }
+
+  const compact = trimmed.length > 500 ? `${trimmed.slice(0, 500)}…` : trimmed;
+  if (hints.length > 0 && !compact.includes(hints[0]!)) {
+    return `${hints.join('；')}（原始信息：${compact}）`;
+  }
+  return compact;
+}
+
 /**
- * Formats HTTP error responses from provider APIs into concise, readable messages
+ * Formats HTTP error responses from provider APIs into concise, readable Chinese messages
  * instead of dumping truncated raw JSON payloads.
  */
 export function formatProviderHttpError(prefix: string, status: number, rawBody: string): string {
+  const statusLabel = HTTP_STATUS_LABELS[status];
+  const baseTag = statusLabel ? `HTTP ${status} · ${statusLabel}` : `HTTP ${status}`;
   const trimmed = rawBody.trim();
   if (!trimmed) {
-    return `${prefix} (HTTP ${status})`;
+    return `${prefix} (${baseTag})`;
   }
   try {
     const parsed = JSON.parse(trimmed) as {
@@ -462,12 +520,16 @@ export function formatProviderHttpError(prefix: string, status: number, rawBody:
       parsed.detail;
     const code = errObj?.status ?? errObj?.type;
     if (msg && msg.trim()) {
-      const tag = code && String(code) !== String(status) ? `HTTP ${status} · ${code}` : `HTTP ${status}`;
-      return `${prefix} (${tag}): ${msg.trim()}`;
+      const codeStr = code ? String(code).trim() : '';
+      const tag =
+        codeStr && codeStr !== String(status) && !baseTag.includes(codeStr)
+          ? `${baseTag} · ${codeStr}`
+          : baseTag;
+      return `${prefix} (${tag}): ${translateProviderErrorDetail(msg)}`;
     }
   } catch {
     // Not JSON — fall through to clean plain-text formatting.
   }
   const compact = trimmed.replace(/\s+/g, ' ');
-  return `${prefix} (HTTP ${status}): ${compact.length > 800 ? `${compact.slice(0, 800)}…` : compact}`;
+  return `${prefix} (${baseTag}): ${translateProviderErrorDetail(compact)}`;
 }

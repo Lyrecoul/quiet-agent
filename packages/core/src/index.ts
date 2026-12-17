@@ -34,4 +34,5 @@ export * from './interactive/normalize.js';
 export * from './interactive/tools.js';
 export * from './interactive/gate.js';
 export * from './runtime/tool-scheduler.js';
+export * from './shared/http.js';
 export * from './shared/pangu.js';

@@ -16,7 +16,7 @@ import {
   parseImageDataUrl,
 } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
-import { fetchWithConnectTimeout, fetchWithTimeout } from '../shared/http.js';
+import { fetchWithConnectTimeout, fetchWithTimeout, formatFriendlyNetworkError } from '../shared/http.js';
 
 const DEFAULT_ANTHROPIC_BASE = 'https://api.anthropic.com';
 const ANTHROPIC_VERSION = '2023-06-01';
@@ -232,7 +232,7 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        message: err instanceof Error ? err.message : String(err),
+        message: formatFriendlyNetworkError(err),
       };
     }
   }
@@ -348,7 +348,7 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
         signal,
         body: JSON.stringify(body),
       },
-      30_000
+      45_000
     );
 
     if (!res.ok) {
@@ -359,7 +359,7 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
         conversationId,
         code: res.status === 401 ? 'auth_failed' : res.status === 429 ? 'rate_limited' : 'provider_error',
         message: formatProviderHttpError('Anthropic Messages 请求失败', res.status, errText),
-        retryable: res.status === 429 || res.status >= 500,
+        retryable: res.status === 408 || res.status === 429 || res.status >= 500,
       };
       return;
     }
@@ -388,7 +388,7 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
     let inputTokens = 0;
     let cacheReadTokens = 0;
 
-    for await (const frame of parseSseStream(res.body, signal)) {
+    for await (const frame of parseSseStream(res.body, signal, { idleTimeoutMs: 120_000 })) {
       let ev: Record<string, unknown>;
       try {
         ev = JSON.parse(frame.data) as Record<string, unknown>;

@@ -7,7 +7,12 @@ import { OpenAIResponsesAdapter, buildResponsesInput, type FetchLike } from './o
 import { AnthropicMessagesAdapter, buildAnthropicMessages } from './anthropic-messages.js';
 import { GoogleGeminiAdapter, buildGeminiContents } from './google-gemini.js';
 import { OpenAIChatCompatAdapter, buildChatCompatMessages } from './openai-chat-compat.js';
-import { repairInterruptedHistory, sanitizeItemsForProtocol } from './adapter.js';
+import {
+  formatProviderHttpError,
+  repairInterruptedHistory,
+  sanitizeItemsForProtocol,
+} from './adapter.js';
+import { formatFriendlyNetworkError, isRetryableNetworkError, isTimeoutError } from '../shared/http.js';
 import { parseSseStream } from './sse.js';
 
 function makeSseResponse(chunks: string[]): Response {
@@ -810,5 +815,43 @@ describe('Multi-Provider Protocol Adapters (Recorded SSE Fixtures)', () => {
       | undefined;
     expect(assistantWithCalls?.tool_calls?.map((c) => c.function.name)).toEqual(['search_web']);
     expect(assistantWithCalls?.content).toContain('read_file');
+  });
+
+  it('translates HTTP errors and low-level network/timeout errors into clear Chinese messages', () => {
+    const http504 = formatProviderHttpError(
+      'OpenAI Responses 请求失败',
+      504,
+      JSON.stringify({ error: { message: 'Gateway request timed out', type: 'timeout' } })
+    );
+    expect(http504).toContain('HTTP 504');
+    expect(http504).toContain('上游网关超时');
+    expect(http504).toContain('上游处理超时');
+
+    const http429 = formatProviderHttpError(
+      'Anthropic Messages 请求失败',
+      429,
+      JSON.stringify({ error: { message: 'Rate limit reached for requests' } })
+    );
+    expect(http429).toContain('HTTP 429');
+    expect(http429).toContain('触发速率限制');
+
+    const timeoutErr = new DOMException('Request timed out after 45000ms', 'TimeoutError');
+    expect(isTimeoutError(timeoutErr)).toBe(true);
+    expect(isRetryableNetworkError(timeoutErr)).toBe(true);
+    expect(formatFriendlyNetworkError(timeoutErr)).toContain('请求连接超时');
+    expect(formatFriendlyNetworkError(timeoutErr)).toContain('45 秒');
+
+    const fetchErr = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:11434'), {
+        code: 'ECONNREFUSED',
+      }),
+    });
+    expect(isRetryableNetworkError(fetchErr)).toBe(false);
+    expect(formatFriendlyNetworkError(fetchErr)).toContain('连接被目标服务器拒绝');
+    expect(formatFriendlyNetworkError(fetchErr)).toContain('ECONNREFUSED');
+
+    const sseIdle = new DOMException('SSE stream idle timeout after 120000ms', 'TimeoutError');
+    expect(formatFriendlyNetworkError(sseIdle)).toContain('流式响应空闲超时');
+    expect(formatFriendlyNetworkError(sseIdle)).toContain('120 秒');
   });
 });

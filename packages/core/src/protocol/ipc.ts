@@ -160,6 +160,23 @@ export interface CanvasBackgroundActionResult {
   asset?: CanvasBackgroundAsset | null;
 }
 
+export interface ReadLocalFilePreviewInput {
+  projectId?: string;
+  filePath: string;
+}
+
+export interface ReadLocalFilePreviewResult {
+  ok: boolean;
+  title?: string;
+  resolvedPath?: string;
+  displayPath?: string;
+  kind?: 'markdown' | 'code';
+  language?: string;
+  content?: string;
+  truncated?: boolean;
+  error?: string;
+}
+
 /**
  * Strongly-typed IPC contract exposed via Electron contextBridge (`window.quietAgent`).
  * Renderer NEVER accesses Node fs, secrets, or provider SDKs directly.
@@ -247,6 +264,7 @@ export interface QuietAgentBridge {
   deleteProject(projectId: string): Promise<void>;
   pickLocalDirectory(): Promise<string | null>;
   listWorkspaceFiles(projectId: string, query?: string): Promise<string[]>;
+  readLocalFilePreview?(input: ReadLocalFilePreviewInput): Promise<ReadLocalFilePreviewResult>;
   listConversations(projectId?: string): Promise<Conversation[]>;
   createConversation(input: {
     projectId: string;
