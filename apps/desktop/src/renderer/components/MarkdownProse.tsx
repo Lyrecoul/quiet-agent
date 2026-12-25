@@ -18,7 +18,7 @@ import remarkGfm from 'remark-gfm';
 import mermaid from 'mermaid';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
-import { ChevronDown, ChevronUp, Columns2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Columns2, Eye } from 'lucide-react';
 import type { OutputMode } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useTransientFlag } from '../hooks/useTransientFlag';
@@ -568,6 +568,16 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
   const [expanded, setExpanded] = useState(false);
 
   const lineCount = useMemo(() => (code ? code.split('\n').length : 0), [code]);
+  const lowerLang = (language || '').toLowerCase();
+  const isSvgSnippet = useMemo(
+    () =>
+      lowerLang === 'svg' ||
+      ((lowerLang === 'xml' || lowerLang === 'html' || !lowerLang) &&
+        /^(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(code.trim())),
+    [lowerLang, code]
+  );
+  const isPreviewable =
+    isSvgSnippet || ['html', 'htm', 'csv', 'tsv', 'json', 'markdown', 'md'].includes(lowerLang);
   const isCollapsible = !streaming && lineCount > 28;
   const isCollapsed = isCollapsible && !expanded;
 
@@ -582,23 +592,33 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
 
   const handleOpenInSplit = () => {
     const convId = useAppStore.getState().activeConvId ?? 'scratch';
-    const lang = language || 'text';
-    const id = `code_${hashStableId(`${convId}:${lang}:${code}`)}`;
+    const resolvedLang = isSvgSnippet ? 'svg' : lowerLang || 'text';
+    const resolvedKind =
+      lowerLang === 'html' || lowerLang === 'htm'
+        ? 'html'
+        : lowerLang === 'markdown' || lowerLang === 'md'
+          ? 'markdown'
+          : 'code';
+    const id = `code_${hashStableId(`${convId}:${resolvedLang}:${code}`)}`;
     useAppStore.setState((s) => ({
       artifacts: {
         ...s.artifacts,
         [id]: {
           id,
           conversationId: convId,
-          title: language ? `代码片段.${language}` : '代码片段.txt',
-          kind: 'code',
-          language: lang,
+          title: isSvgSnippet
+            ? 'SVG 图形.svg'
+            : language
+              ? `代码片段.${lowerLang}`
+              : '代码片段.txt',
+          kind: resolvedKind,
+          language: resolvedLang,
           content: code,
           updatedAt: new Date().toISOString(),
         },
       },
     }));
-    openArtifact(id);
+    openArtifact(id, isPreviewable ? { viewMode: 'preview' } : undefined);
   };
 
   return (
@@ -616,7 +636,7 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
           </span>
         ) : (
           <div className="code-header-actions">
-            {lineCount >= 8 && (
+            {(isPreviewable || lineCount >= 8) && (
               <button
                 type="button"
                 className="btn-ghost"
@@ -627,11 +647,15 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
                   alignItems: 'center',
                   gap: 4,
                 }}
-                title="在右侧分屏中查看代码"
+                title={isPreviewable ? '在右侧分屏中实时预览' : '在右侧分屏中查看代码'}
                 onClick={handleOpenInSplit}
               >
-                <Columns2 size={12} strokeWidth={1.6} />
-                <span>分屏</span>
+                {isPreviewable ? (
+                  <Eye size={12} strokeWidth={1.6} />
+                ) : (
+                  <Columns2 size={12} strokeWidth={1.6} />
+                )}
+                <span>{isPreviewable ? '预览' : '分屏'}</span>
               </button>
             )}
             <button

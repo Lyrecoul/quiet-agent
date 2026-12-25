@@ -17,7 +17,7 @@ interface TurnOutputsOverviewProps {
   fileChanges?: TurnFileChangeItem[];
   interactiveSurfaces?: InteractiveSurfaceState[];
   artifacts: Record<string, ArtifactDoc>;
-  onOpenArtifact: (artifactId: string, options?: { viewMode?: 'source' | 'diff' }) => void;
+  onOpenArtifact: (artifactId: string, options?: { viewMode?: 'preview' | 'source' | 'diff' }) => void;
 }
 
 function splitPathParts(rawPath: string): { dir: string; base: string } {
@@ -128,7 +128,7 @@ export const TurnOutputsOverview = memo(function TurnOutputsOverview({
                         type="button"
                         className="output-file-link mono"
                         title={`在右侧分屏中打开 ${fc.path}`}
-                        onClick={() => onOpenArtifact(fc.artifactId!, { viewMode: 'source' })}
+                        onClick={() => onOpenArtifact(fc.artifactId!)}
                       >
                         {dir && <span className="output-file-dir truncate">{dir}</span>}
                         <span className="output-file-base truncate">{base}</span>
@@ -218,7 +218,7 @@ export const TurnOutputsOverview = memo(function TurnOutputsOverview({
                       type="button"
                       className="output-file-link"
                       title={`在右侧分屏中展开「${title}」`}
-                      onClick={() => onOpenArtifact(surface.id, { viewMode: 'source' })}
+                      onClick={() => onOpenArtifact(surface.id)}
                     >
                       <span className="output-file-base truncate">{title}</span>
                     </button>
@@ -233,7 +233,7 @@ export const TurnOutputsOverview = memo(function TurnOutputsOverview({
                         type="button"
                         className="output-split-btn"
                         title="在右侧分屏中查看"
-                        onClick={() => onOpenArtifact(surface.id, { viewMode: 'source' })}
+                        onClick={() => onOpenArtifact(surface.id)}
                       >
                         <Columns2 size={11.5} strokeWidth={1.7} />
                       </button>

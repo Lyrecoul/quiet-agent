@@ -101,6 +101,12 @@
   --syn-attr: #9a4b2a;
   --syn-operator: #5a6570;
   --syn-punct: #76808a;
+
+  /* ---------- Visual Asset Preview Backdrops ---------- */
+  --preview-checker-a: #f0f1f3;
+  --preview-checker-b: #e2e4e8;
+  --preview-backdrop-light: #ffffff;
+  --preview-backdrop-dark: #18181b;
 }
 
 /* ==========================================================================
@@ -503,6 +509,9 @@
   --chart-grid: rgba(255, 250, 240, 0.09);
   --chart-axis: #97938a;
   --chart-tooltip-bg: rgba(34, 34, 32, 0.96);
+
+  --preview-checker-a: #242422;
+  --preview-checker-b: #2e2e2b;
 }
 
 /* ==========================================================================

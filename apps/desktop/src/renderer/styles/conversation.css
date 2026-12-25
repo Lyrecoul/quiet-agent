@@ -26,6 +26,13 @@
 .stage-slide-in {
   animation: stageEnter 260ms var(--ease-decel) backwards;
 }
+/* Never run opacity/transform animations on ancestors of sticky/frosted user bubbles:
+   even `backwards` creates a temporary Backdrop Root in Chromium during the animation,
+   blocking sticky `.user-bubble` and `.user-row::after` backdrop-filter until it ends. */
+body.sticky-prompt-mode .reading-container.stage-slide-in,
+.paper-sheet.has-paper-bg .reading-container.stage-slide-in {
+  animation: none;
+}
 
 @keyframes stageSkeletonIn {
   from { opacity: 0; transform: translate3d(0, 6px, 0); }
@@ -196,12 +203,14 @@
     transform: translate3d(0, 0, 0) scale(1);
   }
 }
-/* Use `backwards` (never `both`/`forwards`) so no persistent transform/opacity fill remains to break backdrop-filter */
-.user-bubble-wrap.is-bubble-enter {
+/* Animate direct visual children instead of `.user-bubble-wrap` so no temporary Backdrop Root breaks `.user-bubble` backdrop-filter */
+.user-bubble-wrap.is-bubble-enter > .user-bubble,
+.user-bubble-wrap.is-bubble-enter > .user-bubble-attachments {
   animation: userBubbleRiseIn 340ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 @media (prefers-reduced-motion: reduce) {
-  .user-bubble-wrap.is-bubble-enter {
+  .user-bubble-wrap.is-bubble-enter > .user-bubble,
+  .user-bubble-wrap.is-bubble-enter > .user-bubble-attachments {
     animation: none;
   }
 }
@@ -3488,6 +3497,10 @@ button.trace-web-item-title:hover {
 }
 .turn.is-late-hydrated {
   animation: turnHydrateFade 180ms var(--ease-out) backwards;
+}
+body.sticky-prompt-mode .turn.is-late-hydrated,
+.paper-sheet.has-paper-bg .turn.is-late-hydrated {
+  animation: none;
 }
 
 /* =========================================================================

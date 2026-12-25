@@ -170,7 +170,7 @@ export interface ReadLocalFilePreviewResult {
   title?: string;
   resolvedPath?: string;
   displayPath?: string;
-  kind?: 'markdown' | 'code';
+  kind?: 'markdown' | 'code' | 'html' | 'image' | 'mermaid';
   language?: string;
   content?: string;
   truncated?: boolean;

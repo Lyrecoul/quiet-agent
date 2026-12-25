@@ -1056,7 +1056,7 @@
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 0;
 }
 .perm-toggle-row {
   display: flex;
@@ -1115,6 +1115,30 @@
 .perm-toggle-meta.warn {
   color: var(--status-warning);
 }
+.perm-mode-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    grid-template-rows 260ms var(--ease-decel),
+    opacity 180ms var(--ease-out);
+}
+.perm-mode-collapse.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+.perm-mode-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.perm-toggles-task-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-bottom: 1px;
+}
 .perm-toggle-collapse {
   display: grid;
   grid-template-rows: 0fr;
@@ -1131,6 +1155,13 @@
 }
 .perm-toggle-collapse-inner {
   overflow: hidden;
+  min-height: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .perm-mode-collapse,
+  .perm-toggle-collapse {
+    transition: none;
+  }
 }
 .perm-menu-footer {
   margin-top: 4px;

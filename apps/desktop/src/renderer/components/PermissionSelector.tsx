@@ -99,17 +99,22 @@ export function PermissionSelector() {
           />
         </div>
 
-        {isChatMode ? (
-          <div className="perm-chat-note">
-            纯对话模式不挂载本地文件与终端工具，适合问答、写作与方案讨论；切换至「自主任务」即可启用本地协作。
+        <div className={`perm-mode-collapse${isChatMode ? ' open' : ''}`} aria-hidden={!isChatMode}>
+          <div className="perm-mode-collapse-inner">
+            <div className="perm-chat-note">
+              纯对话模式不挂载本地文件与终端工具，适合问答、写作与方案讨论；切换至「自主任务」即可启用本地协作。
+            </div>
           </div>
-        ) : (
-          <>
+        </div>
+
+        <div className={`perm-mode-collapse${!isChatMode ? ' open' : ''}`} aria-hidden={isChatMode}>
+          <div className="perm-mode-collapse-inner">
             <div className="perm-section-head">
               <span>权限策略</span>
               {(activePerm === 'auto' || activePerm === 'default') && (
                 <button
                   type="button"
+                  tabIndex={isChatMode ? -1 : 0}
                   className={`perm-section-link${decisionModel.mode !== 'off' ? ' accent' : ''}`}
                   title="前往设置配置决策模型自动审批"
                   onClick={() => openSettings('general')}
@@ -129,6 +134,7 @@ export function PermissionSelector() {
                     type="button"
                     role="option"
                     aria-selected={selected}
+                    tabIndex={isChatMode ? -1 : 0}
                     className={`perm-option${selected ? ' selected' : ''}${p.isDangerous ? ' is-turbo' : ''}`}
                     onClick={() => setPermissionPreset(id)}
                   >
@@ -153,16 +159,17 @@ export function PermissionSelector() {
                 );
               })}
             </div>
-          </>
-        )}
+          </div>
+        </div>
 
         <div className="perm-toggles">
-          {!isChatMode && (
-            <>
+          <div className={`perm-mode-collapse${!isChatMode ? ' open' : ''}`} aria-hidden={isChatMode}>
+            <div className="perm-mode-collapse-inner perm-toggles-task-inner">
               <button
                 type="button"
                 role="switch"
                 aria-checked={sandboxEnabled}
+                tabIndex={isChatMode ? -1 : 0}
                 className="perm-toggle-row"
                 title="开启或关闭系统级命令沙盒隔离"
                 onClick={() => updateSandboxPolicy({ mode: sandboxEnabled ? 'off' : 'workspace' })}
@@ -193,7 +200,7 @@ export function PermissionSelector() {
                     type="button"
                     role="switch"
                     aria-checked={sandbox.allowNetwork}
-                    tabIndex={sandboxEnabled ? 0 : -1}
+                    tabIndex={!isChatMode && sandboxEnabled ? 0 : -1}
                     className="perm-toggle-row"
                     title="控制沙盒内命令是否允许访问外部网络"
                     onClick={() => updateSandboxPolicy({ allowNetwork: !sandbox.allowNetwork })}
@@ -209,8 +216,8 @@ export function PermissionSelector() {
                   </button>
                 </div>
               </div>
-            </>
-          )}
+            </div>
+          </div>
 
           <button
             type="button"

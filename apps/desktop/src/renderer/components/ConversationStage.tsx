@@ -921,7 +921,7 @@ interface ConversationTurnListProps {
   ) => Promise<void>;
   onPreviewAttachment: (att: AttachmentItem) => void;
   onToggleTrace: (turnId: string, blockId?: string) => void;
-  onOpenArtifact: (artifactId: string, options?: { viewMode?: 'source' | 'diff' }) => void;
+  onOpenArtifact: (artifactId: string, options?: { viewMode?: 'preview' | 'source' | 'diff' }) => void;
   onRequestOpenExternalLink: (url: string, label?: string) => void;
   onResolveApproval: (turnId: string, approvalId: string, resolution: ApprovalResolution) => void;
   onResolveQuestion: (
@@ -2266,7 +2266,7 @@ interface TurnRowProps {
   ) => Promise<void>;
   onPreviewAttachment: (att: AttachmentItem) => void;
   onToggleTrace: (turnId: string, blockId?: string) => void;
-  onOpenArtifact: (artifactId: string, options?: { viewMode?: 'source' | 'diff' }) => void;
+  onOpenArtifact: (artifactId: string, options?: { viewMode?: 'preview' | 'source' | 'diff' }) => void;
   onRequestOpenExternalLink: (url: string, label?: string) => void;
   onResolveApproval: (turnId: string, approvalId: string, resolution: ApprovalResolution) => void;
   onResolveQuestion: (
@@ -2428,7 +2428,7 @@ const TurnRow = memo(function TurnRow({
             isBubbleEntering && !isEditing ? ' is-bubble-enter' : ''
           }`}
           onAnimationEnd={(e) => {
-            if (e.target === e.currentTarget && isBubbleEntering) {
+            if (e.animationName === 'userBubbleRiseIn' && isBubbleEntering) {
               setIsBubbleEntering(false);
             }
           }}

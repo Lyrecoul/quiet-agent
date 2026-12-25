@@ -584,7 +584,7 @@ interface AppState {
   activeArtifactId: string | null;
   artifactPaneOpen: boolean;
   artifactPaneWidthPx: number | null;
-  artifactViewModeById: Record<string, 'source' | 'diff'>;
+  artifactViewModeById: Record<string, 'preview' | 'source' | 'diff'>;
 
   // Overlays & modals
   activePopover: ActivePopover;
@@ -774,11 +774,10 @@ interface AppState {
   stopBackgroundTask: (taskId: string) => Promise<void>;
   removeBackgroundTask: (taskId: string) => Promise<void>;
 
-  openArtifact: (artifactId: string, options?: { viewMode?: 'source' | 'diff' }) => void;
+  openArtifact: (artifactId: string, options?: { viewMode?: 'preview' | 'source' | 'diff' }) => void;
   openLocalFilePreview: (href: string, label?: string) => Promise<void>;
-  setArtifactViewMode: (artifactId: string, mode: 'source' | 'diff') => void;
+  setArtifactViewMode: (artifactId: string, mode: 'preview' | 'source' | 'diff') => void;
   closeArtifact: (artifactId: string) => void;
-  createScratchArtifact: () => void;
   toggleArtifactPane: (force?: boolean) => void;
   setArtifactPaneWidth: (widthPx: number | null) => void;
 
@@ -3206,12 +3205,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         set((s) => ({
           artifacts: { ...s.artifacts, [stableId]: nextDoc },
         }));
-        get().openArtifact(stableId, { viewMode: 'source' });
+        get().openArtifact(stableId);
         return;
       }
 
       if (existingArtifact) {
-        get().openArtifact(existingArtifact.id, { viewMode: 'source' });
+        get().openArtifact(existingArtifact.id);
         return;
       }
       get().showToast(res.error ?? '无法在侧边栏预览该本地文件');
@@ -3219,7 +3218,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (existingArtifact) {
-      get().openArtifact(existingArtifact.id, { viewMode: 'source' });
+      get().openArtifact(existingArtifact.id);
       return;
     }
     get().showToast('当前预览模式不支持读取本地文件系统');
@@ -3244,26 +3243,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const nextActive =
         s.activeArtifactId === artifactId ? (nextIds[Math.min(idx, nextIds.length - 1)] ?? null) : s.activeArtifactId;
       return { openArtifactIds: nextIds, activeArtifactId: nextActive };
-    }),
-
-  createScratchArtifact: () =>
-    set((s) => {
-      const num = Object.keys(s.artifacts).length + 1;
-      const id = `note_${Date.now()}`;
-      const doc: ArtifactDoc = {
-        id,
-        conversationId: s.activeConvId ?? 'scratch',
-        title: `未命名便签 ${num}.md`,
-        kind: 'markdown',
-        updatedAt: new Date().toISOString(),
-        content: `# 便签 ${num}\n\n在右侧产物分屏中随时记录想法、对比 Diff 或查阅 Agent 生成的文档。`,
-      };
-      return {
-        artifacts: { ...s.artifacts, [id]: doc },
-        openArtifactIds: [...s.openArtifactIds, id],
-        activeArtifactId: id,
-        artifactPaneOpen: true,
-      };
     }),
 
   toggleArtifactPane: (force) =>

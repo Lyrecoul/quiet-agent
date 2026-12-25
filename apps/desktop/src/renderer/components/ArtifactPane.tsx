@@ -1,6 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Code2, FileText, PanelRightOpen, Plus, SlidersHorizontal, X } from 'lucide-react';
-import type { ChartSpec, WidgetSpec } from '@quiet-agent/core';
+import {
+  BarChart3,
+  Braces,
+  Code2,
+  Download,
+  FileText,
+  GitFork,
+  Globe,
+  Image as ImageIcon,
+  PanelRightOpen,
+  RefreshCw,
+  SlidersHorizontal,
+  Table2,
+  X,
+} from 'lucide-react';
+import type { ArtifactDoc, ChartSpec, WidgetSpec } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { useTransientFlag } from '../hooks/useTransientFlag';
@@ -12,6 +26,30 @@ import { InteractiveWidgetCard } from './InteractiveWidgetCard';
 import { ErrorBoundary } from './ErrorBoundary';
 import { UnifiedDiffView } from './TurnOutputsOverview';
 import { GlisseSegmented } from './GlisseSegmented';
+import {
+  CsvTablePreview,
+  detectArtifactPreviewKind,
+  downloadArtifactDoc,
+  HtmlLivePreview,
+  isArtifactTsv,
+  JsonTreePreview,
+  VisualAssetPreview,
+} from './ArtifactPreviewRenderers';
+
+type ArtifactViewMode = 'preview' | 'source' | 'diff';
+
+function renderDocFormatIcon(doc: ArtifactDoc, size = 12.5) {
+  if (doc.kind === 'chart') return <BarChart3 size={size} strokeWidth={1.6} />;
+  if (doc.kind === 'widget') return <SlidersHorizontal size={size} strokeWidth={1.6} />;
+  const pk = detectArtifactPreviewKind(doc);
+  if (pk === 'html') return <Globe size={size} strokeWidth={1.6} />;
+  if (pk === 'svg' || pk === 'image') return <ImageIcon size={size} strokeWidth={1.6} />;
+  if (pk === 'csv') return <Table2 size={size} strokeWidth={1.6} />;
+  if (pk === 'json') return <Braces size={size} strokeWidth={1.6} />;
+  if (pk === 'mermaid') return <GitFork size={size} strokeWidth={1.6} />;
+  if (pk === 'markdown') return <FileText size={size} strokeWidth={1.6} />;
+  return <Code2 size={size} strokeWidth={1.6} />;
+}
 
 export function ArtifactPane() {
   const activeConvId = useAppStore((s) => s.activeConvId);
@@ -24,7 +62,7 @@ export function ArtifactPane() {
   const autoOpenArtifactPane = useAppStore((s) => s.settings.autoOpenArtifactPane ?? false);
 
   const openArtifact = useAppStore((s) => s.openArtifact);
-  const createScratchArtifact = useAppStore((s) => s.createScratchArtifact);
+  const openLocalFilePreview = useAppStore((s) => s.openLocalFilePreview);
   const setArtifactViewMode = useAppStore((s) => s.setArtifactViewMode);
   const setAutoOpenArtifactPane = useAppStore((s) => s.setAutoOpenArtifactPane);
   const closeArtifact = useAppStore((s) => s.closeArtifact);
@@ -33,6 +71,7 @@ export function ArtifactPane() {
   const showToast = useAppStore((s) => s.showToast);
 
   const [dragging, setDragging] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [fadeLeft, setFadeLeft] = useState(false);
   const [fadeRight, setFadeRight] = useState(false);
   const [copiedDoc, triggerCopiedDoc] = useTransientFlag(1600);
@@ -46,6 +85,44 @@ export function ArtifactPane() {
   useSmoothWheelScroll(bodyRef);
 
   const activeDoc = activeArtifactId ? artifacts[activeArtifactId] : null;
+  const activePreviewKind = useMemo(
+    () => (activeDoc ? detectArtifactPreviewKind(activeDoc) : null),
+    [activeDoc]
+  );
+
+  const modeOptions = useMemo<Array<{ value: ArtifactViewMode; label: string }>>(() => {
+    if (!activeDoc) return [];
+    if (activePreviewKind === 'image') return [];
+    if (activePreviewKind !== null) {
+      return [
+        { value: 'preview', label: '预览' },
+        { value: 'source', label: '源码' },
+        ...(activeDoc.diff ? [{ value: 'diff' as const, label: '差异' }] : []),
+      ];
+    }
+    if (activeDoc.diff) {
+      return [
+        { value: 'source', label: '原文' },
+        { value: 'diff', label: '差异' },
+      ];
+    }
+    return [];
+  }, [activeDoc, activePreviewKind]);
+
+  const resolvedViewMode: ArtifactViewMode = useMemo(() => {
+    if (!activeDoc) return 'source';
+    if (activePreviewKind === 'image') return 'preview';
+    const saved = artifactViewModeById[activeDoc.id];
+    if (saved && modeOptions.some((o) => o.value === saved)) {
+      return saved;
+    }
+    return activePreviewKind !== null ? 'preview' : 'source';
+  }, [activeDoc, activePreviewKind, artifactViewModeById, modeOptions]);
+
+  const isFullHeightPreview =
+    resolvedViewMode === 'preview' &&
+    (activePreviewKind === 'html' || activePreviewKind === 'svg' || activePreviewKind === 'image');
+
   const convArtifacts = useMemo(() => {
     if (!activeConvId) return [];
     return Object.values(artifacts)
@@ -143,7 +220,7 @@ export function ArtifactPane() {
   };
 
   const handleCopyDoc = async () => {
-    if (!activeDoc) return;
+    if (!activeDoc || activeDoc.kind === 'image') return;
     try {
       let textToCopy = activeDoc.content;
       if (activeDoc.kind === 'widget') {
@@ -178,6 +255,22 @@ export function ArtifactPane() {
       showToast('复制路径失败');
     }
   };
+
+  const handleRefreshFile = async () => {
+    if (!activeDoc?.filePath || refreshing) return;
+    const cleanPath = activeDoc.filePath.replace(/\s*·\s*L\d+(?:-L\d+)?$/i, '').trim();
+    if (!cleanPath) return;
+    setRefreshing(true);
+    try {
+      await openLocalFilePreview(cleanPath, activeDoc.title);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const showMetaBar = Boolean(
+    activeDoc && (activeDoc.filePath || activeDoc.diff || modeOptions.length > 1)
+  );
 
   return (
     <>
@@ -225,15 +318,7 @@ export function ArtifactPane() {
                       }
                     }}
                   >
-                    {doc.kind === 'code' ? (
-                      <Code2 size={12.5} strokeWidth={1.6} />
-                    ) : doc.kind === 'chart' ? (
-                      <BarChart3 size={12.5} strokeWidth={1.6} />
-                    ) : doc.kind === 'widget' ? (
-                      <SlidersHorizontal size={12.5} strokeWidth={1.6} />
-                    ) : (
-                      <FileText size={12.5} strokeWidth={1.6} />
-                    )}
+                    {renderDocFormatIcon(doc, 12.5)}
                     <span className="truncate">{doc.title}</span>
                     <button
                       type="button"
@@ -252,6 +337,35 @@ export function ArtifactPane() {
             </div>
 
             <div className="artifact-header-actions">
+              {activeDoc?.filePath && window.quietAgent?.readLocalFilePreview && (
+                <button
+                  type="button"
+                  className="canvas-icon-btn"
+                  style={{ width: 26, height: 26 }}
+                  disabled={refreshing}
+                  title="从本地磁盘重新加载"
+                  aria-label="重新加载本地文件"
+                  onClick={() => void handleRefreshFile()}
+                >
+                  <RefreshCw
+                    size={13}
+                    strokeWidth={1.6}
+                    className={refreshing ? 'artifact-spin' : undefined}
+                  />
+                </button>
+              )}
+              {activeDoc && (
+                <button
+                  type="button"
+                  className="canvas-icon-btn"
+                  style={{ width: 26, height: 26 }}
+                  title="下载当前产物"
+                  aria-label="下载当前产物"
+                  onClick={() => downloadArtifactDoc(activeDoc)}
+                >
+                  <Download size={13.5} strokeWidth={1.6} />
+                </button>
+              )}
               <button
                 type="button"
                 className={`canvas-icon-btn${autoOpenArtifactPane ? ' active' : ''}`}
@@ -270,8 +384,16 @@ export function ArtifactPane() {
                 type="button"
                 className="canvas-icon-btn"
                 style={{ width: 26, height: 26 }}
-                disabled={!activeDoc}
-                title={copiedDoc ? '已复制' : activeDoc ? '复制当前标签页内容' : '当前无打开内容'}
+                disabled={!activeDoc || activeDoc.kind === 'image'}
+                title={
+                  copiedDoc
+                    ? '已复制'
+                    : !activeDoc
+                      ? '当前无打开内容'
+                      : activeDoc.kind === 'image'
+                        ? '图片暂不支持复制文本，可点击下载按钮保存'
+                        : '复制当前标签页内容'
+                }
                 onClick={() => void handleCopyDoc()}
               >
                 <CopyIconMorph copied={copiedDoc} size={13.5} />
@@ -288,13 +410,16 @@ export function ArtifactPane() {
             </div>
           </div>
 
-          <div className="artifact-body" ref={bodyRef}>
+          <div
+            className={`artifact-body${isFullHeightPreview ? ' is-full-height' : ''}`}
+            ref={bodyRef}
+          >
             {activeDoc ? (
-              <div className="artifact-doc">
-                {(activeDoc.filePath || activeDoc.diff) && (
+              <div className={`artifact-doc${isFullHeightPreview ? ' is-full-height' : ''}`}>
+                {showMetaBar && (
                   <div className="artifact-doc-meta-bar">
                     <div className="artifact-doc-path-group">
-                      {activeDoc.filePath && (
+                      {activeDoc.filePath ? (
                         <>
                           <span className="artifact-doc-path mono truncate" title={activeDoc.filePath}>
                             {activeDoc.filePath}
@@ -309,6 +434,8 @@ export function ArtifactPane() {
                             <CopyIconMorph copied={copiedPath} size={11.5} />
                           </button>
                         </>
+                      ) : (
+                        <span className="artifact-doc-path mono truncate">{activeDoc.title}</span>
                       )}
                       {(activeDoc.addedLines !== undefined || activeDoc.removedLines !== undefined) &&
                         ((activeDoc.addedLines ?? 0) > 0 || (activeDoc.removedLines ?? 0) > 0) && (
@@ -318,22 +445,20 @@ export function ArtifactPane() {
                           </span>
                         )}
                     </div>
-                    {activeDoc.diff && (
+                    {modeOptions.length > 1 && (
                       <div className="artifact-mode-seg">
-                        <GlisseSegmented<'source' | 'diff'>
+                        <GlisseSegmented<ArtifactViewMode>
                           variant="segmented"
-                          value={artifactViewModeById[activeDoc.id] === 'diff' ? 'diff' : 'source'}
+                          value={resolvedViewMode}
                           onChange={(mode) => setArtifactViewMode(activeDoc.id, mode)}
-                          options={[
-                            { value: 'source', label: '原文' },
-                            { value: 'diff', label: '差异' },
-                          ]}
+                          options={modeOptions}
                         />
                       </div>
                     )}
                   </div>
                 )}
-                {activeDoc.diff && artifactViewModeById[activeDoc.id] === 'diff' ? (
+
+                {activeDoc.diff && resolvedViewMode === 'diff' ? (
                   <div className="artifact-diff-card">
                     <UnifiedDiffView diff={activeDoc.diff} />
                   </div>
@@ -375,7 +500,40 @@ export function ArtifactPane() {
                       }
                     })()}
                   </ErrorBoundary>
-                ) : activeDoc.kind === 'code' ? (
+                ) : resolvedViewMode === 'preview' && activePreviewKind === 'html' ? (
+                  <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.title}>
+                    <HtmlLivePreview content={activeDoc.content} title={activeDoc.title} />
+                  </ErrorBoundary>
+                ) : resolvedViewMode === 'preview' &&
+                  (activePreviewKind === 'svg' || activePreviewKind === 'image') ? (
+                  <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.title}>
+                    <VisualAssetPreview
+                      mode={activePreviewKind}
+                      content={activeDoc.content}
+                      title={activeDoc.title}
+                    />
+                  </ErrorBoundary>
+                ) : resolvedViewMode === 'preview' && activePreviewKind === 'mermaid' ? (
+                  <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.content}>
+                    <div className="agent-prose">
+                      <MarkdownProse content={`\`\`\`mermaid\n${activeDoc.content.trim()}\n\`\`\``} />
+                    </div>
+                  </ErrorBoundary>
+                ) : resolvedViewMode === 'preview' && activePreviewKind === 'csv' ? (
+                  <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.content}>
+                    <CsvTablePreview content={activeDoc.content} isTsv={isArtifactTsv(activeDoc)} />
+                  </ErrorBoundary>
+                ) : resolvedViewMode === 'preview' && activePreviewKind === 'json' ? (
+                  <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.content}>
+                    <JsonTreePreview content={activeDoc.content} />
+                  </ErrorBoundary>
+                ) : resolvedViewMode === 'preview' && activePreviewKind === 'markdown' ? (
+                  <div className="agent-prose">
+                    <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.content}>
+                      <MarkdownProse content={activeDoc.content} />
+                    </ErrorBoundary>
+                  </div>
+                ) : (
                   <div className="code-card" style={{ marginTop: 0 }}>
                     <div className="code-header">
                       <span className="mono">{activeDoc.title}</span>
@@ -385,12 +543,6 @@ export function ArtifactPane() {
                     </div>
                     <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.content}>
                       <HighlightedCode code={activeDoc.content} language={activeDoc.language ?? ''} />
-                    </ErrorBoundary>
-                  </div>
-                ) : (
-                  <div className="agent-prose">
-                    <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.content}>
-                      <MarkdownProse content={activeDoc.content} />
                     </ErrorBoundary>
                   </div>
                 )}
@@ -415,15 +567,7 @@ export function ArtifactPane() {
                             onClick={() => openArtifact(doc.id)}
                           >
                             <span className="artifact-empty-item-ico" aria-hidden="true">
-                              {doc.kind === 'code' ? (
-                                <Code2 size={13.5} strokeWidth={1.6} />
-                              ) : doc.kind === 'chart' ? (
-                                <BarChart3 size={13.5} strokeWidth={1.6} />
-                              ) : doc.kind === 'widget' ? (
-                                <SlidersHorizontal size={13.5} strokeWidth={1.6} />
-                              ) : (
-                                <FileText size={13.5} strokeWidth={1.6} />
-                              )}
+                              {renderDocFormatIcon(doc, 13.5)}
                             </span>
                             <span className="artifact-empty-item-body">
                               <span className="artifact-empty-item-title truncate">{doc.title}</span>
@@ -450,16 +594,8 @@ export function ArtifactPane() {
                       <FileText size={20} strokeWidth={1.4} />
                     </div>
                     <p className="artifact-empty-desc">
-                      Agent 创建或修改的文件、Diff 对比、Mermaid 图表与交互微件会收纳于此。
+                      支持实时预览 HTML、SVG、图片、Markdown、Mermaid、CSV 表格与 JSON 结构，也可对比文件 Diff。
                     </p>
-                    <button
-                      type="button"
-                      className="btn-subtle artifact-empty-action"
-                      onClick={createScratchArtifact}
-                    >
-                      <Plus size={13} strokeWidth={1.7} />
-                      <span>新建临时便签</span>
-                    </button>
                   </div>
                 )}
               </div>

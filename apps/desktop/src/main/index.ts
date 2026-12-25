@@ -1537,7 +1537,50 @@ function registerIpcHandlers(): void {
       try {
         const st = await stat(targetPath);
         if (!st.isFile()) {
-          return { ok: false, error: '目标路径是目录或非常规文件，暂不支持文本预览' };
+          return { ok: false, error: '目标路径是目录或非常规文件，暂不支持预览' };
+        }
+
+        const ext = targetPath.split('.').pop()?.toLowerCase() ?? '';
+        const displayPath =
+          projectRoot && !relative(projectRoot, targetPath).startsWith('..')
+            ? relative(projectRoot, targetPath).replace(/\\/g, '/')
+            : targetPath;
+
+        const IMAGE_MIME_MAP: Record<string, string> = {
+          png: 'image/png',
+          jpg: 'image/jpeg',
+          jpeg: 'image/jpeg',
+          webp: 'image/webp',
+          gif: 'image/gif',
+          avif: 'image/avif',
+          bmp: 'image/bmp',
+          ico: 'image/x-icon',
+        };
+        const imageMime = IMAGE_MIME_MAP[ext];
+        if (imageMime) {
+          const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+          if (st.size > MAX_IMAGE_BYTES) {
+            return { ok: false, error: `图片体积超过 10 MB（当前 ${Math.round(st.size / 1024 / 1024)} MB），暂不支持在侧边栏直接预览` };
+          }
+          const fh = await openFile(targetPath, 'r');
+          let imgBuf: Buffer;
+          try {
+            imgBuf = Buffer.allocUnsafe(st.size);
+            const { bytesRead } = await fh.read(imgBuf, 0, st.size, 0);
+            imgBuf = imgBuf.subarray(0, bytesRead);
+          } finally {
+            await fh.close();
+          }
+          return {
+            ok: true,
+            title: basename(targetPath),
+            resolvedPath: targetPath,
+            displayPath,
+            kind: 'image',
+            language: ext,
+            content: `data:${imageMime};base64,${imgBuf.toString('base64')}`,
+            truncated: false,
+          };
         }
 
         const MAX_PREVIEW_BYTES = 512 * 1024;
@@ -1565,7 +1608,6 @@ function registerIpcHandlers(): void {
           content += `\n\n// …文件体积超过 512 KB，预览已截断（完整大小 ${Math.round(st.size / 1024)} KB）`;
         }
 
-        const ext = targetPath.split('.').pop()?.toLowerCase() ?? '';
         const langMap: Record<string, string> = {
           ts: 'typescript',
           tsx: 'tsx',
@@ -1581,7 +1623,11 @@ function registerIpcHandlers(): void {
           html: 'html',
           htm: 'html',
           xml: 'xml',
-          svg: 'xml',
+          svg: 'svg',
+          csv: 'csv',
+          tsv: 'tsv',
+          mmd: 'mermaid',
+          mermaid: 'mermaid',
           md: 'markdown',
           markdown: 'markdown',
           mdx: 'markdown',
@@ -1605,18 +1651,21 @@ function registerIpcHandlers(): void {
           vue: 'html',
           svelte: 'html',
         };
-        const isMarkdown = ext === 'md' || ext === 'markdown' || ext === 'mdx';
-        const displayPath =
-          projectRoot && !relative(projectRoot, targetPath).startsWith('..')
-            ? relative(projectRoot, targetPath).replace(/\\/g, '/')
-            : targetPath;
+        const previewKind: ReadLocalFilePreviewResult['kind'] =
+          ext === 'md' || ext === 'markdown' || ext === 'mdx'
+            ? 'markdown'
+            : ext === 'html' || ext === 'htm'
+              ? 'html'
+              : ext === 'mmd' || ext === 'mermaid'
+                ? 'mermaid'
+                : 'code';
 
         return {
           ok: true,
           title: basename(targetPath),
           resolvedPath: targetPath,
           displayPath,
-          kind: isMarkdown ? 'markdown' : 'code',
+          kind: previewKind,
           language: langMap[ext] ?? 'text',
           content,
           truncated,
