@@ -23,6 +23,7 @@ import {
   FolderOpen,
   Globe,
   HelpCircle,
+  KeyRound,
   Lightbulb,
   ListTodo,
   Minimize2,
@@ -929,6 +930,7 @@ interface ConversationTurnListProps {
     resolution: UserQuestionResolution
   ) => void;
   onRegenerate: (turnId: string) => void;
+  onOpenProviderSettings: () => void;
 }
 
 const ConversationTurnList = memo(function ConversationTurnList({
@@ -963,6 +965,7 @@ const ConversationTurnList = memo(function ConversationTurnList({
   onResolveApproval,
   onResolveQuestion,
   onRegenerate,
+  onOpenProviderSettings,
 }: ConversationTurnListProps) {
   const initialWindowRef = useRef<{ deferredIds: Set<string>; endIdx: number } | null>(null);
   if (initialWindowRef.current === null) {
@@ -1232,6 +1235,7 @@ const ConversationTurnList = memo(function ConversationTurnList({
             onResolveApproval={onResolveApproval}
             onResolveQuestion={onResolveQuestion}
             onRegenerate={onRegenerate}
+            onOpenProviderSettings={onOpenProviderSettings}
           />
         );
       })}
@@ -1251,6 +1255,7 @@ export function ConversationStage() {
   const setAgentMode = useAppStore((s) => s.setAgentMode);
   const setDraft = useAppStore((s) => s.setDraft);
   const openArtifact = useAppStore((s) => s.openArtifact);
+  const openSettings = useAppStore((s) => s.openSettings);
   const resolveTurnApproval = useAppStore((s) => s.resolveTurnApproval);
   const resolveTurnQuestion = useAppStore((s) => s.resolveTurnQuestion);
   const toggleTurnTrace = useAppStore((s) => s.toggleTurnTrace);
@@ -1965,6 +1970,10 @@ export function ConversationStage() {
     [activeConvId, regenerateTurn]
   );
 
+  const handleOpenProviderSettings = useCallback(() => {
+    openSettings('providers');
+  }, [openSettings]);
+
   const handleEditHasTextChange = useCallback((hasText: boolean) => {
     setEditingHasText(hasText);
   }, []);
@@ -2078,6 +2087,7 @@ export function ConversationStage() {
             onResolveApproval={handleResolveApproval}
             onResolveQuestion={handleResolveQuestion}
             onRegenerate={handleRegenerateTurn}
+            onOpenProviderSettings={handleOpenProviderSettings}
           />
         )}
       </div>
@@ -2107,6 +2117,10 @@ export function ConversationStage() {
       <AttachmentPreviewModal attachment={previewAttachment} onClose={handleClosePreview} />
     </div>
   );
+}
+
+function isProviderAuthError(msg?: string): boolean {
+  return Boolean(msg && /API Key|密钥|认证失败|401|未配置|Unauthorized|invalid_api_key/i.test(msg));
 }
 
 function formatTurnProseForCopy(turn: ChatTurn): string {
@@ -2261,6 +2275,7 @@ interface TurnRowProps {
     resolution: UserQuestionResolution
   ) => void;
   onRegenerate: (turnId: string) => void;
+  onOpenProviderSettings: () => void;
 }
 
 const TurnRow = memo(function TurnRow({
@@ -2291,6 +2306,7 @@ const TurnRow = memo(function TurnRow({
   onResolveApproval,
   onResolveQuestion,
   onRegenerate,
+  onOpenProviderSettings,
 }: TurnRowProps) {
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [expandedCompactions, setExpandedCompactions] = useState<Record<string, boolean>>({});
@@ -2701,16 +2717,28 @@ const TurnRow = memo(function TurnRow({
           {turn.status === 'error' && turn.errorMessage && (
             <div className="turn-error-banner" role="alert">
               <span className="turn-error-text">{turn.errorMessage}</span>
-              {!isRunning && (
-                <button
-                  type="button"
-                  className="turn-error-retry-btn"
-                  onClick={() => onRegenerate(turn.id)}
-                >
-                  <RotateCcw size={12} strokeWidth={1.7} />
-                  <span>重试</span>
-                </button>
-              )}
+              <div className="turn-error-actions">
+                {isProviderAuthError(turn.errorMessage) && (
+                  <button
+                    type="button"
+                    className="turn-error-retry-btn turn-error-action-btn primary"
+                    onClick={onOpenProviderSettings}
+                  >
+                    <KeyRound size={12} strokeWidth={1.7} />
+                    <span>配置模型</span>
+                  </button>
+                )}
+                {!isRunning && (
+                  <button
+                    type="button"
+                    className="turn-error-retry-btn"
+                    onClick={() => onRegenerate(turn.id)}
+                  >
+                    <RotateCcw size={12} strokeWidth={1.7} />
+                    <span>重试</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </>
@@ -2884,16 +2912,28 @@ const TurnRow = memo(function TurnRow({
             {turn.status === 'error' && turn.errorMessage && (
               <div className="turn-error-banner" role="alert">
                 <span className="turn-error-text">{turn.errorMessage}</span>
-                {!isRunning && (
-                  <button
-                    type="button"
-                    className="turn-error-retry-btn"
-                    onClick={() => onRegenerate(turn.id)}
-                  >
-                    <RotateCcw size={12} strokeWidth={1.7} />
-                    <span>重试</span>
-                  </button>
-                )}
+                <div className="turn-error-actions">
+                  {isProviderAuthError(turn.errorMessage) && (
+                    <button
+                      type="button"
+                      className="turn-error-retry-btn turn-error-action-btn primary"
+                      onClick={onOpenProviderSettings}
+                    >
+                      <KeyRound size={12} strokeWidth={1.7} />
+                      <span>配置模型</span>
+                    </button>
+                  )}
+                  {!isRunning && (
+                    <button
+                      type="button"
+                      className="turn-error-retry-btn"
+                      onClick={() => onRegenerate(turn.id)}
+                    >
+                      <RotateCcw size={12} strokeWidth={1.7} />
+                      <span>重试</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </article>

@@ -492,7 +492,10 @@ export function ModelSelector() {
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === '/' && !searchOpen && document.activeElement !== searchInputRef.current) {
+      if (e.isComposing || e.keyCode === 229) return;
+      const inSearchInput = document.activeElement === searchInputRef.current;
+
+      if (e.key === '/' && !searchOpen && !inSearchInput) {
         e.preventDefault();
         setSearchOpen(true);
         return;
@@ -501,13 +504,16 @@ export function ModelSelector() {
         e.preventDefault();
         resetAimState();
         lastDrilledPosRef.current = null;
-        setKbIndex((i) => Math.min(filteredModels.length - 1, i + 1));
+        if (filteredModels.length === 0) return;
+        setKbIndex((i) => (i < 0 ? 0 : (i + 1) % filteredModels.length));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         resetAimState();
         lastDrilledPosRef.current = null;
-        setKbIndex((i) => Math.max(0, i - 1));
+        if (filteredModels.length === 0) return;
+        setKbIndex((i) => (i <= 0 ? filteredModels.length - 1 : i - 1));
       } else if (e.key === 'ArrowRight') {
+        if (inSearchInput && searchQuery.length > 0) return;
         const focused = filteredModels[kbIndex] ?? currentModel;
         if (focused) {
           resetAimState();
@@ -515,6 +521,7 @@ export function ModelSelector() {
           commitDrilledId(focused.id);
         }
       } else if (e.key === 'ArrowLeft' && drilledId) {
+        if (inSearchInput && searchQuery.length > 0) return;
         e.preventDefault();
         resetAimState();
         lastDrilledPosRef.current = null;

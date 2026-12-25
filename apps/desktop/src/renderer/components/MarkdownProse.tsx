@@ -18,7 +18,7 @@ import remarkGfm from 'remark-gfm';
 import mermaid from 'mermaid';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
-import { Columns2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Columns2 } from 'lucide-react';
 import type { OutputMode } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useTransientFlag } from '../hooks/useTransientFlag';
@@ -288,6 +288,16 @@ function MermaidCard({
   const [showSource, setShowSource] = useState(false);
   const [svgHtml, setSvgHtml] = useState<string | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
+  const [copied, triggerCopied] = useTransientFlag(1600);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(source.trim());
+      triggerCopied();
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     if (drafting) {
@@ -357,6 +367,25 @@ function MermaidCard({
           {drafting ? '正在绘制 Mermaid 架构图…' : 'Mermaid · 图表预览'}
         </span>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {!drafting && (
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{
+                height: 22,
+                fontSize: 11.5,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                color: copied ? 'var(--status-success)' : undefined,
+                transition: 'color 200ms var(--ease-decel)',
+              }}
+              onClick={() => void handleCopy()}
+            >
+              <CopyIconMorph copied={copied} size={12} />
+              <span>{copied ? '已复制' : '复制'}</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn-ghost"
@@ -534,7 +563,13 @@ function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
 }
 
 function CodeCard({ language, code, streaming }: { language: string; code: string; streaming?: boolean }) {
+  const openArtifact = useAppStore((s) => s.openArtifact);
   const [copied, triggerCopied] = useTransientFlag(1600);
+  const [expanded, setExpanded] = useState(false);
+
+  const lineCount = useMemo(() => (code ? code.split('\n').length : 0), [code]);
+  const isCollapsible = !streaming && lineCount > 28;
+  const isCollapsed = isCollapsible && !expanded;
 
   const handleCopy = async () => {
     try {
@@ -545,35 +580,104 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
     }
   };
 
+  const handleOpenInSplit = () => {
+    const convId = useAppStore.getState().activeConvId ?? 'scratch';
+    const lang = language || 'text';
+    const id = `code_${hashStableId(`${convId}:${lang}:${code}`)}`;
+    useAppStore.setState((s) => ({
+      artifacts: {
+        ...s.artifacts,
+        [id]: {
+          id,
+          conversationId: convId,
+          title: language ? `代码片段.${language}` : '代码片段.txt',
+          kind: 'code',
+          language: lang,
+          content: code,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    }));
+    openArtifact(id);
+  };
+
   return (
     <div className="code-card">
       <div className="code-header">
-        <span className="mono">{language || 'text'}</span>
+        <span className="code-header-meta">
+          <span className="mono">{language || 'text'}</span>
+          {!streaming && lineCount >= 5 && (
+            <span className="code-line-count mono">· {lineCount} 行</span>
+          )}
+        </span>
         {streaming ? (
           <span className="shimmer" style={{ fontSize: 11.5 }}>
             正在输出代码…
           </span>
         ) : (
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{
-              height: 22,
-              fontSize: 11.5,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 5,
-              color: copied ? 'var(--status-success)' : undefined,
-              transition: 'color 200ms var(--ease-decel)',
-            }}
-            onClick={() => void handleCopy()}
-          >
-            <CopyIconMorph copied={copied} size={12} />
-            <span>{copied ? '已复制' : '复制'}</span>
-          </button>
+          <div className="code-header-actions">
+            {lineCount >= 8 && (
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{
+                  height: 22,
+                  fontSize: 11.5,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+                title="在右侧分屏中查看代码"
+                onClick={handleOpenInSplit}
+              >
+                <Columns2 size={12} strokeWidth={1.6} />
+                <span>分屏</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{
+                height: 22,
+                fontSize: 11.5,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                color: copied ? 'var(--status-success)' : undefined,
+                transition: 'color 200ms var(--ease-decel)',
+              }}
+              onClick={() => void handleCopy()}
+            >
+              <CopyIconMorph copied={copied} size={12} />
+              <span>{copied ? '已复制' : '复制'}</span>
+            </button>
+          </div>
         )}
       </div>
-      <HighlightedCode code={code} language={language} streaming={streaming} />
+      <div className={`code-body-wrap${isCollapsed ? ' is-collapsed' : ''}`}>
+        <HighlightedCode code={code} language={language} streaming={streaming} />
+        {isCollapsed && <div className="code-collapse-fade" aria-hidden="true" />}
+      </div>
+      {isCollapsible && (
+        <button
+          type="button"
+          className="code-expand-bar"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? (
+            <>
+              <ChevronUp size={13} strokeWidth={1.7} />
+              <span>收起代码</span>
+            </>
+          ) : (
+            <>
+              <ChevronDown size={13} strokeWidth={1.7} />
+              <span>展开全部 {lineCount} 行</span>
+            </>
+          )}
+        </button>
+      )}
     </div>
   );
 }

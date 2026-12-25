@@ -236,7 +236,13 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
   const addManualModel = useAppStore((s) => s.addManualModel);
   const removeModel = useAppStore((s) => s.removeModel);
 
-  const [selectedProviderId, setSelectedProviderId] = useState<string>('deepseek');
+  const [selectedProviderId, setSelectedProviderId] = useState<string>(() => {
+    const activeModel = models.find((m) => m.id === settings.activeModelId);
+    if (activeModel && providers.some((p) => p.id === activeModel.providerId)) {
+      return activeModel.providerId;
+    }
+    return providers.find((p) => p.enabled)?.id ?? providers[0]?.id ?? 'deepseek';
+  });
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [showKeyText, setShowKeyText] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -261,6 +267,17 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
   const [catalogNotice, setCatalogNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmDangerKey, setConfirmDangerKey] = useState<string | null>(null);
+
+  const prevSettingsTabRef = useRef(settingsTab);
+  useEffect(() => {
+    const enteringProviders = settingsTab === 'providers' && prevSettingsTabRef.current !== 'providers';
+    prevSettingsTabRef.current = settingsTab;
+    if (!enteringProviders || addingProvider) return;
+    const activeModel = models.find((m) => m.id === settings.activeModelId);
+    if (activeModel && providers.some((p) => p.id === activeModel.providerId)) {
+      setSelectedProviderId(activeModel.providerId);
+    }
+  }, [settingsTab, addingProvider, settings.activeModelId, models, providers]);
 
   useEffect(() => {
     setConfirmDangerKey(null);

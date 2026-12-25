@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  Copy,
+  Download,
   FolderInput,
   FolderOpen,
   Pencil,
@@ -12,6 +14,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import {
+  downloadMarkdownFile,
+  formatConversationAsMarkdown,
+  loadConversationTurnsForExport,
+} from '../utils/exportMarkdown';
 
 export function ContextMenu() {
   const ctx = useAppStore((s) => s.contextMenu);
@@ -238,6 +245,74 @@ export function ContextMenu() {
               ))}
             </>
           )}
+
+          <div className="ctx-sep" />
+
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const conv = targetConv;
+              const projName = projects.find((p) => p.id === conv.projectId)?.name;
+              closeContextMenu();
+              void (async () => {
+                try {
+                  const turns = await loadConversationTurnsForExport(conv.id);
+                  if (turns.length === 0) {
+                    showToast('当前会话暂无可导出的消息内容');
+                    return;
+                  }
+                  const md = formatConversationAsMarkdown({
+                    title: conv.title,
+                    projectName: projName,
+                    turns,
+                  });
+                  await navigator.clipboard.writeText(md);
+                  showToast('已复制会话 Markdown');
+                } catch {
+                  showToast('复制 Markdown 失败');
+                }
+              })();
+            }}
+          >
+            <span className="ctx-item-left">
+              <Copy size={14} strokeWidth={1.5} />
+              复制为 Markdown
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const conv = targetConv;
+              const projName = projects.find((p) => p.id === conv.projectId)?.name;
+              closeContextMenu();
+              void (async () => {
+                try {
+                  const turns = await loadConversationTurnsForExport(conv.id);
+                  if (turns.length === 0) {
+                    showToast('当前会话暂无可导出的消息内容');
+                    return;
+                  }
+                  const md = formatConversationAsMarkdown({
+                    title: conv.title,
+                    projectName: projName,
+                    turns,
+                  });
+                  downloadMarkdownFile(conv.title, md);
+                  showToast(`已导出「${conv.title}.md」`);
+                } catch {
+                  showToast('导出 Markdown 失败');
+                }
+              })();
+            }}
+          >
+            <span className="ctx-item-left">
+              <Download size={14} strokeWidth={1.5} />
+              导出 Markdown (.md)
+            </span>
+          </button>
 
           <div className="ctx-sep" />
 

@@ -2399,10 +2399,59 @@ button.trace-web-item-title:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 7px 12px;
   border-bottom: 1px solid var(--border-subtle);
   font-size: 11.5px;
   color: var(--text-muted);
+}
+.code-header-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.code-line-count {
+  opacity: 0.72;
+}
+.code-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.code-body-wrap {
+  position: relative;
+}
+.code-body-wrap.is-collapsed pre {
+  max-height: 460px;
+  overflow-y: hidden;
+}
+.code-collapse-fade {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 56px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent 0%, var(--bg-code) 92%);
+}
+.code-expand-bar {
+  width: 100%;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  font-size: 12px;
+  color: var(--text-muted);
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.code-expand-bar:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
 }
 .code-card pre {
   margin: 0;
@@ -3387,6 +3436,21 @@ button.trace-web-item-title:hover {
 }
 .turn-error-retry-btn:active {
   transform: scale(0.96);
+}
+.turn-error-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.turn-error-action-btn.primary {
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.turn-error-action-btn.primary:hover {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-canvas));
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
 /* Progressive Turn Hydration & Deferred Placeholder */

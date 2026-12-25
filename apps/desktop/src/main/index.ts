@@ -4,7 +4,7 @@ import { open as openFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, session, shell } from 'electron';
 import {
   BackgroundTaskManager,
   type BackgroundTaskOutputSnapshot,
@@ -85,7 +85,7 @@ import {
   type WindowStateSnapshot,
   type WorkspaceProject,
 } from '@quiet-agent/core/node';
-import { LocalHarnessStorage, providerRequiresSecret } from './storage';
+import { LocalHarnessStorage, providerRequiresSecret, type SavedWindowBounds } from './storage';
 
 interface ResolvedWebSearchRuntime {
   context: WebSearchExecutionContext;
@@ -612,6 +612,31 @@ function resolveDesktopWindowIconPath(): string | undefined {
   return undefined;
 }
 
+function resolveInitialWindowBounds(saved: SavedWindowBounds | null): SavedWindowBounds {
+  const fallback: SavedWindowBounds = { width: 1360, height: 880, isMaximized: false };
+  if (!saved) return fallback;
+
+  const width = Math.max(920, Math.round(saved.width));
+  const height = Math.max(620, Math.round(saved.height));
+  const isMaximized = Boolean(saved.isMaximized);
+
+  if (typeof saved.x === 'number' && Number.isFinite(saved.x) && typeof saved.y === 'number' && Number.isFinite(saved.y)) {
+    const x = Math.round(saved.x);
+    const y = Math.round(saved.y);
+    const displays = screen.getAllDisplays();
+    const visibleOnDisplay = displays.some(({ workArea: wa }) => {
+      const overlapW = Math.min(x + width, wa.x + wa.width) - Math.max(x, wa.x);
+      const overlapH = Math.min(y + height, wa.y + wa.height) - Math.max(y, wa.y);
+      return overlapW >= 120 && overlapH >= 80;
+    });
+    if (visibleOnDisplay) {
+      return { x, y, width, height, isMaximized };
+    }
+  }
+
+  return { width, height, isMaximized };
+}
+
 function createWindow(): BrowserWindow {
   const initialTheme = storage.getSettings().theme;
   syncNativeThemeChrome(initialTheme);
@@ -619,9 +644,13 @@ function createWindow(): BrowserWindow {
   const isMac = process.platform === 'darwin';
   const isLinux = process.platform === 'linux';
   const desktopIconPath = resolveDesktopWindowIconPath();
+  const initialBounds = resolveInitialWindowBounds(storage.getWindowBounds());
   const win = new BrowserWindow({
-    width: 1360,
-    height: 880,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    ...(typeof initialBounds.x === 'number' && typeof initialBounds.y === 'number'
+      ? { x: initialBounds.x, y: initialBounds.y }
+      : {}),
     minWidth: 920,
     minHeight: 620,
     backgroundColor: isLinux ? '#00000000' : resolveThemeShellBg(initialTheme),
@@ -641,6 +670,56 @@ function createWindow(): BrowserWindow {
     },
   });
 
+  if (initialBounds.isMaximized) {
+    win.maximize();
+  }
+
+  let lastNormalBounds: SavedWindowBounds = {
+    ...(typeof initialBounds.x === 'number' ? { x: initialBounds.x } : {}),
+    ...(typeof initialBounds.y === 'number' ? { y: initialBounds.y } : {}),
+    width: initialBounds.width,
+    height: initialBounds.height,
+  };
+  let saveBoundsTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const captureNormalBounds = () => {
+    if (win.isDestroyed() || win.isMinimized() || win.isMaximized() || win.isFullScreen()) {
+      return;
+    }
+    const b = win.getBounds();
+    lastNormalBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
+  };
+
+  const persistWindowBoundsNow = () => {
+    if (saveBoundsTimer) {
+      clearTimeout(saveBoundsTimer);
+      saveBoundsTimer = null;
+    }
+    if (win.isDestroyed()) return;
+    captureNormalBounds();
+    storage.saveWindowBounds({
+      ...lastNormalBounds,
+      isMaximized: win.isMaximized(),
+    });
+  };
+
+  const schedulePersistWindowBounds = () => {
+    captureNormalBounds();
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+    saveBoundsTimer = setTimeout(() => {
+      saveBoundsTimer = null;
+      if (win.isDestroyed()) return;
+      storage.saveWindowBounds({
+        ...lastNormalBounds,
+        isMaximized: win.isMaximized(),
+      });
+    }, 400);
+  };
+
+  win.on('resize', schedulePersistWindowBounds);
+  win.on('move', schedulePersistWindowBounds);
+  win.on('close', persistWindowBoundsNow);
+
   if (!isMac) {
     win.setMenuBarVisibility(false);
     win.removeMenu();
@@ -653,6 +732,15 @@ function createWindow(): BrowserWindow {
       } else if (input.key === 'F11') {
         event.preventDefault();
         win.setFullScreen(!win.isFullScreen());
+      } else if (input.control && !input.alt && !input.meta && (input.key === '=' || input.key === '+')) {
+        event.preventDefault();
+        win.webContents.setZoomLevel(Math.min(4, win.webContents.getZoomLevel() + 0.5));
+      } else if (input.control && !input.alt && !input.meta && input.key === '-') {
+        event.preventDefault();
+        win.webContents.setZoomLevel(Math.max(-3, win.webContents.getZoomLevel() - 0.5));
+      } else if (input.control && !input.alt && !input.meta && input.key === '0') {
+        event.preventDefault();
+        win.webContents.setZoomLevel(0);
       } else if (process.env.ELECTRON_RENDERER_URL && input.control && key === 'r') {
         event.preventDefault();
         if (input.shift) {
@@ -664,13 +752,40 @@ function createWindow(): BrowserWindow {
     });
   }
 
+  win.webContents.on('context-menu', (_event, params) => {
+    const hasSelection = params.selectionText.trim().length > 0;
+    if (!params.isEditable && !hasSelection) return;
+
+    const template: Electron.MenuItemConstructorOptions[] = params.isEditable
+      ? [
+          { label: '剪切', role: 'cut', enabled: params.editFlags.canCut },
+          { label: '复制', role: 'copy', enabled: params.editFlags.canCopy },
+          { label: '粘贴', role: 'paste', enabled: params.editFlags.canPaste },
+          { type: 'separator' },
+          { label: '全选', role: 'selectAll', enabled: params.editFlags.canSelectAll },
+        ]
+      : [
+          { label: '复制', role: 'copy', enabled: params.editFlags.canCopy },
+          { label: '全选', role: 'selectAll' },
+        ];
+
+    const menu = Menu.buildFromTemplate(template);
+    menu.popup({ window: win });
+  });
+
   const pushWindowState = () => {
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
       win.webContents.send('window:stateChanged', getWindowStateSnapshot(win));
     }
   };
-  win.on('maximize', pushWindowState);
-  win.on('unmaximize', pushWindowState);
+  win.on('maximize', () => {
+    persistWindowBoundsNow();
+    pushWindowState();
+  });
+  win.on('unmaximize', () => {
+    persistWindowBoundsNow();
+    pushWindowState();
+  });
   win.on('enter-full-screen', pushWindowState);
   win.on('leave-full-screen', pushWindowState);
   win.on('focus', pushWindowState);

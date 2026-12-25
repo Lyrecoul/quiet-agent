@@ -3,6 +3,8 @@ import {
   Archive,
   ArchiveRestore,
   BookOpen,
+  Copy,
+  Download,
   Folder,
   Globe,
   Maximize2,
@@ -21,6 +23,11 @@ import {
 import type { ThemeId } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { formatModShortcut } from '../utils/platform';
+import {
+  downloadMarkdownFile,
+  formatConversationAsMarkdown,
+  loadConversationTurnsForExport,
+} from '../utils/exportMarkdown';
 
 interface CommandEntry {
   id: string;
@@ -148,7 +155,7 @@ export function CommandPalette() {
           setOpen(false);
         },
       },
-      ...(hasActiveTurns
+      ...(hasActiveTurns && activeConv
         ? [
             {
               id: 'act:find',
@@ -158,6 +165,64 @@ export function CommandPalette() {
               onSelect: () => {
                 setOpen(false);
                 openConversationFind();
+              },
+            },
+            {
+              id: 'act:copy-md',
+              group: '快捷操作' as const,
+              label: '复制当前对话为 Markdown',
+              meta: 'Markdown',
+              onSelect: () => {
+                const conv = activeConv;
+                const projName = projects.find((p) => p.id === conv.projectId)?.name;
+                setOpen(false);
+                void (async () => {
+                  try {
+                    const turns = await loadConversationTurnsForExport(conv.id);
+                    if (turns.length === 0) {
+                      showToast('当前会话暂无可导出的消息内容');
+                      return;
+                    }
+                    const md = formatConversationAsMarkdown({
+                      title: conv.title,
+                      projectName: projName,
+                      turns,
+                    });
+                    await navigator.clipboard.writeText(md);
+                    showToast('已复制会话 Markdown');
+                  } catch {
+                    showToast('复制 Markdown 失败');
+                  }
+                })();
+              },
+            },
+            {
+              id: 'act:export-md',
+              group: '快捷操作' as const,
+              label: '导出当前对话为 Markdown (.md)',
+              meta: '.md',
+              onSelect: () => {
+                const conv = activeConv;
+                const projName = projects.find((p) => p.id === conv.projectId)?.name;
+                setOpen(false);
+                void (async () => {
+                  try {
+                    const turns = await loadConversationTurnsForExport(conv.id);
+                    if (turns.length === 0) {
+                      showToast('当前会话暂无可导出的消息内容');
+                      return;
+                    }
+                    const md = formatConversationAsMarkdown({
+                      title: conv.title,
+                      projectName: projName,
+                      turns,
+                    });
+                    downloadMarkdownFile(conv.title, md);
+                    showToast(`已导出「${conv.title}.md」`);
+                  } catch {
+                    showToast('导出 Markdown 失败');
+                  }
+                })();
               },
             },
           ]
@@ -506,6 +571,8 @@ export function CommandPalette() {
                     {entry.group === '项目工作区' && <Folder size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
                     {entry.id === 'act:new' && <Plus size={14} strokeWidth={1.6} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
                     {entry.id === 'act:find' && <Search size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:copy-md' && <Copy size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:export-md' && <Download size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
                     {entry.id === 'act:compact' && <Minimize2 size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
                     {entry.id === 'act:mode' && <Sparkles size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
                     {entry.id === 'act:sidebar' && <PanelLeft size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}

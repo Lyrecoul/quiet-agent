@@ -62,6 +62,14 @@ interface SecretEnvelope {
   value: string;
 }
 
+export interface SavedWindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  isMaximized?: boolean;
+}
+
 const DEFAULT_PROVIDERS: ProviderConfig[] = [
   ...DEFAULT_BUILTIN_PROVIDERS,
   {
@@ -220,6 +228,7 @@ export class LocalHarnessStorage {
   private readonly modelsPath: string;
   private readonly modelsDevPath: string;
   private readonly mcpServersPath: string;
+  private readonly windowStatePath: string;
   private readonly history: WorkspaceHistoryStore;
 
   private settings: UserSettings;
@@ -244,6 +253,7 @@ export class LocalHarnessStorage {
     this.modelsPath = join(this.dir, 'models.json');
     this.modelsDevPath = join(this.dir, 'models-dev.json');
     this.mcpServersPath = join(this.dir, 'mcp-servers.json');
+    this.windowStatePath = join(this.dir, 'window-state.json');
 
     const storedSettings = readJsonSafe<Partial<UserSettings>>(
       this.settingsPath,
@@ -1260,5 +1270,30 @@ export class LocalHarnessStorage {
     this.mcpServers[idx] = updated;
     atomicWriteJson(this.mcpServersPath, this.mcpServers);
     return updated;
+  }
+
+  getWindowBounds(): SavedWindowBounds | null {
+    const raw = readJsonSafe<SavedWindowBounds | null>(
+      this.windowStatePath,
+      null,
+      (val): val is SavedWindowBounds | null =>
+        val === null ||
+        (isPlainRecord(val) &&
+          typeof val.width === 'number' &&
+          Number.isFinite(val.width) &&
+          val.width > 0 &&
+          typeof val.height === 'number' &&
+          Number.isFinite(val.height) &&
+          val.height > 0)
+    );
+    return raw;
+  }
+
+  saveWindowBounds(bounds: SavedWindowBounds): void {
+    try {
+      atomicWriteJson(this.windowStatePath, bounds);
+    } catch (err) {
+      console.warn('[storage] Failed to persist window bounds:', err);
+    }
   }
 }
