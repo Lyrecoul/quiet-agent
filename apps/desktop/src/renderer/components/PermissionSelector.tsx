@@ -1,3 +1,5 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Globe, MessageSquare, RotateCcw, Settings2, ShieldCheck, ShieldOff, Sparkles, Terminal } from 'lucide-react';
 import {
   DEFAULT_DECISION_MODEL_CONFIG,
@@ -12,6 +14,15 @@ import { GlisseSegmented } from './GlisseSegmented';
 
 const PRESET_ORDER: PermissionPresetId[] = ['review', 'default', 'auto', 'turbo'];
 const EMPTY_SESSION_RULES: readonly string[] = [];
+
+interface PermMenuPlacement {
+  direction: 'up' | 'down';
+  left: number;
+  width: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: number;
+}
 
 export function PermissionSelector() {
   const agentMode = useAppStore((s) => s.settings.activeAgentMode);
@@ -39,6 +50,68 @@ export function PermissionSelector() {
   const current = PERMISSION_PRESET_META[activePerm];
   const isChatMode = agentMode === 'chat';
 
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [placement, setPlacement] = useState<PermMenuPlacement | null>(null);
+
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+
+    const VIEWPORT_PAD = 12;
+    const TRIGGER_GAP = 6;
+    const EXPANDED_ESTIMATE = 450;
+
+    const updatePlacement = () => {
+      const trigger = triggerRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const menuWidth = Math.min(296, window.innerWidth - VIEWPORT_PAD * 2);
+      const spaceAbove = rect.top - TRIGGER_GAP - VIEWPORT_PAD;
+      const spaceBelow = window.innerHeight - rect.bottom - TRIGGER_GAP - VIEWPORT_PAD;
+      const openDown = spaceAbove < EXPANDED_ESTIMATE && spaceBelow > spaceAbove;
+
+      const rightEdge = Math.min(
+        window.innerWidth - VIEWPORT_PAD,
+        Math.max(VIEWPORT_PAD + menuWidth, rect.right)
+      );
+      const left = Math.max(VIEWPORT_PAD, rightEdge - menuWidth);
+
+      if (openDown) {
+        setPlacement({
+          direction: 'down',
+          left,
+          width: menuWidth,
+          top: rect.bottom + TRIGGER_GAP,
+          maxHeight: Math.max(200, Math.floor(spaceBelow)),
+        });
+      } else {
+        setPlacement({
+          direction: 'up',
+          left,
+          width: menuWidth,
+          bottom: window.innerHeight - rect.top + TRIGGER_GAP,
+          maxHeight: Math.max(200, Math.floor(spaceAbove)),
+        });
+      }
+    };
+
+    updatePlacement();
+
+    const onScroll = (e: Event) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      updatePlacement();
+    };
+
+    window.addEventListener('resize', updatePlacement);
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      window.removeEventListener('resize', updatePlacement);
+      window.removeEventListener('scroll', onScroll, true);
+    };
+  }, [isOpen]);
+
   const sandboxEnabled = sandbox.mode === 'workspace';
   const sandboxActive = sandboxEnabled && Boolean(sandboxCaps?.available);
   const hasSessionRules = !isChatMode && Boolean(activeConvId) && sessionRules.length > 0;
@@ -56,49 +129,37 @@ export function PermissionSelector() {
       ? sandboxCaps?.backend ?? '已启用'
       : '仅路径约束';
 
-  return (
-    <div className="perm-aligned-anchor">
-      <button
-        type="button"
-        className={`perm-trigger-pill${isOpen ? ' open' : ''}${!isChatMode && current.isDangerous ? ' is-turbo' : ''}${isChatMode ? ' is-chat' : ''}`}
-        title={
-          isChatMode
-            ? '当前为纯对话模式（不挂载本地工作区工具）— 点击切换模式或权限'
-            : `自主任务模式 · 权限预设：${current.label} — 点击切换`
-        }
-        onClick={(e) => {
-          e.stopPropagation();
-          setActivePopover(isOpen ? null : 'permission');
-        }}
-      >
-        <span className="perm-trig-icon">
-          {isChatMode ? (
-            <MessageSquare size={13.5} strokeWidth={1.6} />
-          ) : (
-            <PermissionShieldIcon preset={activePerm} />
-          )}
-        </span>
-        <span className="perm-trig-label">{isChatMode ? '纯对话' : current.label}</span>
-        <ChevronDown className="perm-trig-chevron" size={12} strokeWidth={1.6} />
-      </button>
+  const menuNode = (
+    <div
+      ref={menuRef}
+      className={`perm-aligned-menu elevated-popover${placement?.direction === 'down' ? ' open-down' : ''}${isOpen && placement ? ' open' : ''}`}
+      style={
+        placement
+          ? {
+              left: placement.left,
+              width: placement.width,
+              top: placement.top,
+              bottom: placement.bottom,
+              maxHeight: placement.maxHeight,
+            }
+          : { left: -9999, bottom: 0, width: 296 }
+      }
+      role="dialog"
+      aria-label="模式与权限设置"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="perm-mode-header">
+        <GlisseSegmented<AgentMode>
+          value={agentMode}
+          onChange={(m) => setAgentMode(m)}
+          options={[
+            { value: 'chat', label: '纯对话' },
+            { value: 'task', label: '自主任务' },
+          ]}
+        />
+      </div>
 
-      <div
-        className={`perm-aligned-menu elevated-popover${isOpen ? ' open' : ''}`}
-        role="dialog"
-        aria-label="模式与权限设置"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="perm-mode-header">
-          <GlisseSegmented<AgentMode>
-            value={agentMode}
-            onChange={(m) => setAgentMode(m)}
-            options={[
-              { value: 'chat', label: '纯对话' },
-              { value: 'task', label: '自主任务' },
-            ]}
-          />
-        </div>
-
+      <div className="perm-menu-body">
         <div className={`perm-mode-collapse${isChatMode ? ' open' : ''}`} aria-hidden={!isChatMode}>
           <div className="perm-mode-collapse-inner">
             <div className="perm-chat-note">
@@ -236,31 +297,62 @@ export function PermissionSelector() {
             <span className={`quiet-switch compact${showEnvBar ? ' on' : ''}`} aria-hidden="true" />
           </button>
         </div>
+      </div>
 
-        <div className="perm-menu-footer">
-          <div className="perm-footer-actions">
-            {hasSessionRules && (
-              <button
-                type="button"
-                className="perm-footer-btn"
-                title={`清除本会话已放行的 ${sessionRules.length} 条临时授权`}
-                onClick={() => void clearSessionAllowRules(activeConvId!)}
-              >
-                <RotateCcw size={11.5} strokeWidth={1.7} />
-                <span>清空放行 ({sessionRules.length})</span>
-              </button>
-            )}
+      <div className="perm-menu-footer">
+        <div className="perm-footer-actions">
+          {hasSessionRules && (
             <button
               type="button"
-              className={`perm-footer-btn primary${!hasSessionRules ? ' is-full' : ''}`}
-              onClick={() => openSettings('general')}
+              className="perm-footer-btn"
+              title={`清除本会话已放行的 ${sessionRules.length} 条临时授权`}
+              onClick={() => void clearSessionAllowRules(activeConvId!)}
             >
-              <Settings2 size={11.5} strokeWidth={1.7} />
-              <span>{isChatMode ? '权限与通用设置' : '沙盒与规则设置'}</span>
+              <RotateCcw size={11.5} strokeWidth={1.7} />
+              <span>清空放行 ({sessionRules.length})</span>
             </button>
-          </div>
+          )}
+          <button
+            type="button"
+            className={`perm-footer-btn primary${!hasSessionRules ? ' is-full' : ''}`}
+            onClick={() => openSettings('general')}
+          >
+            <Settings2 size={11.5} strokeWidth={1.7} />
+            <span>{isChatMode ? '权限与通用设置' : '沙盒与规则设置'}</span>
+          </button>
         </div>
       </div>
+    </div>
+  );
+
+  return (
+    <div className="perm-aligned-anchor">
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`perm-trigger-pill${isOpen ? ' open' : ''}${!isChatMode && current.isDangerous ? ' is-turbo' : ''}${isChatMode ? ' is-chat' : ''}`}
+        title={
+          isChatMode
+            ? '当前为纯对话模式（不挂载本地工作区工具）— 点击切换模式或权限'
+            : `自主任务模式 · 权限预设：${current.label} — 点击切换`
+        }
+        onClick={(e) => {
+          e.stopPropagation();
+          setActivePopover(isOpen ? null : 'permission');
+        }}
+      >
+        <span className="perm-trig-icon">
+          {isChatMode ? (
+            <MessageSquare size={13.5} strokeWidth={1.6} />
+          ) : (
+            <PermissionShieldIcon preset={activePerm} />
+          )}
+        </span>
+        <span className="perm-trig-label">{isChatMode ? '纯对话' : current.label}</span>
+        <ChevronDown className="perm-trig-chevron" size={12} strokeWidth={1.6} />
+      </button>
+
+      {typeof document !== 'undefined' ? createPortal(menuNode, document.body) : null}
     </div>
   );
 }

@@ -640,6 +640,7 @@
 .perm-mode-header {
   padding: 2px 2px 7px;
   border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 .perm-mode-header .segmented {
   display: flex;
@@ -657,7 +658,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 8px 4px;
+  padding: 6px 8px 3px;
   font-size: 11.5px;
   color: var(--text-muted);
 }
@@ -709,14 +710,16 @@
 }
 
 .perm-aligned-menu {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 6px);
+  position: fixed;
+  display: flex;
+  flex-direction: column;
   width: 296px;
   max-width: calc(100vw - 24px);
   padding: 6px;
+  overflow: hidden;
   border-radius: var(--radius-md);
   z-index: var(--z-popover);
+  -webkit-app-region: no-drag;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -727,18 +730,28 @@
     transform 180ms var(--ease-decel),
     visibility 150ms linear;
 }
+.perm-aligned-menu.open-down {
+  transform: translateY(-6px) scale(0.985);
+  transform-origin: top right;
+}
 .perm-aligned-menu.open {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
   transform: translateY(0) scale(1);
 }
+.perm-menu-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .perm-option {
   display: flex;
   align-items: flex-start;
   gap: 9px;
   width: 100%;
-  padding: 7px 9px;
+  padding: 6px 9px;
   border-radius: 8px;
   text-align: left;
   cursor: pointer;
@@ -1051,8 +1064,8 @@
   flex-shrink: 0;
 }
 .perm-toggles {
-  margin-top: 5px;
-  padding: 5px 0 2px;
+  margin-top: 4px;
+  padding: 4px 0 2px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
@@ -1064,7 +1077,7 @@
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  padding: 6px 8px;
+  padding: 5px 8px;
   border-radius: var(--radius-sm);
   text-align: left;
   color: var(--text-primary);
@@ -1165,11 +1178,12 @@
 }
 .perm-menu-footer {
   margin-top: 4px;
-  padding: 6px 2px 2px;
+  padding: 5px 2px 1px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex-shrink: 0;
 }
 .perm-footer-actions {
   display: flex;
