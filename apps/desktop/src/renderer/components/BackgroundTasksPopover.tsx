@@ -3,6 +3,8 @@ import { ChevronRight, Shield, Square, Terminal, X } from 'lucide-react';
 import type { BackgroundTaskOutputSnapshot } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { formatCompactDuration } from '../data/seedData';
+import { useTransientFlag } from '../hooks/useTransientFlag';
+import { CopyIconMorph } from './CopyIconMorph';
 
 const STATUS_LABELS: Record<string, string> = {
   running: '运行中',
@@ -25,9 +27,28 @@ export function BackgroundTasksPopover() {
 
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [outputSnap, setOutputSnap] = useState<BackgroundTaskOutputSnapshot | null>(null);
+  const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
+  const [copiedFlag, triggerCopiedFlag] = useTransientFlag(1600);
 
   const isOpen = activePopover === 'bgTasks';
   const runningCount = convTasks.filter((t) => t.status === 'running').length;
+
+  useEffect(() => {
+    if (!isOpen) {
+      setExpandedTaskId(null);
+      setOutputSnap(null);
+    }
+  }, [isOpen]);
+
+  const handleCopyTaskOutput = async (taskId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedTaskId(taskId);
+      triggerCopiedFlag();
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const fetchOutput = useCallback(async (taskId: string) => {
     if (!window.quietAgent?.getBackgroundTaskOutput) return;
@@ -181,19 +202,34 @@ export function BackgroundTasksPopover() {
                   )}
                 </div>
 
-                {isExpanded && (
-                  <div className="bg-task-detail">
-                    <div className="bg-task-cmd-line mono">
-                      <Terminal size={11} strokeWidth={1.6} style={{ flexShrink: 0 }} />
-                      <span className="truncate" title={task.command}>
-                        {task.command}
-                      </span>
+                <div className={`bg-task-detail-shell${isExpanded ? ' open' : ''}`} aria-hidden={!isExpanded}>
+                  <div className="bg-task-detail-inner">
+                    <div className="bg-task-detail">
+                      <div className="bg-task-cmd-line mono">
+                        <Terminal size={11} strokeWidth={1.6} style={{ flexShrink: 0 }} />
+                        <span className="truncate" style={{ flex: 1, minWidth: 0 }} title={task.command}>
+                          {task.command}
+                        </span>
+                        <button
+                          type="button"
+                          className="bg-task-copy-btn"
+                          tabIndex={isExpanded ? 0 : -1}
+                          title={copiedFlag && copiedTaskId === task.taskId ? '已复制' : '复制输出内容'}
+                          aria-label="复制输出内容"
+                          onClick={() => void handleCopyTaskOutput(task.taskId, outText || task.command)}
+                        >
+                          <CopyIconMorph
+                            copied={copiedFlag && copiedTaskId === task.taskId}
+                            size={11.5}
+                          />
+                        </button>
+                      </div>
+                      <pre className="bg-task-output mono">
+                        {outText?.trim() ? outText : '(暂无输出)'}
+                      </pre>
                     </div>
-                    <pre className="bg-task-output mono">
-                      {outText?.trim() ? outText : '(暂无输出)'}
-                    </pre>
                   </div>
-                )}
+                </div>
               </div>
             );
           })}

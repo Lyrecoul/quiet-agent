@@ -294,4 +294,110 @@ body.is-resizing iframe {
   max-height: none;
 }
 
+.artifact-path-copy-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.artifact-path-copy-btn:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.artifact-empty-state {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.artifact-empty-head {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  padding: 2px 2px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.artifact-empty-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.artifact-empty-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  transition: background var(--duration-fast), border-color var(--duration-fast);
+}
+.artifact-empty-item:hover {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+}
+.artifact-empty-item-ico {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.artifact-empty-item:hover .artifact-empty-item-ico {
+  color: var(--accent);
+}
+.artifact-empty-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.artifact-empty-item-title {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.artifact-empty-item-path {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.artifact-empty-blank {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 56px 20px;
+  gap: 12px;
+}
+.artifact-empty-blank-ico {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  display: grid;
+  place-items: center;
+}
+.artifact-empty-desc {
+  margin: 0;
+  max-width: 240px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+.artifact-empty-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+}
+
 

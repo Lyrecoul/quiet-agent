@@ -983,6 +983,20 @@
   background: var(--bg-surface);
 }
 
+.cmd-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  flex-shrink: 0;
+}
+
 
 /* =========================================================================
    Custom-Painted Paper Select (Zero Native <select>) & Provider Manager
@@ -1066,11 +1080,15 @@
   color: var(--text-primary);
   transition: background var(--duration-fast);
 }
-.qselect-option:hover {
+.qselect-option:hover,
+.qselect-option.kb-focus {
   background: var(--bg-surface);
 }
 .qselect-option.active {
   background: var(--accent-soft);
+}
+.qselect-option.active.kb-focus {
+  background: color-mix(in srgb, var(--accent-soft) 130%, var(--bg-surface));
 }
 .qselect-opt-text {
   display: flex;

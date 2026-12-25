@@ -1,11 +1,13 @@
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { BarChart3, Columns2, Download, Table2 } from 'lucide-react';
 import type { ChartScatterPoint, ChartSpec, ChartType } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { CopyIconMorph } from './CopyIconMorph';
 import { GlisseSegmented } from './GlisseSegmented';
+
+const CHART_EASE = [0.16, 1, 0.3, 1] as const;
 
 const CHART_COLORS = [
   'var(--chart-1)',
@@ -151,9 +153,11 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
 }) {
   const openArtifact = useAppStore((s) => s.openArtifact);
   const showToast = useAppStore((s) => s.showToast);
+  const reduced = useReducedMotion();
   const clipUid = useId().replace(/:/g, '');
   const stageRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const isInitialTypePaintRef = useRef(true);
 
   const [containerWidth, setContainerWidth] = useState(inSplitPane ? 520 : 600);
   const [activeType, setActiveType] = useState<ChartType>(spec.chartType);
@@ -171,6 +175,15 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
     setHoverScatter(null);
     setTooltip(null);
   }, [spec]);
+
+  // Trigger stagger delays only on initial mount / chart-type switch so legend toggles & hovers stay snappy
+  useEffect(() => {
+    isInitialTypePaintRef.current = true;
+    const timer = window.setTimeout(() => {
+      isInitialTypePaintRef.current = false;
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [spec, activeType]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -218,6 +231,12 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
     const svgEl = svgRef.current;
     if (!svgEl) return;
     const clone = svgEl.cloneNode(true) as SVGSVGElement;
+    clone.querySelectorAll('[style]').forEach((node) => {
+      const style = node.getAttribute('style') ?? '';
+      if (style.includes('stroke-dasharray: 1px') || style.includes('pathLength')) {
+        node.removeAttribute('style');
+      }
+    });
     const styles = getComputedStyle(document.documentElement);
     const varMap: Record<string, string> = {};
     for (const key of [
@@ -444,23 +463,50 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
 
                   return (
                     <g key={idx}>
-                      <rect
-                        x={xStart}
-                        y={barY}
-                        width={Math.max(2, xEnd - xStart)}
-                        height={barH}
+                      <motion.rect
+                        initial={
+                          reduced
+                            ? false
+                            : { x: zeroX, y: barY, width: 0, height: barH, opacity: 0 }
+                        }
+                        animate={{
+                          x: xStart,
+                          y: barY,
+                          width: Math.max(2, xEnd - xStart),
+                          height: barH,
+                          opacity: hoverIdx === null || isHovered ? 0.92 : 0.45,
+                        }}
+                        transition={{
+                          x: {
+                            duration: reduced ? 0 : 0.42,
+                            ease: CHART_EASE,
+                            delay: !reduced && isInitialTypePaintRef.current ? Math.min(cIdx * 0.028, 0.24) : 0,
+                          },
+                          width: {
+                            duration: reduced ? 0 : 0.42,
+                            ease: CHART_EASE,
+                            delay: !reduced && isInitialTypePaintRef.current ? Math.min(cIdx * 0.028, 0.24) : 0,
+                          },
+                          y: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                          height: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                          opacity: { duration: reduced ? 0 : 0.15, ease: 'easeOut' },
+                        }}
                         rx={3}
                         fill={color}
-                        opacity={hoverIdx === null || isHovered ? 0.92 : 0.45}
                       />
                       {spec.showValues && !isStacked && (
-                        <text
-                          x={xEnd + 5}
-                          y={barY + barH / 2 + 3.5}
+                        <motion.text
+                          initial={reduced ? false : { opacity: 0 }}
+                          animate={{ x: xEnd + 5, y: barY + barH / 2 + 3.5, opacity: 1 }}
+                          transition={{
+                            duration: reduced ? 0 : 0.26,
+                            delay: !reduced && isInitialTypePaintRef.current ? Math.min(0.14 + cIdx * 0.024, 0.3) : 0,
+                            ease: CHART_EASE,
+                          }}
                           className="chart-value-label"
                         >
                           {formatNumberCompact(v)}
-                        </text>
+                        </motion.text>
                       )}
                     </g>
                   );
@@ -604,27 +650,45 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
         )}
 
         {/* Hover column highlight */}
-        {hoverIdx !== null && (
-          activeType === 'bar' ? (
-            <rect
-              x={pad.left + hoverIdx * bandW}
-              y={pad.top}
-              width={bandW}
-              height={plotH}
-              fill="var(--accent-soft)"
-              rx={4}
-            />
-          ) : (
-            <line
-              x1={xForCat(hoverIdx)}
-              y1={pad.top}
-              x2={xForCat(hoverIdx)}
-              y2={pad.top + plotH}
-              stroke="var(--border-strong)"
-              strokeDasharray="3 3"
-            />
-          )
-        )}
+        <AnimatePresence>
+          {hoverIdx !== null && (
+            activeType === 'bar' ? (
+              <motion.rect
+                key="hover-bar-col"
+                initial={reduced ? false : { opacity: 0, x: pad.left + hoverIdx * bandW }}
+                animate={{ opacity: 1, x: pad.left + hoverIdx * bandW }}
+                exit={{ opacity: 0 }}
+                transition={{
+                  x: { duration: reduced ? 0 : 0.12, ease: CHART_EASE },
+                  opacity: { duration: reduced ? 0 : 0.12 },
+                }}
+                y={pad.top}
+                width={bandW}
+                height={plotH}
+                fill="var(--accent-soft)"
+                rx={4}
+              />
+            ) : (
+              <motion.line
+                key="hover-crosshair"
+                initial={
+                  reduced ? false : { opacity: 0, x1: xForCat(hoverIdx), x2: xForCat(hoverIdx) }
+                }
+                animate={{ opacity: 1, x1: xForCat(hoverIdx), x2: xForCat(hoverIdx) }}
+                exit={{ opacity: 0 }}
+                transition={{
+                  x1: { duration: reduced ? 0 : 0.12, ease: CHART_EASE },
+                  x2: { duration: reduced ? 0 : 0.12, ease: CHART_EASE },
+                  opacity: { duration: reduced ? 0 : 0.12 },
+                }}
+                y1={pad.top}
+                y2={pad.top + plotH}
+                stroke="var(--border-strong)"
+                strokeDasharray="3 3"
+              />
+            )
+          )}
+        </AnimatePresence>
 
         {/* X ticks */}
         {spec.categories.map((cat, cIdx) => {
@@ -674,26 +738,51 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
                   barH = Math.max(2, Math.abs(yVal - zeroY));
                 }
                 const dimmed = hoverIdx !== null && hoverIdx !== cIdx;
+                const barDelay =
+                  !reduced && isInitialTypePaintRef.current ? Math.min(cIdx * 0.024, 0.24) : 0;
                 return (
                   <g key={`${cIdx}-${idx}`}>
-                    <rect
-                      x={barX}
-                      y={yTop}
-                      width={barW}
-                      height={barH}
+                    <motion.rect
+                      initial={
+                        reduced
+                          ? false
+                          : { x: barX, y: zeroY, width: barW, height: 0, opacity: 0 }
+                      }
+                      animate={{
+                        x: barX,
+                        y: yTop,
+                        width: barW,
+                        height: barH,
+                        opacity: dimmed ? 0.45 : 0.92,
+                      }}
+                      transition={{
+                        y: { duration: reduced ? 0 : 0.42, ease: CHART_EASE, delay: barDelay },
+                        height: { duration: reduced ? 0 : 0.42, ease: CHART_EASE, delay: barDelay },
+                        x: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                        width: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                        opacity: { duration: reduced ? 0 : 0.15, ease: 'easeOut' },
+                      }}
                       rx={3}
                       fill={color}
-                      opacity={dimmed ? 0.45 : 0.92}
                     />
                     {spec.showValues && !isStacked && (
-                      <text
-                        x={barX + barW / 2}
-                        y={v >= 0 ? yTop - 4 : yTop + barH + 11}
+                      <motion.text
+                        initial={reduced ? false : { opacity: 0 }}
+                        animate={{
+                          x: barX + barW / 2,
+                          y: v >= 0 ? yTop - 4 : yTop + barH + 11,
+                          opacity: 1,
+                        }}
+                        transition={{
+                          duration: reduced ? 0 : 0.26,
+                          delay: !reduced && isInitialTypePaintRef.current ? Math.min(0.14 + cIdx * 0.02, 0.28) : 0,
+                          ease: CHART_EASE,
+                        }}
                         textAnchor="middle"
                         className="chart-value-label"
                       >
                         {formatNumberCompact(v)}
-                      </text>
+                      </motion.text>
                     )}
                   </g>
                 );
@@ -744,39 +833,77 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
                     return (
                       <g key={segIdx}>
                         {areaPath && (
-                          <path d={areaPath} fill={`url(#qa_area_${clipUid}_${idx})`} />
+                          <motion.path
+                            d={areaPath}
+                            fill={`url(#qa_area_${clipUid}_${idx})`}
+                            initial={reduced ? false : { opacity: 0 }}
+                            animate={{ opacity: 1 }}
+                            transition={{
+                              duration: reduced ? 0 : 0.42,
+                              delay: reduced ? 0 : 0.08,
+                              ease: CHART_EASE,
+                            }}
+                          />
                         )}
                         {seg.length > 1 && (
-                          <path
+                          <motion.path
                             d={linePath}
                             fill="none"
                             stroke={color}
                             strokeWidth={2}
                             strokeLinecap="round"
                             strokeLinejoin="round"
+                            initial={reduced ? false : { pathLength: 0, opacity: 0.15 }}
+                            animate={{ pathLength: 1, opacity: 1 }}
+                            transition={{
+                              pathLength: { duration: reduced ? 0 : 0.56, ease: CHART_EASE },
+                              opacity: { duration: reduced ? 0 : 0.22 },
+                            }}
                           />
                         )}
-                        {seg.map((pt) => {
+                        {seg.map((pt, ptPos) => {
                           const isHovered = hoverIdx === pt.cIdx;
+                          const targetR = isHovered ? 4.8 : seg.length <= 16 ? 2.8 : 0;
                           return (
                             <g key={pt.cIdx}>
-                              <circle
-                                cx={pt.x}
-                                cy={pt.y}
-                                r={isHovered ? 4.8 : seg.length <= 16 ? 2.8 : 0}
+                              <motion.circle
+                                initial={
+                                  reduced ? false : { cx: pt.x, cy: pt.y, r: 0, opacity: 0 }
+                                }
+                                animate={{ cx: pt.x, cy: pt.y, r: targetR, opacity: 1 }}
+                                transition={{
+                                  r: { duration: reduced ? 0 : 0.14, ease: 'easeOut' },
+                                  cx: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                                  cy: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                                  opacity: {
+                                    duration: reduced ? 0 : 0.2,
+                                    delay:
+                                      !reduced && isInitialTypePaintRef.current
+                                        ? Math.min(0.12 + ptPos * 0.018, 0.32)
+                                        : 0,
+                                  },
+                                }}
                                 fill={isHovered ? 'var(--bg-canvas)' : color}
                                 stroke={color}
                                 strokeWidth={isHovered ? 2.2 : 1.2}
                               />
                               {spec.showValues && (
-                                <text
-                                  x={pt.x}
-                                  y={pt.y - 7}
+                                <motion.text
+                                  initial={reduced ? false : { opacity: 0 }}
+                                  animate={{ x: pt.x, y: pt.y - 7, opacity: 1 }}
+                                  transition={{
+                                    duration: reduced ? 0 : 0.24,
+                                    delay:
+                                      !reduced && isInitialTypePaintRef.current
+                                        ? Math.min(0.18 + ptPos * 0.018, 0.36)
+                                        : 0,
+                                    ease: CHART_EASE,
+                                  }}
                                   textAnchor="middle"
                                   className="chart-value-label"
                                 >
                                   {formatNumberCompact(pt.val)}
-                                </text>
+                                </motion.text>
                               )}
                             </g>
                           );
@@ -854,35 +981,46 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
           setTooltip(null);
         }}
       >
-        {arcs.map((a) => {
-          const isHovered = hoverIdx === a.idx;
-          const rOut = isHovered ? outerR + 5 : outerR;
-          return (
-            <path
-              key={a.idx}
-              d={describeArc(innerR, rOut, a.start, a.end)}
-              fill={a.color}
-              fillRule="evenodd"
-              stroke="var(--bg-canvas)"
-              strokeWidth={2}
-              opacity={hoverIdx === null || isHovered ? 0.94 : 0.45}
-              style={{ transition: 'opacity 140ms ease' }}
-              onPointerMove={(e) => {
-                const rect = e.currentTarget.ownerSVGElement?.getBoundingClientRect();
-                const lx = rect ? e.clientX - rect.left : cx;
-                const ly = rect ? e.clientY - rect.top : cy;
-                setHoverIdx(a.idx);
-                placeTooltip(lx, ly, a.cat, [
-                  {
-                    color: a.color,
-                    name: `${(a.frac * 100).toFixed(1)}%`,
-                    value: formatValueWithUnit(a.val, spec.unit),
-                  },
-                ]);
-              }}
-            />
-          );
-        })}
+        <motion.g
+          initial={reduced ? false : { opacity: 0, scale: 0.92, rotate: -14 }}
+          animate={{ opacity: 1, scale: 1, rotate: 0 }}
+          transition={{ duration: reduced ? 0 : 0.46, ease: CHART_EASE }}
+          style={{ transformOrigin: `${cx}px ${cy}px` }}
+        >
+          {arcs.map((a) => {
+            const isHovered = hoverIdx === a.idx;
+            const midAngle = (a.start + a.end) / 2;
+            return (
+              <motion.path
+                key={a.idx}
+                d={describeArc(innerR, outerR, a.start, a.end)}
+                fill={a.color}
+                fillRule="evenodd"
+                stroke="var(--bg-canvas)"
+                strokeWidth={2}
+                animate={{
+                  x: isHovered ? Math.cos(midAngle) * 5.5 : 0,
+                  y: isHovered ? Math.sin(midAngle) * 5.5 : 0,
+                  opacity: hoverIdx === null || isHovered ? 0.94 : 0.45,
+                }}
+                transition={{ duration: reduced ? 0 : 0.2, ease: CHART_EASE }}
+                onPointerMove={(e) => {
+                  const rect = e.currentTarget.ownerSVGElement?.getBoundingClientRect();
+                  const lx = rect ? e.clientX - rect.left : cx;
+                  const ly = rect ? e.clientY - rect.top : cy;
+                  setHoverIdx(a.idx);
+                  placeTooltip(lx, ly, a.cat, [
+                    {
+                      color: a.color,
+                      name: `${(a.frac * 100).toFixed(1)}%`,
+                      value: formatValueWithUnit(a.val, spec.unit),
+                    },
+                  ]);
+                }}
+              />
+            );
+          })}
+        </motion.g>
 
         {activeType === 'donut' && (
           <g pointerEvents="none">
@@ -1025,14 +1163,25 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
             const cy = toY(pt.y);
             const r = pt.size ? Math.max(4, Math.min(18, Math.sqrt(pt.size) * 2.2)) : 5;
             const isHovered = hoverScatter?.sIdx === idx && hoverScatter?.pIdx === pIdx;
+            const ptDelay =
+              !reduced && isInitialTypePaintRef.current ? Math.min(pIdx * 0.016, 0.24) : 0;
             return (
-              <circle
+              <motion.circle
                 key={`${idx}-${pIdx}`}
-                cx={cx}
-                cy={cy}
-                r={isHovered ? r + 2.2 : r}
+                initial={reduced ? false : { cx, cy, r: 0, fillOpacity: 0 }}
+                animate={{
+                  cx,
+                  cy,
+                  r: isHovered ? r + 2.2 : r,
+                  fillOpacity: isHovered ? 0.95 : 0.72,
+                }}
+                transition={{
+                  r: { duration: reduced ? 0 : 0.14, ease: 'easeOut', delay: ptDelay },
+                  fillOpacity: { duration: reduced ? 0 : 0.14, ease: 'easeOut' },
+                  cx: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                  cy: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                }}
                 fill={color}
-                fillOpacity={isHovered ? 0.95 : 0.72}
                 stroke={isHovered ? 'var(--bg-canvas)' : color}
                 strokeWidth={isHovered ? 2 : 1.2}
                 onPointerMove={(e) => {
@@ -1142,14 +1291,27 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
           const dStr =
             pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(' ') + ' Z';
           return (
-            <g key={idx}>
+            <motion.g
+              key={idx}
+              initial={reduced ? false : { opacity: 0, scale: 0.16 }}
+              animate={{ opacity: 1, scale: 1 }}
+              transition={{ duration: reduced ? 0 : 0.44, ease: CHART_EASE }}
+              style={{ transformOrigin: `${cx}px ${cy}px` }}
+            >
               <path d={dStr} fill={color} fillOpacity={0.18} stroke={color} strokeWidth={2} />
               {pts.map((pt, dIdx) => (
-                <circle
+                <motion.circle
                   key={dIdx}
-                  cx={pt.x}
-                  cy={pt.y}
-                  r={hoverIdx === dIdx ? 5 : 3.2}
+                  animate={{
+                    cx: pt.x,
+                    cy: pt.y,
+                    r: hoverIdx === dIdx ? 5 : 3.2,
+                  }}
+                  transition={{
+                    r: { duration: reduced ? 0 : 0.14, ease: 'easeOut' },
+                    cx: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                    cy: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                  }}
                   fill={hoverIdx === dIdx ? 'var(--bg-canvas)' : color}
                   stroke={color}
                   strokeWidth={hoverIdx === dIdx ? 2 : 1}
@@ -1177,7 +1339,7 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
                   }}
                 />
               ))}
-            </g>
+            </motion.g>
           );
         })}
       </svg>
@@ -1185,7 +1347,12 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
   };
 
   return (
-    <div className={`interactive-card${inSplitPane ? ' in-split' : ''}`}>
+    <motion.div
+      initial={reduced ? false : { opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: reduced ? 0 : 0.28, ease: CHART_EASE }}
+      className={`interactive-card${inSplitPane ? ' in-split' : ''}`}
+    >
       <div className="interactive-header">
         <div className="interactive-header-left">
           <BarChart3 size={13.5} strokeWidth={1.6} style={{ color: 'var(--accent)', flexShrink: 0 }} />
@@ -1348,35 +1515,52 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
               exit={{ opacity: 0, y: -4 }}
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
             >
-              <div key={activeType} className="chart-canvas-wrap chart-stage-enter" ref={stageRef}>
-              {isCartesian
-                ? renderCartesian()
-                : activeType === 'pie' || activeType === 'donut'
-                  ? renderPieOrDonut()
-                  : activeType === 'scatter'
-                    ? renderScatter()
-                    : renderRadar()}
-
-              {tooltip && (
-                <div
-                  className="chart-tooltip"
-                  style={{ left: tooltip.x + 14, top: tooltip.y + 14 }}
+              <div className="chart-canvas-wrap" ref={stageRef}>
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.div
+                  key={activeType}
+                  initial={reduced ? false : { opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reduced ? undefined : { opacity: 0, y: -3 }}
+                  transition={{ duration: reduced ? 0 : 0.16, ease: CHART_EASE }}
                 >
-                  <div className="chart-tooltip-title">{tooltip.title}</div>
-                  {tooltip.rows.map((row, idx) => (
-                    <div key={idx} className="chart-tooltip-row">
-                      <span className="chart-tooltip-name">
-                        <span
-                          className="chart-legend-dot"
-                          style={{ background: row.color }}
-                        />
-                        <span className="truncate">{row.name}</span>
-                      </span>
-                      <span className="chart-tooltip-val">{row.value}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
+                  {isCartesian
+                    ? renderCartesian()
+                    : activeType === 'pie' || activeType === 'donut'
+                      ? renderPieOrDonut()
+                      : activeType === 'scatter'
+                        ? renderScatter()
+                        : renderRadar()}
+                </motion.div>
+              </AnimatePresence>
+
+              <AnimatePresence>
+                {tooltip && (
+                  <motion.div
+                    key="chart-tooltip"
+                    initial={reduced ? false : { opacity: 0, scale: 0.96, y: 3 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={reduced ? undefined : { opacity: 0, scale: 0.96, y: 2 }}
+                    transition={{ duration: reduced ? 0 : 0.14, ease: CHART_EASE }}
+                    className="chart-tooltip"
+                    style={{ left: tooltip.x + 14, top: tooltip.y + 14 }}
+                  >
+                    <div className="chart-tooltip-title">{tooltip.title}</div>
+                    {tooltip.rows.map((row, idx) => (
+                      <div key={idx} className="chart-tooltip-row">
+                        <span className="chart-tooltip-name">
+                          <span
+                            className="chart-legend-dot"
+                            style={{ background: row.color }}
+                          />
+                          <span className="truncate">{row.name}</span>
+                        </span>
+                        <span className="chart-tooltip-val">{row.value}</span>
+                      </div>
+                    ))}
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
 
             {(spec.series.length > 1 || activeType === 'pie' || activeType === 'donut') && (
@@ -1422,6 +1606,6 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
           )}
         </AnimatePresence>
       </div>
-    </div>
+    </motion.div>
   );
 });

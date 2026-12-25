@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArchiveRestore, Check, ChevronDown, Folder, GitBranch, PanelRight, Pencil, Plus, Sparkles } from 'lucide-react';
+import { ArchiveRestore, Check, ChevronDown, Folder, GitBranch, PanelLeft, PanelRight, Pencil, Plus, Sparkles } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import { formatModShortcut } from '../utils/platform';
 
 export function Topbar() {
   const projects = useAppStore((s) => s.projects);
   const conversations = useAppStore((s) => s.conversations);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
   const activeConvId = useAppStore((s) => s.activeConvId);
+  const artifacts = useAppStore((s) => s.artifacts);
   const activePopover = useAppStore((s) => s.activePopover);
   const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
+  const zenMode = useAppStore((s) => s.zenMode);
   const generatingTitleConvIds = useAppStore((s) => s.generatingTitleConvIds);
 
   const setActivePopover = useAppStore((s) => s.setActivePopover);
@@ -18,10 +21,14 @@ export function Topbar() {
   const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const unarchiveConversation = useAppStore((s) => s.unarchiveConversation);
   const toggleArtifactPane = useAppStore((s) => s.toggleArtifactPane);
+  const toggleZenMode = useAppStore((s) => s.toggleZenMode);
   const showToast = useAppStore((s) => s.showToast);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
   const activeConv = conversations.find((c) => c.id === activeConvId) ?? null;
+  const convArtifactCount = activeConvId
+    ? Object.values(artifacts).filter((a) => a.conversationId === activeConvId).length
+    : 0;
   const displayTitle = activeConv ? activeConv.title : '新对话';
   const isGeneratingTitle = Boolean(activeConv && generatingTitleConvIds[activeConv.id]);
 
@@ -96,9 +103,28 @@ export function Topbar() {
 
   const projectMenuOpen = activePopover === 'project';
 
+  useEffect(() => {
+    if (!projectMenuOpen) {
+      setCreatingInPopover(false);
+      setNewProjName('');
+    }
+  }, [projectMenuOpen]);
+
   return (
     <header className="topbar">
       <div className="topbar-left">
+        {zenMode && (
+          <button
+            type="button"
+            className="canvas-icon-btn"
+            style={{ width: 28, height: 28 }}
+            title={`退出专注模式 (${formatModShortcut('.')})`}
+            aria-label="退出专注模式"
+            onClick={toggleZenMode}
+          >
+            <PanelLeft size={15} strokeWidth={1.6} />
+          </button>
+        )}
         <nav className="breadcrumb" aria-label="项目与会话导航">
           {/* Left Segment: Project Switcher */}
           <div className="bc-project-wrap">
@@ -163,11 +189,13 @@ export function Topbar() {
                     value={newProjName}
                     onChange={(e) => setNewProjName(e.target.value)}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                       if (e.key === 'Enter') {
                         e.preventDefault();
                         handleCreateProject();
                       } else if (e.key === 'Escape') {
                         e.preventDefault();
+                        e.stopPropagation();
                         setCreatingInPopover(false);
                       }
                     }}
@@ -247,11 +275,13 @@ export function Topbar() {
               style={{ width: `${Math.max(8, Math.min(34, titleDraft.length + 2))}ch` }}
               onChange={(e) => setTitleDraft(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   commitEdit();
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
+                  e.stopPropagation();
                   cancelEdit();
                 }
               }}
@@ -324,11 +354,18 @@ export function Topbar() {
       <div className="topbar-right">
         <button
           type="button"
-          className={`canvas-icon-btn${artifactPaneOpen ? ' active' : ''}`}
-          title="切换右侧产物分屏"
+          className={`canvas-icon-btn topbar-artifact-btn${artifactPaneOpen ? ' active' : ''}`}
+          title={
+            convArtifactCount > 0
+              ? `切换右侧产物分屏 · 当前会话 ${convArtifactCount} 项 (${formatModShortcut('\\')})`
+              : `切换右侧产物分屏 (${formatModShortcut('\\')})`
+          }
           onClick={() => toggleArtifactPane()}
         >
           <PanelRight size={16} strokeWidth={1.5} />
+          {convArtifactCount > 0 && (
+            <span className="topbar-artifact-count mono">{convArtifactCount}</span>
+          )}
         </button>
       </div>
     </header>

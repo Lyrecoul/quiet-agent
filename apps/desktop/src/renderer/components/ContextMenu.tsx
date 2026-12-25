@@ -1,3 +1,4 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -11,7 +12,6 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
-import { TRASH_NOUN } from '../utils/platform';
 
 export function ContextMenu() {
   const ctx = useAppStore((s) => s.contextMenu);
@@ -41,10 +41,27 @@ export function ContextMenu() {
   const isConvGeneratingTitle = Boolean(targetConv && generatingTitleConvIds[targetConv.id]);
   const otherProjects = targetConv ? projects.filter((p) => p.id !== targetConv.projectId) : [];
 
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState({ left: ctx.x, top: ctx.y });
+  const [confirmAction, setConfirmAction] = useState<'delete-project' | 'delete-conv' | null>(null);
+
+  useEffect(() => {
+    setConfirmAction(null);
+  }, [ctx.open, ctx.convId, ctx.projectId]);
+
+  useLayoutEffect(() => {
+    if (!ctx.open || !menuRef.current) return;
+    const rect = menuRef.current.getBoundingClientRect();
+    const left = Math.max(8, Math.min(ctx.x, window.innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(ctx.y, window.innerHeight - rect.height - 8));
+    setPos({ left, top });
+  }, [ctx.open, ctx.x, ctx.y, ctx.convId, ctx.projectId, confirmAction]);
+
   return (
     <div
+      ref={menuRef}
       className={`context-menu glass-surface${ctx.open ? ' open' : ''}`}
-      style={{ left: ctx.x, top: ctx.y }}
+      style={{ left: pos.left, top: pos.top }}
       onClick={(e) => e.stopPropagation()}
     >
       {/* Project Folder Menu */}
@@ -106,8 +123,12 @@ export function ContextMenu() {
               <div className="ctx-sep" />
               <button
                 type="button"
-                className="ctx-item danger"
+                className={`ctx-item danger${confirmAction === 'delete-project' ? ' confirming' : ''}`}
                 onClick={() => {
+                  if (confirmAction !== 'delete-project') {
+                    setConfirmAction('delete-project');
+                    return;
+                  }
                   const name = targetProject.name;
                   deleteProject(targetProject.id);
                   closeContextMenu();
@@ -116,7 +137,7 @@ export function ContextMenu() {
               >
                 <span className="ctx-item-left">
                   <Trash2 size={14} strokeWidth={1.5} />
-                  删除文件夹
+                  {confirmAction === 'delete-project' ? '确认删除文件夹？' : '删除文件夹'}
                 </span>
               </button>
             </>
@@ -254,16 +275,20 @@ export function ContextMenu() {
 
           <button
             type="button"
-            className="ctx-item danger"
+            className={`ctx-item danger${confirmAction === 'delete-conv' ? ' confirming' : ''}`}
             onClick={() => {
+              if (confirmAction !== 'delete-conv') {
+                setConfirmAction('delete-conv');
+                return;
+              }
               deleteConversation(targetConv.id);
               closeContextMenu();
-              showToast(`已移至${TRASH_NOUN}：${targetConv.title}`);
+              showToast(`已删除会话：${targetConv.title}`);
             }}
           >
             <span className="ctx-item-left">
               <Trash2 size={14} strokeWidth={1.5} />
-              移到{TRASH_NOUN}
+              {confirmAction === 'delete-conv' ? '再次点击永久删除' : '删除会话'}
             </span>
           </button>
         </>

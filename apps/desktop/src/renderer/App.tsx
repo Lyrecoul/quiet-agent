@@ -156,20 +156,75 @@ export function App() {
     };
   }, [handleRunEvent]);
 
-  // Global keyboard shortcuts (⌘K command palette, ⌘. Zen mode, Esc dismiss)
+  // Global keyboard shortcuts (⌘K palette, ⌘F find, ⌘N new chat, ⌘B sidebar, ⌘\ artifact, ⌘, settings, ⌘. Zen, Esc dismiss)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      const isIme = e.isComposing || e.keyCode === 229;
+      if (isIme) return;
+
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && key === 'k') {
         e.preventDefault();
         setCommandPaletteOpen(true);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === '.') {
+      } else if (mod && e.key === '.') {
         e.preventDefault();
         toggleZenMode();
+      } else if (mod && e.key === ',') {
+        e.preventDefault();
+        const state = useAppStore.getState();
+        if (state.settingsOpen) {
+          closeSettings();
+        } else {
+          state.openSettings('appearance');
+        }
+      } else if (mod && key === 'f') {
+        const state = useAppStore.getState();
+        if (
+          !state.settingsOpen &&
+          !state.commandPaletteOpen &&
+          !state.pendingExternalLink &&
+          state.activeConvId &&
+          (state.turnsByConv[state.activeConvId]?.length ?? 0) > 0
+        ) {
+          e.preventDefault();
+          state.openConversationFind();
+        }
+      } else if (mod && key === 'n') {
+        const state = useAppStore.getState();
+        if (!state.settingsOpen && !state.commandPaletteOpen && !state.pendingExternalLink) {
+          e.preventDefault();
+          state.startNewConversation();
+        }
+      } else if (mod && key === 'b') {
+        const state = useAppStore.getState();
+        if (!state.settingsOpen && !state.commandPaletteOpen && !state.pendingExternalLink) {
+          e.preventDefault();
+          state.toggleSidebar();
+        }
+      } else if (mod && e.key === '\\') {
+        const state = useAppStore.getState();
+        if (!state.settingsOpen && !state.commandPaletteOpen && !state.pendingExternalLink) {
+          e.preventDefault();
+          state.toggleArtifactPane();
+        }
       } else if (e.key === 'Escape') {
-        closeAllOverlays();
-        closeSettings();
-        dismissExternalLink();
-        setCommandPaletteOpen(false);
+        if (e.defaultPrevented) return;
+        const state = useAppStore.getState();
+        if (state.pendingExternalLink) {
+          dismissExternalLink();
+        } else if (state.commandPaletteOpen) {
+          setCommandPaletteOpen(false);
+        } else if (state.contextMenu.open) {
+          state.closeContextMenu();
+        } else if (state.activePopover !== null) {
+          state.setActivePopover(null);
+        } else if (state.conversationFindOpen) {
+          state.setConversationFindOpen(false);
+        } else if (state.settingsOpen) {
+          closeSettings();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);

@@ -11,6 +11,7 @@ import {
   FolderPlus,
   ListChecks,
   ListFilter,
+  MessageSquare,
   Minus,
   MoreVertical,
   PanelLeft,
@@ -19,6 +20,7 @@ import {
   Plus,
   Search,
   Settings,
+  Sparkles,
   StopCircle,
   Trash2,
   X,
@@ -40,6 +42,7 @@ interface HoverCardState {
   archived: boolean;
   working: boolean;
   awaitingApproval: boolean;
+  awaitingQuestion: boolean;
   top: number;
   left: number;
 }
@@ -85,17 +88,23 @@ export function Sidebar() {
 
   const filterMode = useAppStore((s) => s.sidebarFilter);
   const setFilterMode = useAppStore((s) => s.setSidebarFilter);
+  const activePopover = useAppStore((s) => s.activePopover);
+  const setActivePopover = useAppStore((s) => s.setActivePopover);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [newFolderPath, setNewFolderPath] = useState<string | undefined>(undefined);
   const [renameDraft, setRenameDraft] = useState('');
   const [hoverCard, setHoverCard] = useState<HoverCardState | null>(null);
+  const [filterMenuCoords, setFilterMenuCoords] = useState<{ top: number; left: number } | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedConvIds, setSelectedConvIds] = useState<string[]>([]);
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
   const lastSelectedIdRef = useRef<string | null>(null);
 
   const projectListRef = useRef<HTMLDivElement | null>(null);
+  const filterBtnRef = useRef<HTMLButtonElement | null>(null);
+  const newFolderBoxRef = useRef<HTMLDivElement | null>(null);
+  const newFolderTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newFolderInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -108,8 +117,34 @@ export function Sidebar() {
   useEffect(() => {
     if (!creatingFolder) return;
     const raf = requestAnimationFrame(() => newFolderInputRef.current?.focus());
-    return () => cancelAnimationFrame(raf);
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        newFolderBoxRef.current?.contains(target) ||
+        newFolderTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setCreatingFolder(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener('mousedown', onMouseDown);
+    };
   }, [creatingFolder]);
+
+  useEffect(() => {
+    if (sidebarCollapsed && creatingFolder) {
+      setCreatingFolder(false);
+    }
+  }, [sidebarCollapsed, creatingFolder]);
+
+  useEffect(() => {
+    if (creatingFolder) {
+      setCreatingFolder(false);
+    }
+  }, [filterMode]);
 
   useEffect(() => {
     if (!sidebarRenameTarget) return;
@@ -207,22 +242,49 @@ export function Sidebar() {
     setSidebarRenameTarget(null);
   };
 
-  const cycleFilter = () => {
-    setFilterMode(
-      filterMode === 'all'
-        ? 'pinned'
-        : filterMode === 'pinned'
-          ? 'working'
-          : filterMode === 'working'
-            ? 'archived'
-            : 'all'
-    );
-  };
+  const filterMenuOpen = activePopover === 'sidebarFilter' && !sidebarCollapsed;
 
-  const archivedCount = useMemo(
-    () => conversations.filter((c) => c.archived).length,
-    [conversations]
-  );
+  useLayoutEffect(() => {
+    if (!filterMenuOpen || !filterBtnRef.current) return;
+    const syncPos = () => {
+      const btn = filterBtnRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const menuW = 168;
+      const menuH = 156;
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuW - 8));
+      const top = Math.max(8, Math.min(rect.bottom + 5, window.innerHeight - menuH - 8));
+      setFilterMenuCoords({ top, left });
+    };
+    syncPos();
+    window.addEventListener('resize', syncPos);
+    return () => window.removeEventListener('resize', syncPos);
+  }, [filterMenuOpen]);
+
+  useEffect(() => {
+    if (sidebarCollapsed && activePopover === 'sidebarFilter') {
+      setActivePopover(null);
+    }
+  }, [sidebarCollapsed, activePopover, setActivePopover]);
+
+  const filterCounts = useMemo(() => {
+    let all = 0;
+    let pinned = 0;
+    let working = 0;
+    let archived = 0;
+    for (const c of conversations) {
+      if (c.archived) {
+        archived += 1;
+      } else {
+        all += 1;
+        if (c.pinned) pinned += 1;
+        if (runningConvId && c.id === runningConvId) working += 1;
+      }
+    }
+    return { all, pinned, working, archived };
+  }, [conversations, runningConvId]);
+
+  const archivedCount = filterCounts.archived;
 
   const groupedVisibleConversations = useMemo(() => {
     return projects.map((proj) => {
@@ -343,9 +405,19 @@ export function Sidebar() {
   useEffect(() => {
     if (!selectMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        exitSelectMode();
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const state = useAppStore.getState();
+      if (
+        state.pendingExternalLink ||
+        state.commandPaletteOpen ||
+        state.contextMenu.open ||
+        state.activePopover !== null ||
+        state.settingsOpen
+      ) {
+        return;
       }
+      e.preventDefault();
+      exitSelectMode();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -400,7 +472,7 @@ export function Sidebar() {
           <button
             type="button"
             className="icon-btn"
-            title="收起为图标轨"
+            title={`收起为图标轨 (${formatModShortcut('B')})`}
             onClick={toggleSidebar}
           >
             <PanelLeft size={15} strokeWidth={1.5} />
@@ -412,7 +484,7 @@ export function Sidebar() {
         type="button"
         className="new-chat-btn"
         onClick={startNewConversation}
-        title="新建对话"
+        title={`新建对话 (${formatModShortcut('N')})`}
       >
         <Plus size={15} strokeWidth={1.7} />
         <span className="nav-label">新对话</span>
@@ -459,15 +531,22 @@ export function Sidebar() {
             <ListChecks size={13.5} strokeWidth={1.6} />
           </button>
           <button
+            ref={filterBtnRef}
             type="button"
-            className={`icon-btn${filterMode !== 'all' ? ' active-tint' : ''}`}
+            className={`icon-btn${filterMode !== 'all' || filterMenuOpen ? ' active-tint' : ''}`}
             style={{ width: 22, height: 22 }}
+            aria-haspopup="menu"
+            aria-expanded={filterMenuOpen}
             title={`筛选会话（当前：${FILTER_LABELS[filterMode]}）`}
-            onClick={cycleFilter}
+            onClick={(e) => {
+              e.stopPropagation();
+              setActivePopover(filterMenuOpen ? null : 'sidebarFilter');
+            }}
           >
             <ListFilter size={13} strokeWidth={1.6} />
           </button>
           <button
+            ref={newFolderTriggerRef}
             type="button"
             className={`icon-btn${creatingFolder ? ' active-tint' : ''}`}
             style={{ width: 22, height: 22 }}
@@ -485,7 +564,7 @@ export function Sidebar() {
       </div>
 
       {creatingFolder && !sidebarCollapsed && (
-        <div className="ws-create-box" onClick={(e) => e.stopPropagation()}>
+        <div ref={newFolderBoxRef} className="ws-create-box" onClick={(e) => e.stopPropagation()}>
           <div className="ws-create-row">
             <input
               ref={newFolderInputRef}
@@ -495,11 +574,13 @@ export function Sidebar() {
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   submitNewFolder();
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
+                  e.stopPropagation();
                   setCreatingFolder(false);
                 }
               }}
@@ -576,11 +657,13 @@ export function Sidebar() {
                       onChange={(e) => setRenameDraft(e.target.value)}
                       onBlur={commitInlineRename}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === 'Enter') {
                           e.preventDefault();
                           commitInlineRename();
                         } else if (e.key === 'Escape') {
                           e.preventDefault();
+                          e.stopPropagation();
                           setSidebarRenameTarget(null);
                         }
                       }}
@@ -665,8 +748,9 @@ export function Sidebar() {
                       <div className="conv-active-pill" aria-hidden="true" />
                       {projConvs.map((conv) => {
                         const isRunning = runningConvId === conv.id;
-                        const isAwaitingApproval =
-                          pendingApprovalConvId === conv.id || pendingQuestionConvId === conv.id;
+                        const isAwaitingApproval = pendingApprovalConvId === conv.id;
+                        const isAwaitingQuestion = pendingQuestionConvId === conv.id;
+                        const needsAttention = isAwaitingApproval || isAwaitingQuestion;
                         const isGeneratingTitle = Boolean(generatingTitleConvIds[conv.id]);
                         const isSelected = selectMode && selectedSet.has(conv.id);
                         const isRenamingConv =
@@ -677,7 +761,7 @@ export function Sidebar() {
                             className={`conv-item${conv.id === activeConvId ? ' active' : ''}${
                               isSelected ? ' is-selected' : ''
                             }${isRunning ? ' is-working' : ''}${
-                              isAwaitingApproval ? ' is-awaiting-approval' : ''
+                              needsAttention ? ' is-awaiting-approval' : ''
                             }${conv.pinned ? ' is-pinned' : ''}${
                               conv.archived ? ' is-archived' : ''
                             }`}
@@ -715,6 +799,7 @@ export function Sidebar() {
                                   archived: conv.archived,
                                   working: isRunning,
                                   awaitingApproval: isAwaitingApproval,
+                                  awaitingQuestion: isAwaitingQuestion,
                                 });
                               }
                             }}
@@ -740,11 +825,13 @@ export function Sidebar() {
                                 onChange={(e) => setRenameDraft(e.target.value)}
                                 onBlur={commitInlineRename}
                                 onKeyDown={(e) => {
+                                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                   if (e.key === 'Enter') {
                                     e.preventDefault();
                                     commitInlineRename();
                                   } else if (e.key === 'Escape') {
                                     e.preventDefault();
+                                    e.stopPropagation();
                                     setSidebarRenameTarget(null);
                                   }
                                 }}
@@ -768,8 +855,15 @@ export function Sidebar() {
                                 </span>
 
                                 <div className="conv-meta-rest">
-                                  {isAwaitingApproval ? (
-                                    <span className="conv-approval-dot" title="等待工具调用审批" />
+                                  {needsAttention ? (
+                                    <span
+                                      className="conv-approval-dot"
+                                      title={
+                                        isAwaitingQuestion && !isAwaitingApproval
+                                          ? '等待您的回答'
+                                          : '等待工具调用审批'
+                                      }
+                                    />
                                   ) : isRunning ? (
                                     <span className="conv-working-dot" title="正在执行作业" />
                                   ) : (
@@ -860,12 +954,21 @@ export function Sidebar() {
         })}
 
         {filterMode !== 'all' && visibleOrderedConvIds.length === 0 && (
-          <div className="empty-project-hint" style={{ paddingLeft: 12, paddingTop: 10 }}>
-            {filterMode === 'pinned'
-              ? '暂无已置顶会话'
-              : filterMode === 'working'
-                ? '当前没有进行中的作业'
-                : '暂无已归档会话'}
+          <div className="ws-filter-empty">
+            <div className="empty-project-hint" style={{ paddingLeft: 12, paddingTop: 10 }}>
+              {filterMode === 'pinned'
+                ? '暂无已置顶会话'
+                : filterMode === 'working'
+                  ? '当前没有进行中的作业'
+                  : '暂无已归档会话'}
+            </div>
+            <button
+              type="button"
+              className="ws-filter-reset-btn"
+              onClick={() => setFilterMode('all')}
+            >
+              查看全部会话
+            </button>
           </div>
         )}
       </div>
@@ -975,7 +1078,7 @@ export function Sidebar() {
             type="button"
             className="nav-item"
             onClick={toggleSidebar}
-            title="展开侧边栏"
+            title={`展开侧边栏 (${formatModShortcut('B')})`}
           >
             <PanelLeft size={16} strokeWidth={1.5} />
           </button>
@@ -1005,7 +1108,7 @@ export function Sidebar() {
           type="button"
           className="nav-item"
           onClick={() => openSettings('appearance')}
-          title="偏好与外观设置"
+          title={`偏好与外观设置 (${formatModShortcut(',')})`}
         >
           <Settings size={16} strokeWidth={1.5} />
           <span className="nav-label">设置与外观</span>
@@ -1029,10 +1132,14 @@ export function Sidebar() {
               <Clock size={12} strokeWidth={1.6} />
               <span>{formatExactTime(hoverCard.updatedAt)}</span>
             </div>
-            {hoverCard.awaitingApproval ? (
+            {hoverCard.awaitingApproval || hoverCard.awaitingQuestion ? (
               <div className="conv-hover-meta approval">
                 <span className="conv-approval-dot" />
-                <span>等待工具审批 · Action Required</span>
+                <span>
+                  {hoverCard.awaitingQuestion && !hoverCard.awaitingApproval
+                    ? '等待回答 · Waiting for Input'
+                    : '等待工具审批 · Action Required'}
+                </span>
               </div>
             ) : hoverCard.working && (
               <div className="conv-hover-meta working">
@@ -1058,6 +1165,55 @@ export function Sidebar() {
                 <span>已手动命名 · 不自动覆盖</span>
               </div>
             )}
+          </div>,
+          document.body
+        )}
+
+      {filterMenuOpen &&
+        filterMenuCoords &&
+        createPortal(
+          <div
+            className="ws-filter-popover elevated-popover open"
+            role="menu"
+            aria-label="筛选会话"
+            style={{ top: filterMenuCoords.top, left: filterMenuCoords.left }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {(
+              [
+                { id: 'all' as const, label: '全部会话', count: filterCounts.all, icon: MessageSquare },
+                { id: 'pinned' as const, label: '仅置顶', count: filterCounts.pinned, icon: Pin },
+                { id: 'working' as const, label: '进行中', count: filterCounts.working, icon: Sparkles },
+                { id: 'archived' as const, label: '已归档', count: filterCounts.archived, icon: Archive },
+              ]
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const selected = filterMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  className={`ws-filter-item${selected ? ' active' : ''}`}
+                  onClick={() => {
+                    setFilterMode(opt.id);
+                    setActivePopover(null);
+                  }}
+                >
+                  <span className="ws-filter-item-left">
+                    <Icon size={13} strokeWidth={1.6} />
+                    <span>{opt.label}</span>
+                  </span>
+                  <span className="ws-filter-item-right">
+                    <span className="ws-filter-count mono">{opt.count}</span>
+                    <span className="ws-filter-check" aria-hidden="true">
+                      {selected && <Check size={12.5} strokeWidth={2.2} />}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
           </div>,
           document.body
         )}

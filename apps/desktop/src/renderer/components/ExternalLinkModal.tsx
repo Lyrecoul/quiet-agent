@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -80,15 +80,30 @@ export function ExternalLinkModal() {
   const dismissExternalLink = useAppStore((s) => s.dismissExternalLink);
   const confirmOpenExternalLink = useAppStore((s) => s.confirmOpenExternalLink);
 
+  const [displayed, setDisplayed] = useState(pending);
   const [trustDomain, setTrustDomain] = useState(false);
   const [copied, triggerCopied, clearCopied] = useTransientFlag(1600);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (pending) {
+      setDisplayed(pending);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDisplayed(null);
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [pending]);
 
   useEffect(() => {
     setTrustDomain(false);
     clearCopied();
   }, [pending?.url, clearCopied]);
 
-  const info = pending ? analyzeExternalLink(pending.url, pending.label) : null;
+  const activeData = pending ?? displayed;
+  const info = activeData ? analyzeExternalLink(activeData.url, activeData.label) : null;
   const blocked = Boolean(info && (!info.valid || !info.allowedProtocol));
   const hasHighWarning = Boolean(
     blocked || info?.spoofedLabelDomain || info?.isPunycode || info?.isIpAddress
@@ -101,10 +116,22 @@ export function ExternalLinkModal() {
       (info.protocol === 'https:' || info.protocol === 'http:')
   );
 
-  const handleCopy = async () => {
+  useEffect(() => {
     if (!pending) return;
+    const raf = requestAnimationFrame(() => {
+      if (blocked || hasHighWarning) {
+        cancelBtnRef.current?.focus();
+      } else {
+        confirmBtnRef.current?.focus();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [pending, blocked, hasHighWarning]);
+
+  const handleCopy = async () => {
+    if (!activeData) return;
     try {
-      await navigator.clipboard.writeText(pending.url);
+      await navigator.clipboard.writeText(activeData.url);
       triggerCopied();
     } catch {
       // ignore
@@ -114,11 +141,12 @@ export function ExternalLinkModal() {
   return (
     <div
       className={`modal-backdrop${pending ? ' open' : ''}`}
+      aria-hidden={!pending}
       onClick={(e) => {
         if (e.target === e.currentTarget) dismissExternalLink();
       }}
     >
-      {pending && info && (
+      {activeData && info && (
         <div
           className="ext-link-modal elevated-popover"
           role="dialog"
@@ -179,7 +207,7 @@ export function ExternalLinkModal() {
               </div>
             )}
 
-            <div className="ext-link-url-box mono">{pending.url}</div>
+            <div className="ext-link-url-box mono">{activeData.url}</div>
 
             {canTrustDomain && (
               <button
@@ -204,7 +232,7 @@ export function ExternalLinkModal() {
 
           <div className="ext-link-footer">
             <div className="ext-link-actions">
-              <button type="button" className="btn-ghost" onClick={dismissExternalLink}>
+              <button ref={cancelBtnRef} type="button" className="btn-ghost" onClick={dismissExternalLink}>
                 取消
               </button>
               <button
@@ -218,6 +246,7 @@ export function ExternalLinkModal() {
               </button>
               {!blocked && (
                 <button
+                  ref={confirmBtnRef}
                   type="button"
                   className="btn-primary"
                   style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}

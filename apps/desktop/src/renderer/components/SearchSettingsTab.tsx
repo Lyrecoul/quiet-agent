@@ -60,6 +60,17 @@ export function SearchSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
   const [showKeyText, setShowKeyText] = useState(false);
   const [showPasswordText, setShowPasswordText] = useState(false);
   const [savedNoticeId, setSavedNoticeId] = useState<string | null>(null);
+  const [confirmClearKeyId, setConfirmClearKeyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setConfirmClearKeyId(null);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!confirmClearKeyId) return;
+    const timer = setTimeout(() => setConfirmClearKeyId(null), 4000);
+    return () => clearTimeout(timer);
+  }, [confirmClearKeyId]);
 
   const [testQuery, setTestQuery] = useState('TypeScript 5.8 release');
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -312,6 +323,12 @@ export function SearchSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                       onChange={(e) =>
                         setKeyDrafts((prev) => ({ ...prev, [activeProvider.id]: e.target.value }))
                       }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          void handleSave();
+                        }
+                      }}
                     />
                     <button
                       type="button"
@@ -322,16 +339,27 @@ export function SearchSettingsTab({ settingsOpen }: { settingsOpen: boolean }) {
                       {showKeyText ? <EyeOff size={13.5} strokeWidth={1.6} /> : <Eye size={13.5} strokeWidth={1.6} />}
                     </button>
                   </div>
-                  {activeProvider.hasStoredSecret && (
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      title="清除已保存的密钥"
-                      onClick={() => void deleteSearchProviderSecret(activeProvider.id)}
-                    >
-                      <Trash2 size={13.5} strokeWidth={1.6} />
-                    </button>
-                  )}
+                  {activeProvider.hasStoredSecret && (() => {
+                    const confirming = confirmClearKeyId === activeProvider.id;
+                    return (
+                      <button
+                        type="button"
+                        className={confirming ? 'btn-danger-subtle' : 'btn-ghost'}
+                        style={confirming ? { fontSize: 11.5, padding: '0 8px', height: 28, whiteSpace: 'nowrap' } : undefined}
+                        title={confirming ? '再次点击确认清除已保存的密钥' : '清除已保存的密钥'}
+                        onClick={() => {
+                          if (!confirming) {
+                            setConfirmClearKeyId(activeProvider.id);
+                            return;
+                          }
+                          setConfirmClearKeyId(null);
+                          void deleteSearchProviderSecret(activeProvider.id);
+                        }}
+                      >
+                        {confirming ? '确认清除？' : <Trash2 size={13.5} strokeWidth={1.6} />}
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
             )}

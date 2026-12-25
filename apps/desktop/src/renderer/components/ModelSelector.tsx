@@ -83,6 +83,7 @@ export function ModelSelector() {
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const sidePanelRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
   const lastDrilledModelRef = useRef<ModelDefinition | null>(null);
 
   // Safe-corridor (menu-aim) refs to prevent accidental model switches during diagonal movement to the side panel
@@ -471,6 +472,25 @@ export function ModelSelector() {
 
   useEffect(() => {
     if (!isOpen) return;
+    setKbIndex(-1);
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (searchOpen && searchQuery.trim() && filteredModels.length > 0) {
+      setKbIndex(0);
+    } else {
+      setKbIndex(-1);
+    }
+  }, [isOpen, searchOpen, searchQuery, filteredModels.length]);
+
+  useEffect(() => {
+    if (!isOpen || kbIndex < 0) return;
+    rowRefs.current[kbIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [isOpen, kbIndex, filteredModels]);
+
+  useEffect(() => {
+    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === '/' && !searchOpen && document.activeElement !== searchInputRef.current) {
         e.preventDefault();
@@ -508,6 +528,7 @@ export function ModelSelector() {
         setActivePopover(null);
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         resetAimState();
         lastDrilledPosRef.current = null;
         if (searchOpen) {
@@ -520,8 +541,8 @@ export function ModelSelector() {
         }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [isOpen, searchOpen, filteredModels, kbIndex, drilledId, currentModel, selectModel, setActivePopover, commitDrilledId, resetAimState]);
 
   const openList = (e: React.MouseEvent) => {
@@ -663,6 +684,9 @@ export function ModelSelector() {
                 return (
                   <div
                     key={m.id}
+                    ref={(el) => {
+                      rowRefs.current[idx] = el;
+                    }}
                     role="option"
                     aria-selected={isSelected}
                     className={`model-row${isSelected ? ' selected' : ''}${isDrilled ? ' side-target' : ''}${idx === kbIndex ? ' kb-focus' : ''}`}

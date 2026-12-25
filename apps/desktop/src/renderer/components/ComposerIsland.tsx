@@ -4,10 +4,13 @@ import {
   ArrowDown,
   ArrowUp,
   BookOpen,
+  Clock,
   FileCode2,
   GitBranch,
+  ListPlus,
   MessageSquare,
   Monitor,
+  Pencil,
   Plus,
   ShieldCheck,
   ShieldOff,
@@ -15,8 +18,8 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { DEFAULT_SANDBOX_POLICY, formatComplexityReasons } from '@quiet-agent/core';
-import { useAppStore } from '../store/useAppStore';
+import { DEFAULT_SANDBOX_POLICY, formatComplexityReasons, type AttachmentItem } from '@quiet-agent/core';
+import { useAppStore, type QueuedMessage } from '../store/useAppStore';
 import { useOfficeCaret } from '../hooks/useOfficeCaret';
 import { formatAttachmentSize } from '../utils/attachments';
 import { formatModShortcut } from '../utils/platform';
@@ -25,6 +28,7 @@ import { PermissionSelector } from './PermissionSelector';
 import { WebSearchSelector } from './WebSearchSelector';
 import { ContextHoverCard, ContextMeterTrigger } from './ContextMeter';
 import { BackgroundTasksPopover } from './BackgroundTasksPopover';
+import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 
 interface ComposerIslandProps {
   centered?: boolean;
@@ -37,6 +41,8 @@ interface SlashCommandDef {
   label: string;
   desc: string;
 }
+
+const EMPTY_QUEUE: QueuedMessage[] = [];
 
 const SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: '/plan', label: '/plan', desc: '先输出分步实施计划，确认后再动手修改' },
@@ -76,14 +82,29 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
   const skills = useAppStore((s) => s.skills);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
   const activeConvId = useAppStore((s) => s.activeConvId);
+  const conversations = useAppStore((s) => s.conversations);
   const runningId = useAppStore((s) => s.runningId);
+  const runningConvId = useAppStore((s) => s.runningConvId);
+  const queueBehavior = useAppStore((s) => s.settings.queueBehavior);
+  const queuedMessagesByConv = useAppStore((s) => s.queuedMessagesByConv);
   const pendingApprovalConvId = useAppStore((s) => s.pendingApprovalConvId);
   const pendingQuestionConvId = useAppStore((s) => s.pendingQuestionConvId);
   const sendMessage = useAppStore((s) => s.sendMessage);
+  const enqueueMessage = useAppStore((s) => s.enqueueMessage);
+  const removeQueuedMessage = useAppStore((s) => s.removeQueuedMessage);
+  const editQueuedMessage = useAppStore((s) => s.editQueuedMessage);
+  const sendQueuedMessageNow = useAppStore((s) => s.sendQueuedMessageNow);
+  const interruptAndSend = useAppStore((s) => s.interruptAndSend);
+  const selectConversation = useAppStore((s) => s.selectConversation);
   const stopGeneration = useAppStore((s) => s.stopGeneration);
   const compactContext = useAppStore((s) => s.compactContext);
   const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const startNewConversation = useAppStore((s) => s.startNewConversation);
+  const activePopover = useAppStore((s) => s.activePopover);
+  const setActivePopover = useAppStore((s) => s.setActivePopover);
+  const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
+  const conversationFindOpen = useAppStore((s) => s.conversationFindOpen);
   const showToast = useAppStore((s) => s.showToast);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -99,6 +120,8 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
 
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [suggestIdx, setSuggestIdx] = useState(0);
+  const [dismissedSuggestKey, setDismissedSuggestKey] = useState<string | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<AttachmentItem | null>(null);
   const [ctxCardOpen, setCtxCardOpen] = useState(false);
   const [exitingDraft, setExitingDraft] = useState<{
     id: number;
@@ -109,6 +132,9 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
   const exitGhostTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ctxCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ctxLoadingRef = useRef(false);
+  const suggestItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const previewAttachmentRef = useRef<AttachmentItem | null>(null);
+  previewAttachmentRef.current = previewAttachment;
 
   useOfficeCaret(textareaRef, caretStageRef, caretRef, draft);
 
@@ -144,6 +170,50 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
   };
 
   useEffect(() => {
+    if (
+      ctxCardOpen &&
+      (activePopover !== null || settingsOpen || commandPaletteOpen || conversationFindOpen)
+    ) {
+      if (ctxCloseTimerRef.current) {
+        clearTimeout(ctxCloseTimerRef.current);
+        ctxCloseTimerRef.current = null;
+      }
+      setCtxCardOpen(false);
+    }
+  }, [ctxCardOpen, activePopover, settingsOpen, commandPaletteOpen, conversationFindOpen]);
+
+  useEffect(() => {
+    if (!ctxCardOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (ctxLoadingRef.current) return;
+      const target = e.target as Element | null;
+      if (target?.closest('.ctx-meter-trigger, .ctx-hover-card')) return;
+      if (ctxCloseTimerRef.current) {
+        clearTimeout(ctxCloseTimerRef.current);
+        ctxCloseTimerRef.current = null;
+      }
+      setCtxCardOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+        if (ctxLoadingRef.current) return;
+        e.preventDefault();
+        if (ctxCloseTimerRef.current) {
+          clearTimeout(ctxCloseTimerRef.current);
+          ctxCloseTimerRef.current = null;
+        }
+        setCtxCardOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [ctxCardOpen]);
+
+  useEffect(() => {
     return () => {
       if (ctxCloseTimerRef.current) {
         clearTimeout(ctxCloseTimerRef.current);
@@ -165,6 +235,15 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       setExitingDraft(null);
     }
   }, [draft, exitingDraft]);
+
+  useEffect(() => {
+    if (exitGhostTimerRef.current) {
+      clearTimeout(exitGhostTimerRef.current);
+      exitGhostTimerRef.current = null;
+    }
+    setExitingDraft(null);
+    setDismissedSuggestKey(null);
+  }, [activeConvId]);
 
   const triggerDraftExitGhost = useCallback((rawText: string) => {
     if (!rawText.trim()) return;
@@ -264,9 +343,27 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       .map((f) => ({ key: f, title: f, meta: '工作区文件', kind: 'mention' as const, isSkill: false }));
   }, [suggestTrigger, workspaceFiles, enabledSkills]);
 
+  const suggestTriggerKey = suggestTrigger
+    ? `${suggestTrigger.kind}:${suggestTrigger.tokenStart}:${suggestTrigger.query}`
+    : null;
+  const showSuggestPopover = Boolean(
+    suggestTrigger && suggestItems.length > 0 && dismissedSuggestKey !== suggestTriggerKey
+  );
+
   useEffect(() => {
     setSuggestIdx(0);
   }, [suggestTrigger?.kind, suggestTrigger?.query]);
+
+  useEffect(() => {
+    if (suggestTriggerKey === null && dismissedSuggestKey !== null) {
+      setDismissedSuggestKey(null);
+    }
+  }, [suggestTriggerKey, dismissedSuggestKey]);
+
+  useEffect(() => {
+    if (!showSuggestPopover) return;
+    suggestItemRefs.current[suggestIdx]?.scrollIntoView({ block: 'nearest' });
+  }, [showSuggestPopover, suggestIdx, suggestItems]);
 
   // Resize textarea up to 160px without thrashing layout during active IME composition
   const syncTextareaHeight = useCallback((growOnly = false) => {
@@ -309,10 +406,12 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
     if (
       state.settingsOpen ||
       state.commandPaletteOpen ||
+      state.conversationFindOpen ||
       state.pendingExternalLink ||
       state.contextMenu.open ||
       state.activePopover !== null ||
       state.sidebarRenameTarget !== null ||
+      previewAttachmentRef.current !== null ||
       (state.activeConvId && state.pendingQuestionConvId === state.activeConvId)
     ) {
       return false;
@@ -456,11 +555,22 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
     }
   };
 
-  const canSend = Boolean(draft.trim() || attachments.length > 0) && !runningId;
+  const hasContent = Boolean(draft.trim() || attachments.length > 0);
+  const isRunningHere = Boolean(runningId && runningConvId && activeConvId && runningConvId === activeConvId);
+  const isRunningElsewhere = Boolean(runningId && (!activeConvId || runningConvId !== activeConvId));
+  const runningElsewhereConv =
+    isRunningElsewhere && runningConvId
+      ? (conversations.find((c) => c.id === runningConvId) ?? null)
+      : null;
+  const runningElsewhereNeedsApproval = Boolean(runningConvId && pendingApprovalConvId === runningConvId);
+  const runningElsewhereNeedsQuestion = Boolean(runningConvId && pendingQuestionConvId === runningConvId);
+  const activeQueue = activeConvId ? (queuedMessagesByConv[activeConvId] ?? EMPTY_QUEUE) : EMPTY_QUEUE;
+  const canSend = hasContent && !runningId;
 
   const handleSubmit = async () => {
     const rawText = textareaRef.current?.value ?? draft;
-    if (attachments.length === 0 && rawText.trim() === '/title') {
+    const trimmed = rawText.trim();
+    if (attachments.length === 0 && trimmed === '/title') {
       triggerDraftExitGhost(rawText);
       setDraft('');
       if (!activeConvId) {
@@ -470,7 +580,39 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       await generateConversationTitle(activeConvId, { force: true });
       return;
     }
-    if (!canSend) return;
+    if (attachments.length === 0 && trimmed === '/compact') {
+      triggerDraftExitGhost(rawText);
+      setDraft('');
+      showToast('正在压缩较早上下文…');
+      const res = await compactContext();
+      if (res.status === 'ok') {
+        showToast('已压缩较早上下文为高密度摘要');
+      } else {
+        showToast(res.message ?? '上下文已处于精简状态');
+      }
+      return;
+    }
+    if (attachments.length === 0 && trimmed === '/clear') {
+      triggerDraftExitGhost(rawText);
+      setDraft('');
+      startNewConversation();
+      return;
+    }
+    if (!hasContent) return;
+    if (isRunningHere && activeConvId) {
+      if (queueBehavior === 'interrupt') {
+        triggerDraftExitGhost(rawText);
+        await interruptAndSend();
+      } else {
+        triggerDraftExitGhost(rawText);
+        enqueueMessage(activeConvId);
+      }
+      return;
+    }
+    if (isRunningElsewhere) {
+      showToast(`「${runningElsewhereConv?.title ?? '另一会话'}」正在运行，请等待完成或先停止该会话`);
+      return;
+    }
     triggerDraftExitGhost(rawText);
     await sendMessage();
   };
@@ -495,15 +637,18 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
         id="composerIsland"
       >
         {/* Elevated Paper Popover for @ File Mentions & / Slash Commands */}
-        {suggestTrigger && suggestItems.length > 0 && (
+        {showSuggestPopover && suggestTrigger && (
           <div className="composer-suggest-popover elevated-popover" onClick={(e) => e.stopPropagation()}>
             <div className="composer-suggest-head">
               <span>{suggestTrigger.kind === 'slash' ? '快捷指令与 Skills' : '引用工作区文件'}</span>
-              <span className="mono">↑↓ 选择 · Enter 确认</span>
+              <span className="mono">↑↓ 选择 · Enter 确认 · Esc 关闭</span>
             </div>
             {suggestItems.map((item, idx) => (
               <button
                 key={item.key}
+                ref={(el) => {
+                  suggestItemRefs.current[idx] = el;
+                }}
                 type="button"
                 className={`composer-suggest-item${idx === suggestIdx ? ' selected' : ''}`}
                 onMouseEnter={() => setSuggestIdx(idx)}
@@ -535,6 +680,93 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
           onChange={handleFileChange}
         />
 
+        {/* Cross-Conversation Running Banner */}
+        {isRunningElsewhere && runningConvId && (
+          <div className="composer-bg-run-strip" role="status">
+            <div className="composer-bg-run-left">
+              <span
+                className={`composer-bg-run-dot${
+                  runningElsewhereNeedsApproval || runningElsewhereNeedsQuestion ? ' warn' : ''
+                }`}
+                aria-hidden="true"
+              />
+              <span className="truncate">
+                {runningElsewhereNeedsApproval
+                  ? `「${runningElsewhereConv?.title ?? '另一会话'}」等待审批`
+                  : runningElsewhereNeedsQuestion
+                    ? `「${runningElsewhereConv?.title ?? '另一会话'}」等待回答`
+                    : `正在运行「${runningElsewhereConv?.title ?? '另一会话'}」`}
+              </span>
+            </div>
+            <div className="composer-bg-run-actions">
+              <button
+                type="button"
+                className="composer-bg-run-btn"
+                onClick={() => selectConversation(runningConvId)}
+              >
+                前往
+              </button>
+              <button
+                type="button"
+                className="composer-bg-run-btn danger"
+                onClick={() => void stopGeneration()}
+              >
+                停止
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Queued Messages Strip */}
+        {activeConvId && activeQueue.length > 0 && (
+          <div className="composer-queue-bar" aria-label="待发送消息队列">
+            {activeQueue.map((q) => (
+              <div key={q.id} className="composer-queue-item">
+                <span className="composer-queue-lead">
+                  <Clock size={12} strokeWidth={1.6} aria-hidden="true" />
+                  <span className="composer-queue-text truncate">
+                    {q.text || (q.attachments.length > 0 ? `附件（${q.attachments.length} 项）` : '')}
+                  </span>
+                  {q.text && q.attachments.length > 0 && (
+                    <span className="composer-queue-att-badge mono">
+                      +{q.attachments.length} 附件
+                    </span>
+                  )}
+                </span>
+                <span className="composer-queue-actions">
+                  <button
+                    type="button"
+                    className="composer-queue-act-btn"
+                    title="立即发送（中断当前生成）"
+                    aria-label="立即发送"
+                    onClick={() => void sendQueuedMessageNow(activeConvId, q.id)}
+                  >
+                    <ArrowUp size={12.5} strokeWidth={1.8} />
+                  </button>
+                  <button
+                    type="button"
+                    className="composer-queue-act-btn"
+                    title="放回输入框编辑"
+                    aria-label="编辑待发消息"
+                    onClick={() => editQueuedMessage(activeConvId, q.id)}
+                  >
+                    <Pencil size={12} strokeWidth={1.6} />
+                  </button>
+                  <button
+                    type="button"
+                    className="composer-queue-act-btn danger"
+                    title="从队列移除"
+                    aria-label="移除待发消息"
+                    onClick={() => removeQueuedMessage(activeConvId, q.id)}
+                  >
+                    <X size={12.5} strokeWidth={1.8} />
+                  </button>
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Attachments row (Exact Expo-Out Height Shell + Dive-In Q-Bounce & FLIP Chips) */}
         <div className="composer-attachments-shell" ref={attachShellRef}>
           <div
@@ -542,7 +774,16 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
             ref={attachInnerRef}
           >
             <AnimatePresence mode="popLayout">
-              {attachments.map((att) => (
+              {attachments.map((att) => {
+                const isPreviewable = Boolean(
+                  att.imageDataUrl ||
+                    att.textContent !== undefined ||
+                    (att.pageImages && att.pageImages.length > 0)
+                );
+                const baseTitle = att.documentMeta
+                  ? `${att.name} · ${formatAttachmentSize(att.sizeBytes)} · ${att.documentMeta.pageCount} 页${att.documentMeta.pagedMode ? '（按需分页）' : ''}${att.documentMeta.complexitySummary.length > 0 ? ` · 含${formatComplexityReasons(att.documentMeta.complexitySummary)}` : ''}`
+                  : `${att.name} · ${formatAttachmentSize(att.sizeBytes)}${att.truncated ? '（已截断）' : ''}`;
+                return (
                 <motion.div
                   key={att.id}
                   layout
@@ -554,12 +795,11 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
                     duration: 0.36,
                     ease: [0.22, 1, 0.36, 1],
                   }}
-                  className="attach-chip"
-                  title={
-                    att.documentMeta
-                      ? `${att.name} · ${formatAttachmentSize(att.sizeBytes)} · ${att.documentMeta.pageCount} 页${att.documentMeta.pagedMode ? '（按需分页）' : ''}${att.documentMeta.complexitySummary.length > 0 ? ` · 含${formatComplexityReasons(att.documentMeta.complexitySummary)}` : ''}`
-                      : `${att.name} · ${formatAttachmentSize(att.sizeBytes)}${att.truncated ? '（已截断）' : ''}`
-                  }
+                  className={`attach-chip${isPreviewable ? ' is-previewable' : ''}`}
+                  title={isPreviewable ? `${baseTitle}（点击预览）` : baseTitle}
+                  onClick={() => {
+                    if (isPreviewable) setPreviewAttachment(att);
+                  }}
                 >
                   {att.imageDataUrl ? (
                     <img src={att.imageDataUrl} alt={att.name} className="attach-thumb" />
@@ -577,12 +817,16 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
                     type="button"
                     className="attach-remove"
                     title="移除"
-                    onClick={() => removeAttachment(att.id)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeAttachment(att.id);
+                    }}
                   >
                     <X size={12} strokeWidth={2} />
                   </button>
                 </motion.div>
-              ))}
+                );
+              })}
             </AnimatePresence>
           </div>
         </div>
@@ -627,7 +871,13 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
               }}
               onKeyDown={(e) => {
                 const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
-                if (suggestTrigger && suggestItems.length > 0) {
+                if (showSuggestPopover) {
+                  if (e.key === 'Escape' && !composing) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDismissedSuggestKey(suggestTriggerKey);
+                    return;
+                  }
                   if (e.key === 'ArrowDown' && !composing) {
                     e.preventDefault();
                     setSuggestIdx((i) => (i + 1) % suggestItems.length);
@@ -710,19 +960,60 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
               <ContextMeterTrigger
                 onOpen={openCtxCard}
                 onScheduleClose={scheduleCloseCtxCard}
-                onToggle={() => setCtxCardOpen((v) => !v)}
+                onToggle={() => {
+                  setCtxCardOpen((v) => {
+                    const next = !v;
+                    if (next) setActivePopover(null);
+                    return next;
+                  });
+                }}
               />
             )}
 
-            {runningId ? (
+            {isRunningHere ? (
+              <>
+                {hasContent && (
+                  <button
+                    type="button"
+                    className="composer-queue-send-btn"
+                    title={
+                      queueBehavior === 'interrupt'
+                        ? '中断当前生成并立即发送 (Enter)'
+                        : '加入待发队列 (Enter)'
+                    }
+                    aria-label={
+                      queueBehavior === 'interrupt'
+                        ? '中断当前生成并立即发送'
+                        : '加入待发队列'
+                    }
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleSubmit()}
+                  >
+                    {queueBehavior === 'interrupt' ? (
+                      <ArrowUp size={14} strokeWidth={2} />
+                    ) : (
+                      <ListPlus size={14} strokeWidth={1.8} />
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="send-btn generating"
+                  title="停止生成"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void stopGeneration()}
+                >
+                  <Square size={11} fill="currentColor" strokeWidth={0} />
+                </button>
+              </>
+            ) : isRunningElsewhere ? (
               <button
                 type="button"
-                className="send-btn generating"
-                title="停止生成"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => void stopGeneration()}
+                className="send-btn idle"
+                title="另一会话正在运行中，请先等待完成或点击上方停止"
+                disabled
               >
-                <Square size={11} fill="currentColor" strokeWidth={0} />
+                <ArrowUp size={15} strokeWidth={2} />
               </button>
             ) : (
               <button
@@ -822,6 +1113,11 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
           }}
         />
       </div>
+
+      <AttachmentPreviewModal
+        attachment={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
+      />
     </div>
   );
 });

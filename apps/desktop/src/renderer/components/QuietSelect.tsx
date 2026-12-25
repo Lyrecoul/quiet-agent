@@ -34,9 +34,22 @@ export function QuietSelect<T extends string>({
 }) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<MenuCoords | null>(null);
+  const [highlightedIdx, setHighlightedIdx] = useState(0);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const selected = options.find((o) => o.value === value) ?? options[0] ?? null;
+
+  useEffect(() => {
+    if (!open) return;
+    const idx = options.findIndex((o) => o.value === value);
+    setHighlightedIdx(idx >= 0 ? idx : 0);
+  }, [open, value, options]);
+
+  useEffect(() => {
+    if (!open) return;
+    optionRefs.current[highlightedIdx]?.scrollIntoView({ block: 'nearest' });
+  }, [open, highlightedIdx]);
 
   useLayoutEffect(() => {
     if (!open || !triggerRef.current) return;
@@ -83,8 +96,35 @@ export function QuietSelect<T extends string>({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (options.length > 0) setHighlightedIdx((i) => (i + 1) % options.length);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (options.length > 0) setHighlightedIdx((i) => (i - 1 + options.length) % options.length);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        e.stopPropagation();
+        setHighlightedIdx(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (options.length > 0) setHighlightedIdx(options.length - 1);
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        const picked = options[highlightedIdx];
+        if (picked) {
+          e.preventDefault();
+          e.stopPropagation();
+          onChange(picked.value);
+          setOpen(false);
+          triggerRef.current?.focus();
+        }
       }
     };
     document.addEventListener('mousedown', onPointerDown);
@@ -93,7 +133,7 @@ export function QuietSelect<T extends string>({
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [open]);
+  }, [open, options, highlightedIdx, onChange]);
 
   return (
     <div className="qselect-root">
@@ -107,6 +147,12 @@ export function QuietSelect<T extends string>({
         onClick={(e) => {
           e.stopPropagation();
           setOpen((v) => !v);
+        }}
+        onKeyDown={(e) => {
+          if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            e.preventDefault();
+            setOpen(true);
+          }
         }}
       >
         <span className="truncate">{selected?.label ?? ''}</span>
@@ -132,18 +178,24 @@ export function QuietSelect<T extends string>({
             }
             onClick={(e) => e.stopPropagation()}
           >
-            {options.map((opt) => {
+            {options.map((opt, idx) => {
               const active = opt.value === value;
+              const isHighlighted = idx === highlightedIdx;
               return (
                 <button
                   key={opt.value}
+                  ref={(el) => {
+                    optionRefs.current[idx] = el;
+                  }}
                   type="button"
                   role="option"
                   aria-selected={active}
-                  className={`qselect-option${active ? ' active' : ''}`}
+                  className={`qselect-option${active ? ' active' : ''}${isHighlighted ? ' kb-focus' : ''}`}
+                  onMouseEnter={() => setHighlightedIdx(idx)}
                   onClick={() => {
                     onChange(opt.value);
                     setOpen(false);
+                    triggerRef.current?.focus();
                   }}
                 >
                   <div className="qselect-opt-text">

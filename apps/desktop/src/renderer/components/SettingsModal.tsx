@@ -260,6 +260,17 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
   const [creatingProvider, setCreatingProvider] = useState(false);
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
   const [catalogNotice, setCatalogNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [confirmDangerKey, setConfirmDangerKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setConfirmDangerKey(null);
+  }, [selectedProviderId, settingsTab]);
+
+  useEffect(() => {
+    if (!confirmDangerKey) return;
+    const timer = setTimeout(() => setConfirmDangerKey(null), 4000);
+    return () => clearTimeout(timer);
+  }, [confirmDangerKey]);
 
   // Persistent approval rule draft inputs
   const [newRuleAction, setNewRuleAction] = useState<'allow' | 'deny'>('allow');
@@ -1822,20 +1833,31 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                         <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                           {activeProvider.enabled ? '已启用' : '已停用'}
                         </span>
-                        {activeProvider.isCustom && (
-                          <button
-                            type="button"
-                            className="canvas-icon-btn"
-                            title="删除自定义供应商"
-                            onClick={async () => {
-                              const id = activeProvider.id;
-                              await deleteProvider(id);
-                              setSelectedProviderId(providers.find((p) => p.id !== id)?.id ?? '');
-                            }}
-                          >
-                            <Trash2 size={14} strokeWidth={1.5} />
-                          </button>
-                        )}
+                        {activeProvider.isCustom && (() => {
+                          const key = `del-prov:${activeProvider.id}`;
+                          const confirming = confirmDangerKey === key;
+                          return (
+                            <button
+                              type="button"
+                              className={confirming ? 'btn-danger-subtle' : 'canvas-icon-btn'}
+                              style={confirming ? { height: 28, padding: '0 9px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 } : undefined}
+                              title={confirming ? '再次点击确认删除自定义供应商' : '删除自定义供应商'}
+                              onClick={async () => {
+                                if (!confirming) {
+                                  setConfirmDangerKey(key);
+                                  return;
+                                }
+                                setConfirmDangerKey(null);
+                                const id = activeProvider.id;
+                                await deleteProvider(id);
+                                setSelectedProviderId(providers.find((p) => p.id !== id)?.id ?? '');
+                              }}
+                            >
+                              <Trash2 size={confirming ? 12.5 : 14} strokeWidth={1.6} />
+                              {confirming && <span>确认删除</span>}
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -1868,6 +1890,12 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                             onChange={(e) =>
                               setKeyDrafts((prev) => ({ ...prev, [activeProvider.id]: e.target.value }))
                             }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                void handleSaveProvider();
+                              }
+                            }}
                           />
                           <button
                             type="button"
@@ -1889,22 +1917,31 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                           )}
                         </button>
 
-                        {activeProvider.hasStoredSecret && (
-                          <button
-                            type="button"
-                            className="btn-ghost"
-                            onClick={async () => {
-                              await deleteProviderSecret(activeProvider.id);
-                              setSyncStatus((prev) => {
-                                const next = { ...prev };
-                                delete next[activeProvider.id];
-                                return next;
-                              });
-                            }}
-                          >
-                            清除密钥
-                          </button>
-                        )}
+                        {activeProvider.hasStoredSecret && (() => {
+                          const key = `clear-key:${activeProvider.id}`;
+                          const confirming = confirmDangerKey === key;
+                          return (
+                            <button
+                              type="button"
+                              className={confirming ? 'btn-danger-subtle' : 'btn-ghost'}
+                              onClick={async () => {
+                                if (!confirming) {
+                                  setConfirmDangerKey(key);
+                                  return;
+                                }
+                                setConfirmDangerKey(null);
+                                await deleteProviderSecret(activeProvider.id);
+                                setSyncStatus((prev) => {
+                                  const next = { ...prev };
+                                  delete next[activeProvider.id];
+                                  return next;
+                                });
+                              }}
+                            >
+                              {confirming ? '确认清除？' : '清除密钥'}
+                            </button>
+                          );
+                        })()}
                       </div>
 
                       <button
@@ -1928,6 +1965,15 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                               onChange={(e) =>
                                 updateProviderDraft(activeProvider.id, { baseUrl: e.target.value })
                               }
+                              onBlur={() => {
+                                void saveProviderToDesktop(activeProvider.id);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                  e.preventDefault();
+                                  void handleSaveProvider();
+                                }
+                              }}
                             />
                           </div>
                           <div className="provider-field">
@@ -2018,6 +2064,16 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                               placeholder="模型 ID（如 deepseek-reasoner）"
                               value={manualModelId}
                               onChange={(e) => setManualModelId(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                  e.preventDefault();
+                                  void handleAddManualModel();
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setAddingManualModel(false);
+                                }
+                              }}
                             />
                             <input
                               className="provider-input"
@@ -2025,6 +2081,16 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                               placeholder="展示名称（可选）"
                               value={manualModelName}
                               onChange={(e) => setManualModelName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                  e.preventDefault();
+                                  void handleAddManualModel();
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setAddingManualModel(false);
+                                }
+                              }}
                             />
                           </div>
                           <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
@@ -2098,17 +2164,28 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                                   {m.capabilities.reasoning && <span className="provider-protocol-tag">思考</span>}
                                   {m.capabilities.vision && <span className="provider-protocol-tag">视觉</span>}
                                   <span className="provider-protocol-tag">{m.contextLabel}</span>
-                                  {m.source === 'manual' && (
-                                    <button
-                                      type="button"
-                                      className="canvas-icon-btn"
-                                      style={{ width: 24, height: 24 }}
-                                      title="删除手动添加的模型"
-                                      onClick={() => void removeModel(activeProvider.id, m.id)}
-                                    >
-                                      <Trash2 size={12.5} strokeWidth={1.5} />
-                                    </button>
-                                  )}
+                                  {m.source === 'manual' && (() => {
+                                    const key = `del-model:${activeProvider.id}:${m.id}`;
+                                    const confirming = confirmDangerKey === key;
+                                    return (
+                                      <button
+                                        type="button"
+                                        className={confirming ? 'btn-danger-subtle' : 'canvas-icon-btn'}
+                                        style={confirming ? { height: 24, padding: '0 7px', fontSize: 11 } : { width: 24, height: 24 }}
+                                        title={confirming ? '再次点击确认删除该模型' : '删除手动添加的模型'}
+                                        onClick={() => {
+                                          if (!confirming) {
+                                            setConfirmDangerKey(key);
+                                            return;
+                                          }
+                                          setConfirmDangerKey(null);
+                                          void removeModel(activeProvider.id, m.id);
+                                        }}
+                                      >
+                                        {confirming ? '确认' : <Trash2 size={12.5} strokeWidth={1.5} />}
+                                      </button>
+                                    );
+                                  })()}
                                 </div>
                               </div>
                             );

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { BarChart3, Code2, FileText, PanelRightOpen, SlidersHorizontal, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { BarChart3, Code2, FileText, PanelRightOpen, Plus, SlidersHorizontal, X } from 'lucide-react';
 import type { ChartSpec, WidgetSpec } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
@@ -14,6 +14,7 @@ import { UnifiedDiffView } from './TurnOutputsOverview';
 import { GlisseSegmented } from './GlisseSegmented';
 
 export function ArtifactPane() {
+  const activeConvId = useAppStore((s) => s.activeConvId);
   const artifacts = useAppStore((s) => s.artifacts);
   const openArtifactIds = useAppStore((s) => s.openArtifactIds);
   const activeArtifactId = useAppStore((s) => s.activeArtifactId);
@@ -23,6 +24,7 @@ export function ArtifactPane() {
   const autoOpenArtifactPane = useAppStore((s) => s.settings.autoOpenArtifactPane ?? false);
 
   const openArtifact = useAppStore((s) => s.openArtifact);
+  const createScratchArtifact = useAppStore((s) => s.createScratchArtifact);
   const setArtifactViewMode = useAppStore((s) => s.setArtifactViewMode);
   const setAutoOpenArtifactPane = useAppStore((s) => s.setAutoOpenArtifactPane);
   const closeArtifact = useAppStore((s) => s.closeArtifact);
@@ -34,6 +36,7 @@ export function ArtifactPane() {
   const [fadeLeft, setFadeLeft] = useState(false);
   const [fadeRight, setFadeRight] = useState(false);
   const [copiedDoc, triggerCopiedDoc] = useTransientFlag(1600);
+  const [copiedPath, triggerCopiedPath] = useTransientFlag(1400);
 
   const paneRef = useRef<HTMLElement | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
@@ -43,6 +46,12 @@ export function ArtifactPane() {
   useSmoothWheelScroll(bodyRef);
 
   const activeDoc = activeArtifactId ? artifacts[activeArtifactId] : null;
+  const convArtifacts = useMemo(() => {
+    if (!activeConvId) return [];
+    return Object.values(artifacts)
+      .filter((a) => a.conversationId === activeConvId)
+      .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+  }, [artifacts, activeConvId]);
 
   // Dynamic edge fade mask for overflowing tab bar
   useEffect(() => {
@@ -160,6 +169,16 @@ export function ArtifactPane() {
     }
   };
 
+  const handleCopyPath = async () => {
+    if (!activeDoc?.filePath) return;
+    try {
+      await navigator.clipboard.writeText(activeDoc.filePath);
+      triggerCopiedPath();
+    } catch {
+      showToast('复制路径失败');
+    }
+  };
+
   return (
     <>
       <div
@@ -251,7 +270,8 @@ export function ArtifactPane() {
                 type="button"
                 className="canvas-icon-btn"
                 style={{ width: 26, height: 26 }}
-                title={copiedDoc ? '已复制' : '复制当前标签页内容'}
+                disabled={!activeDoc}
+                title={copiedDoc ? '已复制' : activeDoc ? '复制当前标签页内容' : '当前无打开内容'}
                 onClick={() => void handleCopyDoc()}
               >
                 <CopyIconMorph copied={copiedDoc} size={13.5} />
@@ -275,9 +295,20 @@ export function ArtifactPane() {
                   <div className="artifact-doc-meta-bar">
                     <div className="artifact-doc-path-group">
                       {activeDoc.filePath && (
-                        <span className="artifact-doc-path mono truncate" title={activeDoc.filePath}>
-                          {activeDoc.filePath}
-                        </span>
+                        <>
+                          <span className="artifact-doc-path mono truncate" title={activeDoc.filePath}>
+                            {activeDoc.filePath}
+                          </span>
+                          <button
+                            type="button"
+                            className="artifact-path-copy-btn"
+                            title={copiedPath ? '已复制路径' : '复制文件路径'}
+                            aria-label="复制文件路径"
+                            onClick={() => void handleCopyPath()}
+                          >
+                            <CopyIconMorph copied={copiedPath} size={11.5} />
+                          </button>
+                        </>
                       )}
                       {(activeDoc.addedLines !== undefined || activeDoc.removedLines !== undefined) &&
                         ((activeDoc.addedLines ?? 0) > 0 || (activeDoc.removedLines ?? 0) > 0) && (
@@ -365,7 +396,73 @@ export function ArtifactPane() {
                 )}
               </div>
             ) : (
-              <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>暂无打开的产物文档</div>
+              <div className="artifact-empty-state">
+                {convArtifacts.length > 0 ? (
+                  <>
+                    <div className="artifact-empty-head">
+                      <span>当前会话的产物 ({convArtifacts.length})</span>
+                    </div>
+                    <div className="artifact-empty-list">
+                      {convArtifacts.map((doc) => {
+                        const hasStats =
+                          (doc.addedLines !== undefined && doc.addedLines > 0) ||
+                          (doc.removedLines !== undefined && doc.removedLines > 0);
+                        return (
+                          <button
+                            key={doc.id}
+                            type="button"
+                            className="artifact-empty-item"
+                            onClick={() => openArtifact(doc.id)}
+                          >
+                            <span className="artifact-empty-item-ico" aria-hidden="true">
+                              {doc.kind === 'code' ? (
+                                <Code2 size={13.5} strokeWidth={1.6} />
+                              ) : doc.kind === 'chart' ? (
+                                <BarChart3 size={13.5} strokeWidth={1.6} />
+                              ) : doc.kind === 'widget' ? (
+                                <SlidersHorizontal size={13.5} strokeWidth={1.6} />
+                              ) : (
+                                <FileText size={13.5} strokeWidth={1.6} />
+                              )}
+                            </span>
+                            <span className="artifact-empty-item-body">
+                              <span className="artifact-empty-item-title truncate">{doc.title}</span>
+                              {doc.filePath && (
+                                <span className="artifact-empty-item-path mono truncate">
+                                  {doc.filePath}
+                                </span>
+                              )}
+                            </span>
+                            {hasStats && (
+                              <span className="artifact-doc-diff-stats mono">
+                                <span className="diff-stat-add">+{doc.addedLines ?? 0}</span>
+                                <span className="diff-stat-del">-{doc.removedLines ?? 0}</span>
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : (
+                  <div className="artifact-empty-blank">
+                    <div className="artifact-empty-blank-ico" aria-hidden="true">
+                      <FileText size={20} strokeWidth={1.4} />
+                    </div>
+                    <p className="artifact-empty-desc">
+                      Agent 创建或修改的文件、Diff 对比、Mermaid 图表与交互微件会收纳于此。
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-subtle artifact-empty-action"
+                      onClick={createScratchArtifact}
+                    >
+                      <Plus size={13} strokeWidth={1.7} />
+                      <span>新建临时便签</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>

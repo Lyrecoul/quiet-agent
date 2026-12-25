@@ -14,6 +14,7 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Compass,
   ExternalLink,
   FilePenLine,
@@ -59,6 +60,7 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { TodoChecklistCard } from './TodoChecklistCard';
 import { TurnOutputsOverview } from './TurnOutputsOverview';
 import { ConversationQuickNav } from './ConversationQuickNav';
+import { ConversationFindBar } from './ConversationFindBar';
 import {
   countRealTraceSteps,
   deriveSmartWorkDirection,
@@ -1183,7 +1185,7 @@ const ConversationTurnList = memo(function ConversationTurnList({
 
   return (
     <div ref={listRef} className="reading-container stage-slide-in" id="chatStream">
-      {turns.map((turn) => {
+      {turns.map((turn, idx) => {
         if (deferredIds.has(turn.id) && !isTurnProtectedFromDefer(turn)) {
           const estHeight = turnHeightCacheRef.current.get(turn.id) ?? DEFAULT_DEFERRED_HEIGHT;
           return (
@@ -1204,6 +1206,7 @@ const ConversationTurnList = memo(function ConversationTurnList({
           <TurnRow
             key={turn.clientKey ?? turn.id}
             turn={turn}
+            subsequentTurnsCount={Math.max(0, turns.length - 1 - idx)}
             artifacts={artifacts}
             lateHydrated={lateHydratedIdsRef.current.has(turn.id)}
             isNavTarget={navHighlightTurnId === turn.id}
@@ -1254,6 +1257,9 @@ export function ConversationStage() {
   const regenerateTurn = useAppStore((s) => s.regenerateTurn);
   const editTurnPrompt = useAppStore((s) => s.editTurnPrompt);
   const requestOpenExternalLink = useAppStore((s) => s.requestOpenExternalLink);
+  const conversationFindOpen = useAppStore((s) => s.conversationFindOpen);
+  const conversationFindFocusTick = useAppStore((s) => s.conversationFindFocusTick);
+  const setConversationFindOpen = useAppStore((s) => s.setConversationFindOpen);
   const showToast = useAppStore((s) => s.showToast);
 
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
@@ -1889,10 +1895,28 @@ export function ConversationStage() {
     setEditingTurnId(null);
   }, []);
 
+  const handleEnsureTurnHydrated = useCallback(
+    (turnIdx: number) => streamActionsRef.current?.hydrateAroundIndex(turnIdx, 1, 2) ?? false,
+    []
+  );
+
+  const handleFindHighlightTurn = useCallback((turnId: string) => {
+    if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
+    setNavHighlightTurnId(turnId);
+    navHighlightTimerRef.current = setTimeout(() => {
+      navHighlightTimerRef.current = null;
+      setNavHighlightTurnId((cur) => (cur === turnId ? null : cur));
+    }, 900);
+  }, []);
+
   const submitEditTurn = useCallback(async () => {
     if (!activeConvId || !editingTurnId || runningId) return;
     const nextText = (editTextareaRef.current?.value ?? editingInitialText).trim();
-    if (!nextText) return;
+    const targetTurn = (useAppStore.getState().turnsByConv[activeConvId] ?? []).find(
+      (t) => t.id === editingTurnId
+    );
+    const hasTargetAttachments = Boolean(targetTurn?.attachments && targetTurn.attachments.length > 0);
+    if (!nextText && !hasTargetAttachments) return;
     const targetId = editingTurnId;
     editComposingRef.current = false;
     setEditingTurnId(null);
@@ -2059,6 +2083,18 @@ export function ConversationStage() {
       </div>
 
       {!isEmpty && !isLoadingConv && (
+        <ConversationFindBar
+          open={conversationFindOpen}
+          focusTick={conversationFindFocusTick}
+          turns={turns}
+          stageScrollRef={stageScrollRef}
+          onClose={() => setConversationFindOpen(false)}
+          onEnsureTurnHydrated={handleEnsureTurnHydrated}
+          onHighlightTurn={handleFindHighlightTurn}
+        />
+      )}
+
+      {!isEmpty && !isLoadingConv && (
         <ConversationQuickNav
           turns={turns}
           scrollContainerRef={stageScrollRef}
@@ -2192,6 +2228,7 @@ const InteractiveSurfaceStack = memo(function InteractiveSurfaceStack({
 
 interface TurnRowProps {
   turn: ChatTurn;
+  subsequentTurnsCount: number;
   artifacts: Record<string, ArtifactDoc>;
   lateHydrated?: boolean;
   isNavTarget: boolean;
@@ -2228,6 +2265,7 @@ interface TurnRowProps {
 
 const TurnRow = memo(function TurnRow({
   turn,
+  subsequentTurnsCount,
   artifacts,
   lateHydrated = false,
   isNavTarget,
@@ -2256,9 +2294,40 @@ const TurnRow = memo(function TurnRow({
 }: TurnRowProps) {
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [expandedCompactions, setExpandedCompactions] = useState<Record<string, boolean>>({});
+  const [confirmRegen, setConfirmRegen] = useState(false);
+  const [isUserOverflowing, setIsUserOverflowing] = useState(false);
+  const [isUserExpanded, setIsUserExpanded] = useState(false);
+  const userTextRef = useRef<HTMLDivElement | null>(null);
   const [isBubbleEntering, setIsBubbleEntering] = useState(() =>
     Boolean(turn.justSentAt && Date.now() - turn.justSentAt < 800)
   );
+
+  useLayoutEffect(() => {
+    if (isEditing || !turn.userText) {
+      setIsUserOverflowing(false);
+      return;
+    }
+    const el = userTextRef.current;
+    if (!el) return;
+    const measure = () => {
+      setIsUserOverflowing(el.scrollHeight > 224);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isEditing, turn.userText]);
+
+  useEffect(() => {
+    if (!confirmRegen) return;
+    if (isRunning || subsequentTurnsCount === 0) {
+      setConfirmRegen(false);
+      return;
+    }
+    const timer = setTimeout(() => setConfirmRegen(false), 4000);
+    return () => clearTimeout(timer);
+  }, [confirmRegen, isRunning, subsequentTurnsCount]);
 
   useEffect(() => {
     if (!isBubbleEntering) return;
@@ -2350,6 +2419,21 @@ const TurnRow = memo(function TurnRow({
         >
           {isEditing ? (
             <div className="user-edit-card">
+              {turn.attachments && turn.attachments.length > 0 && (
+                <div className="user-edit-attachments">
+                  <span className="user-edit-att-label">
+                    <Paperclip size={11.5} strokeWidth={1.7} />
+                    <span>保留原有 {turn.attachments.length} 个附件：</span>
+                  </span>
+                  <div className="user-edit-att-pills">
+                    {turn.attachments.map((att) => (
+                      <span key={att.id} className="user-edit-att-pill truncate" title={att.name}>
+                        {att.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
               <textarea
                 key={turn.id}
                 ref={editTextareaRef}
@@ -2395,7 +2479,11 @@ const TurnRow = memo(function TurnRow({
                 }}
               />
               <div className="user-edit-footer">
-                <span className="user-edit-hint">Enter 发送 · Shift+Enter 换行 · Esc 取消</span>
+                <span className="user-edit-hint">
+                  {subsequentTurnsCount > 0
+                    ? `保存后将重新生成并替换后续 ${subsequentTurnsCount} 轮 · Esc 取消`
+                    : 'Enter 发送 · Shift+Enter 换行 · Esc 取消'}
+                </span>
                 <div className="user-edit-actions">
                   <button
                     type="button"
@@ -2407,7 +2495,10 @@ const TurnRow = memo(function TurnRow({
                   <button
                     type="button"
                     className="btn-primary user-edit-submit"
-                    disabled={!editingHasText || isRunning}
+                    disabled={
+                      (!editingHasText && !(turn.attachments && turn.attachments.length > 0)) ||
+                      isRunning
+                    }
                     onClick={() => void onSubmitEdit()}
                   >
                     保存并发送
@@ -2460,8 +2551,39 @@ const TurnRow = memo(function TurnRow({
                 </div>
               )}
               {turn.userText && (
-                <div className={`user-bubble${isNavTarget ? ' is-nav-target' : ''}`}>
-                  <div className="user-bubble-text">{turn.userText}</div>
+                <div
+                  className={`user-bubble${isNavTarget ? ' is-nav-target' : ''}${
+                    isUserOverflowing && !isUserExpanded ? ' is-collapsed' : ''
+                  }`}
+                >
+                  <div ref={userTextRef} className="user-bubble-text">
+                    {turn.userText}
+                  </div>
+                  {isUserOverflowing && (
+                    <>
+                      {!isUserExpanded && (
+                        <div className="user-bubble-collapse-fade" aria-hidden="true" />
+                      )}
+                      <button
+                        type="button"
+                        className="user-bubble-expand-btn"
+                        aria-expanded={isUserExpanded}
+                        onClick={() => setIsUserExpanded((v) => !v)}
+                      >
+                        {isUserExpanded ? (
+                          <>
+                            <ChevronUp size={12.5} strokeWidth={1.8} />
+                            <span>收起</span>
+                          </>
+                        ) : (
+                          <>
+                            <ChevronDown size={12.5} strokeWidth={1.8} />
+                            <span>展开全文</span>
+                          </>
+                        )}
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
               <div className={`user-bubble-actions${copiedUser ? ' is-copied' : ''}`}>
@@ -2798,11 +2920,29 @@ const TurnRow = memo(function TurnRow({
           </button>
           <button
             type="button"
-            className="msg-action-btn"
-            title="退回此条消息重新生成"
-            onClick={() => onRegenerate(turn.id)}
+            className={`msg-action-btn${confirmRegen ? ' is-confirming-danger' : ''}`}
+            disabled={isRunning}
+            title={
+              isRunning
+                ? '输出中暂不可重新生成'
+                : subsequentTurnsCount > 0
+                  ? confirmRegen
+                    ? `再次点击确认回滚并丢弃后续 ${subsequentTurnsCount} 轮对话`
+                    : `退回此轮重新生成（将替换后续 ${subsequentTurnsCount} 轮对话）`
+                  : '退回此条消息重新生成'
+            }
+            onBlur={() => setConfirmRegen(false)}
+            onClick={() => {
+              if (subsequentTurnsCount > 0 && !confirmRegen) {
+                setConfirmRegen(true);
+                return;
+              }
+              setConfirmRegen(false);
+              onRegenerate(turn.id);
+            }}
           >
-            <RotateCcw size={15} strokeWidth={1.5} />
+            <RotateCcw size={confirmRegen ? 13.5 : 15} strokeWidth={confirmRegen ? 1.8 : 1.5} />
+            {confirmRegen && <span>确认回滚（丢弃后 {subsequentTurnsCount} 轮）</span>}
           </button>
         </div>
       )}

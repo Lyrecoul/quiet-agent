@@ -1,7 +1,26 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Archive, ArchiveRestore, Folder, MessageSquare, Palette, Plus, Search, Settings, Sparkles } from 'lucide-react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  ArchiveRestore,
+  BookOpen,
+  Folder,
+  Globe,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  Palette,
+  PanelLeft,
+  PanelRight,
+  Plug,
+  Plus,
+  ScrollText,
+  Search,
+  Settings,
+  Sparkles,
+} from 'lucide-react';
 import type { ThemeId } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
+import { formatModShortcut } from '../utils/platform';
 
 interface CommandEntry {
   id: string;
@@ -25,15 +44,25 @@ export function CommandPalette() {
   const setOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const conversations = useAppStore((s) => s.conversations);
   const activeConvId = useAppStore((s) => s.activeConvId);
+  const turnsByConv = useAppStore((s) => s.turnsByConv);
+  const runningId = useAppStore((s) => s.runningId);
   const projects = useAppStore((s) => s.projects);
+  const agentMode = useAppStore((s) => s.settings.activeAgentMode);
+  const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
   const selectConversation = useAppStore((s) => s.selectConversation);
   const selectProject = useAppStore((s) => s.selectProject);
   const startNewConversation = useAppStore((s) => s.startNewConversation);
   const generateConversationTitle = useAppStore((s) => s.generateConversationTitle);
   const openSettings = useAppStore((s) => s.openSettings);
   const setTheme = useAppStore((s) => s.setTheme);
+  const setAgentMode = useAppStore((s) => s.setAgentMode);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
+  const toggleArtifactPane = useAppStore((s) => s.toggleArtifactPane);
+  const openConversationFind = useAppStore((s) => s.openConversationFind);
+  const compactContext = useAppStore((s) => s.compactContext);
+  const zenMode = useAppStore((s) => s.zenMode);
+  const toggleZenMode = useAppStore((s) => s.toggleZenMode);
   const setSidebarFilter = useAppStore((s) => s.setSidebarFilter);
   const unarchiveConversation = useAppStore((s) => s.unarchiveConversation);
   const showToast = useAppStore((s) => s.showToast);
@@ -107,17 +136,32 @@ export function CommandPalette() {
       },
     }));
 
+    const hasActiveTurns = Boolean(activeConvId && (turnsByConv[activeConvId]?.length ?? 0) > 0);
     const actionEntries: CommandEntry[] = [
       {
         id: 'act:new',
         group: '快捷操作',
         label: '新建空白对话',
-        meta: '新对话',
+        meta: formatModShortcut('N'),
         onSelect: () => {
           startNewConversation();
           setOpen(false);
         },
       },
+      ...(hasActiveTurns
+        ? [
+            {
+              id: 'act:find',
+              group: '快捷操作' as const,
+              label: '在当前对话中查找',
+              meta: formatModShortcut('F'),
+              onSelect: () => {
+                setOpen(false);
+                openConversationFind();
+              },
+            },
+          ]
+        : []),
       ...(archivedConvEntries.length > 0
         ? [
             {
@@ -162,6 +206,77 @@ export function CommandPalette() {
             },
           ]
         : []),
+      ...(activeConvId && !runningId
+        ? [
+            {
+              id: 'act:compact',
+              group: '快捷操作' as const,
+              label: '压缩当前对话上下文',
+              meta: '/compact',
+              onSelect: () => {
+                setOpen(false);
+                showToast('正在压缩较早上下文…');
+                void compactContext().then((res) => {
+                  if (res.status === 'ok') {
+                    showToast('已压缩较早上下文为高密度摘要');
+                  } else {
+                    showToast(res.message ?? '上下文已处于精简状态');
+                  }
+                });
+              },
+            },
+          ]
+        : []),
+      {
+        id: 'act:mode',
+        group: '快捷操作',
+        label: agentMode === 'chat' ? '切换至自主任务模式' : '切换至纯对话模式',
+        meta: agentMode === 'chat' ? '任务' : '对话',
+        onSelect: () => {
+          setAgentMode(agentMode === 'chat' ? 'task' : 'chat');
+          setOpen(false);
+        },
+      },
+      {
+        id: 'act:sidebar',
+        group: '快捷操作',
+        label: sidebarCollapsed ? '展开侧边栏' : '收起侧边栏',
+        meta: formatModShortcut('B'),
+        onSelect: () => {
+          toggleSidebar();
+          setOpen(false);
+        },
+      },
+      {
+        id: 'act:artifact',
+        group: '快捷操作',
+        label: artifactPaneOpen ? '关闭右侧产物分屏' : '打开右侧产物分屏',
+        meta: formatModShortcut('\\'),
+        onSelect: () => {
+          toggleArtifactPane();
+          setOpen(false);
+        },
+      },
+      {
+        id: 'act:zen',
+        group: '快捷操作',
+        label: zenMode ? '退出专注模式' : '进入专注模式',
+        meta: formatModShortcut('.'),
+        onSelect: () => {
+          toggleZenMode();
+          setOpen(false);
+        },
+      },
+      {
+        id: 'act:appearance',
+        group: '快捷操作',
+        label: '外观、主题与排版设置',
+        meta: formatModShortcut(','),
+        onSelect: () => {
+          setOpen(false);
+          openSettings('appearance');
+        },
+      },
       {
         id: 'act:providers',
         group: '快捷操作',
@@ -239,16 +354,26 @@ export function CommandPalette() {
     query,
     conversations,
     activeConvId,
+    turnsByConv,
+    runningId,
     projects,
+    agentMode,
+    artifactPaneOpen,
     selectConversation,
     selectProject,
     startNewConversation,
     generateConversationTitle,
     openSettings,
     setTheme,
+    setAgentMode,
     setOpen,
     sidebarCollapsed,
     toggleSidebar,
+    toggleArtifactPane,
+    openConversationFind,
+    compactContext,
+    zenMode,
+    toggleZenMode,
     setSidebarFilter,
     unarchiveConversation,
     showToast,
@@ -320,6 +445,8 @@ export function CommandPalette() {
             placeholder="搜索会话、项目工作区、主题或设置…"
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
+              const isIme = e.nativeEvent.isComposing || e.keyCode === 229;
+              if (isIme) return;
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 moveSelectionByKeyboard((i) => i + 1);
@@ -351,44 +478,68 @@ export function CommandPalette() {
             </div>
           ) : (
             entries.map((entry, idx) => (
-              <button
-                key={entry.id}
-                ref={(el) => {
-                  itemRefs.current[idx] = el;
-                }}
-                type="button"
-                className={`cmd-item${idx === selectedIdx ? ' selected' : ''}`}
-                onMouseMove={(e) => {
-                  const prev = lastPointerPosRef.current;
-                  if (prev && prev.x === e.clientX && prev.y === e.clientY) return;
-                  lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
-                  if (isKeyboardNav) setIsKeyboardNav(false);
-                  if (selectedIdx !== idx) {
-                    pendingKeyboardScrollRef.current = false;
-                    setSelectedIdx(idx);
-                  }
-                }}
-                onClick={entry.onSelect}
-              >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
-                  {entry.group === '会话' && <MessageSquare size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
-                  {(entry.group === '已归档会话' || entry.id === 'act:archived') && <Archive size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
-                  {entry.group === '项目工作区' && <Folder size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
-                  {entry.id === 'act:new' && <Plus size={14} strokeWidth={1.6} style={{ color: 'var(--text-muted)' }} />}
-                  {entry.id === 'act:unarchive-current' && <ArchiveRestore size={14} strokeWidth={1.6} style={{ color: 'var(--accent)' }} />}
-                  {entry.id === 'act:generate-title' && <Sparkles size={14} strokeWidth={1.6} style={{ color: 'var(--accent)' }} />}
-                  {entry.id === 'act:providers' && <Settings size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
-                  {entry.id.startsWith('theme:') && <Palette size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />}
-                  <span className="truncate">{entry.label}</span>
-                </span>
-                {entry.meta && (
-                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}>
-                    {entry.meta}
-                  </span>
+              <Fragment key={entry.id}>
+                {(idx === 0 || entries[idx - 1]!.group !== entry.group) && (
+                  <div className="cmd-group-label">{entry.group}</div>
                 )}
-              </button>
+                <button
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  className={`cmd-item${idx === selectedIdx ? ' selected' : ''}`}
+                  onMouseMove={(e) => {
+                    const prev = lastPointerPosRef.current;
+                    if (prev && prev.x === e.clientX && prev.y === e.clientY) return;
+                    lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
+                    if (isKeyboardNav) setIsKeyboardNav(false);
+                    if (selectedIdx !== idx) {
+                      pendingKeyboardScrollRef.current = false;
+                      setSelectedIdx(idx);
+                    }
+                  }}
+                  onClick={entry.onSelect}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                    {entry.group === '会话' && <MessageSquare size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {(entry.group === '已归档会话' || entry.id === 'act:archived') && <Archive size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.group === '项目工作区' && <Folder size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:new' && <Plus size={14} strokeWidth={1.6} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:find' && <Search size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:compact' && <Minimize2 size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:mode' && <Sparkles size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:sidebar' && <PanelLeft size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:artifact' && <PanelRight size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:unarchive-current' && <ArchiveRestore size={14} strokeWidth={1.6} style={{ color: 'var(--accent)', flexShrink: 0 }} />}
+                    {entry.id === 'act:generate-title' && <Sparkles size={14} strokeWidth={1.6} style={{ color: 'var(--accent)', flexShrink: 0 }} />}
+                    {entry.id === 'act:zen' && (zenMode
+                      ? <Minimize2 size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                      : <Maximize2 size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />)}
+                    {(entry.id === 'act:appearance' || entry.id === 'act:providers') && <Settings size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:search' && <Globe size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:prompts' && <ScrollText size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:skills' && <BookOpen size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id === 'act:mcp' && <Plug size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    {entry.id.startsWith('theme:') && <Palette size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
+                    <span className="truncate">{entry.label}</span>
+                  </span>
+                  {entry.meta && (
+                    <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+                      {entry.meta}
+                    </span>
+                  )}
+                </button>
+              </Fragment>
             ))
           )}
+        </div>
+
+        <div className="cmd-footer" aria-hidden="true">
+          <span>↑↓ 选择</span>
+          <span aria-hidden="true">·</span>
+          <span>Enter 执行</span>
+          <span aria-hidden="true">·</span>
+          <span>Esc 关闭</span>
         </div>
       </div>
     </div>
