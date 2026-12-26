@@ -85,7 +85,7 @@ export function GlisseSegmented<T extends string>({
     };
 
     const stepSpring = (now: number) => {
-      const dt = Math.min((now - lastTime) / 1000, 0.032);
+      const dt = Math.max(0, Math.min((now - lastTime) / 1000, 0.032));
       lastTime = now;
       const stiffness = isPressed ? 390 : 440;
       const damping = isPressed ? 27 : 32;

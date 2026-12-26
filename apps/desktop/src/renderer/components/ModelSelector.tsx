@@ -392,12 +392,13 @@ export function ModelSelector() {
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
+      lastTime = 0;
       target = el.scrollLeft;
       current = el.scrollLeft;
     };
 
     const step = (now: number) => {
-      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      const dt = lastTime === 0 ? 1 / 60 : Math.max(0, Math.min((now - lastTime) / 1000, 0.05));
       lastTime = now;
       const alpha = 1 - Math.exp(-14 * dt);
       current += (target - current) * alpha;
@@ -407,6 +408,7 @@ export function ModelSelector() {
       if (Math.abs(target - current) < 0.45) {
         el.scrollLeft = target;
         updateEdges();
+        lastTime = 0;
         rafId = 0;
         return;
       }
@@ -428,9 +430,13 @@ export function ModelSelector() {
 
       if (!rafId) {
         current = el.scrollLeft;
-        target = el.scrollLeft;
-        lastTime = performance.now();
+        target = current;
+        el.scrollLeft = current;
+        lastTime = 0;
         rafId = requestAnimationFrame(step);
+      }
+      if ((delta > 0 && target < current) || (delta < 0 && target > current)) {
+        target = current;
       }
       target = Math.max(0, Math.min(maxScroll, target + delta * 0.95));
     };

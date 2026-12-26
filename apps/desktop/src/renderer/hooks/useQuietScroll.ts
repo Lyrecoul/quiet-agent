@@ -133,6 +133,7 @@ export function useSmoothWheelScroll(
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
+      lastTime = 0;
       target = el.scrollTop;
       current = el.scrollTop;
       lastApplied = el.scrollTop;
@@ -145,7 +146,9 @@ export function useSmoothWheelScroll(
         cancel();
         return;
       }
-      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      target = Math.max(0, Math.min(maxScroll, target));
+      const dt = lastTime === 0 ? 1 / 60 : Math.max(0, Math.min((now - lastTime) / 1000, 0.05));
       lastTime = now;
       const alpha = 1 - Math.exp(-13 * dt);
       current += (target - current) * alpha;
@@ -155,6 +158,7 @@ export function useSmoothWheelScroll(
       if (Math.abs(target - current) < 0.45) {
         el.scrollTop = target;
         lastApplied = el.scrollTop;
+        lastTime = 0;
         rafId = 0;
         return;
       }
@@ -184,14 +188,19 @@ export function useSmoothWheelScroll(
       else if (e.deltaMode === 2) delta *= el.clientHeight * 0.85;
 
       if (!rafId) {
+        const startTop = el.scrollTop;
+        el.scrollTop = startTop;
         current = el.scrollTop;
-        target = el.scrollTop;
-        lastApplied = el.scrollTop;
+        target = current;
+        lastApplied = current;
+        lastTime = 0;
+      }
+      if ((delta > 0 && target < current) || (delta < 0 && target > current)) {
+        target = current;
       }
       target = Math.max(0, Math.min(maxScroll, target + delta * 0.92));
 
       if (!rafId) {
-        lastTime = performance.now();
         rafId = requestAnimationFrame(step);
       }
     };
