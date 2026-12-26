@@ -50,6 +50,7 @@ import { GlisseSegmented } from './GlisseSegmented';
 import { ComposerIsland } from './ComposerIsland';
 import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
+import { AnimatedTracePill } from './AnimatedTracePill';
 import { ApprovalStack } from './ApprovalCard';
 import { QuestionStack } from './QuestionCard';
 import { InteractiveChartCard } from './InteractiveChartCard';
@@ -713,11 +714,18 @@ const TraceGroupView = memo(function TraceGroupView({
         <span className={`trace-toggle-heading truncate${block.running ? ' shimmer' : ''}`}>
           {headingText}
         </span>
-        {showLiveSubhint && (
-          <span className="trace-live-subhint truncate">{liveDirectionHint}</span>
+        {showLiveSubhint && liveDirectionHint && (
+          <AnimatedTracePill
+            text={liveDirectionHint}
+            className="trace-live-subhint"
+            maxInnerWidth={224}
+          />
         )}
         {block.running && (
-          <span className="trace-step-count mono">{realStepCount} 步</span>
+          <AnimatedTracePill
+            text={`${realStepCount} 步`}
+            className="trace-step-count mono"
+          />
         )}
         {completedMeta && (
           <span className="trace-toggle-meta">· {completedMeta}</span>
@@ -2897,11 +2905,18 @@ const TurnRow = memo(function TurnRow({
                 <span className={`trace-toggle-heading truncate${turn.traceRunning ? ' shimmer' : ''}`}>
                   {traceHeadingText}
                 </span>
-                {showLiveSubhint && (
-                  <span className="trace-live-subhint truncate">{liveDirectionHint}</span>
+                {showLiveSubhint && liveDirectionHint && (
+                  <AnimatedTracePill
+                    text={liveDirectionHint}
+                    className="trace-live-subhint"
+                    maxInnerWidth={224}
+                  />
                 )}
                 {turn.traceRunning && legacyRealStepCount > 0 && (
-                  <span className="trace-step-count mono">{legacyRealStepCount} 步</span>
+                  <AnimatedTracePill
+                    text={`${legacyRealStepCount} 步`}
+                    className="trace-step-count mono"
+                  />
                 )}
                 {legacyCompletedMeta && (
                   <span className="trace-toggle-meta">· {legacyCompletedMeta}</span>
