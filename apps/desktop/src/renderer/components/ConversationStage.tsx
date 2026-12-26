@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type MutableRefObject,
@@ -37,12 +38,13 @@ import {
   Square,
   Terminal,
 } from 'lucide-react';
-import type {
-  AgentMode,
-  ApprovalResolution,
-  ArtifactDoc,
-  AttachmentItem,
-  UserQuestionResolution,
+import {
+  panguSpacing,
+  type AgentMode,
+  type ApprovalResolution,
+  type ArtifactDoc,
+  type AttachmentItem,
+  type UserQuestionResolution,
 } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
@@ -362,7 +364,17 @@ const TraceStepRow = memo(function TraceStepRow({
     return () => clearTimeout(timer);
   }, [isExpanded, renderBody]);
 
+  const autoPanguSpacing = useAppStore((s) => s.settings.autoPanguSpacing ?? true);
   const desc = describeTraceStep(step);
+  const reasoningDetail = useMemo(
+    () =>
+      desc.isReasoning && step.detail
+        ? autoPanguSpacing
+          ? panguSpacing(step.detail)
+          : step.detail
+        : step.detail,
+    [desc.isReasoning, step.detail, autoPanguSpacing]
+  );
   const StepIcon = desc.icon;
   const hasDetails = Boolean(
     step.detail ||
@@ -453,8 +465,8 @@ const TraceStepRow = memo(function TraceStepRow({
             {renderBody && (
               <div className="trace-step-body-pad">
                 {desc.isReasoning ? (
-                  <div className="trace-reasoning-card">
-                    {step.detail ? step.detail : <span className="shimmer">正在思考…</span>}
+                  <div className="trace-reasoning-card" data-pangu-ignore="">
+                    {reasoningDetail ? reasoningDetail : <span className="shimmer">正在思考…</span>}
                   </div>
                 ) : (
                   <div className="trace-tool-card">

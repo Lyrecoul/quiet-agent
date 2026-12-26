@@ -52,6 +52,7 @@ const IGNORED_CLASSES = [
   'trace-target-pill',
   'trace-target-cmd',
   'trace-tool-output',
+  'trace-reasoning-card',
   'trace-full-cmd',
   'approval-code-preview',
   'approval-diff-box',
@@ -98,6 +99,7 @@ const INLINE_PHRASING_TAGS = new Set([
 ]);
 
 const FRAME_BUDGET_MS = 4;
+const MICROTASK_TEXT_BUDGET_MS = 2;
 const BUDGET_CHECK_STRIDE = 64;
 
 const nodeState = new WeakMap<Text, TextNodeState>();
@@ -280,31 +282,33 @@ export function installPanguDomAutoSpacing(root: Element = document.body): () =>
     rafId = requestAnimationFrame(flush);
   };
 
+  const flushDirtyTextNodes = (budgetMs: number): boolean => {
+    if (dirtyTextNodes.size === 0) return false;
+    const startTime = performance.now();
+    let processed = 0;
+    for (const textNode of dirtyTextNodes) {
+      dirtyTextNodes.delete(textNode);
+      if (!textNode.isConnected) continue;
+      if (!isInsideIgnoredAncestor(textNode, root)) {
+        formatTextNode(textNode);
+      }
+      processed++;
+      if ((processed & (BUDGET_CHECK_STRIDE - 1)) === 0) {
+        if (performance.now() - startTime >= budgetMs) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const flush = () => {
     rafId = 0;
     if (disposed) return;
 
     const startTime = performance.now();
     let processed = 0;
-    let yielded = false;
-
-    // 1. Prioritize direct text-node mutations (streaming deltas, live labels)
-    if (dirtyTextNodes.size > 0) {
-      for (const textNode of dirtyTextNodes) {
-        dirtyTextNodes.delete(textNode);
-        if (!textNode.isConnected) continue;
-        if (!isInsideIgnoredAncestor(textNode, root)) {
-          formatTextNode(textNode);
-        }
-        processed++;
-        if ((processed & (BUDGET_CHECK_STRIDE - 1)) === 0) {
-          if (performance.now() - startTime >= FRAME_BUDGET_MS) {
-            yielded = true;
-            break;
-          }
-        }
-      }
-    }
+    let yielded = flushDirtyTextNodes(FRAME_BUDGET_MS);
 
     // 2. Process mounted subtrees with frame time-slicing
     if (!yielded) {
@@ -350,7 +354,7 @@ export function installPanguDomAutoSpacing(root: Element = document.body): () =>
 
   const observer = new MutationObserver((records) => {
     if (disposed) return;
-    let hasWork = false;
+    let hasDirtyText = false;
 
     for (let i = 0; i < records.length; i++) {
       const rec = records[i]!;
@@ -369,7 +373,7 @@ export function installPanguDomAutoSpacing(root: Element = document.body): () =>
           if (parent && INLINE_PHRASING_TAGS.has(parent.tagName)) {
             enqueueInlineNeighbors(parent);
           }
-          hasWork = true;
+          hasDirtyText = true;
         }
       } else if (rec.type === 'childList') {
         const added = rec.addedNodes;
@@ -377,23 +381,27 @@ export function installPanguDomAutoSpacing(root: Element = document.body): () =>
           const addedNode = added[j]!;
           if (addedNode.nodeType === Node.TEXT_NODE) {
             dirtyTextNodes.add(addedNode as Text);
-            hasWork = true;
+            hasDirtyText = true;
           } else if (addedNode.nodeType === Node.ELEMENT_NODE) {
             const el = addedNode as Element;
             if (!isIgnoredElement(el)) {
               dirtyElements.add(el);
-              hasWork = true;
             }
             if (INLINE_PHRASING_TAGS.has(el.tagName)) {
               enqueueInlineNeighbors(el);
-              hasWork = true;
+              hasDirtyText = true;
             }
           }
         }
       }
     }
 
-    if (hasWork) {
+    if (hasDirtyText) {
+      flushDirtyTextNodes(MICROTASK_TEXT_BUDGET_MS);
+      observer.takeRecords();
+    }
+
+    if (dirtyTextNodes.size > 0 || dirtyElements.size > 0 || activeWalker !== null) {
       scheduleFlush();
     }
   });

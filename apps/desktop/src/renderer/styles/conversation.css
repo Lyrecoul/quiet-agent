@@ -975,7 +975,7 @@ body.sticky-prompt-mode .user-bubble-actions::before {
   padding: 4px 0 6px;
 }
 .trace-reasoning-card {
-  padding: 9px 12px;
+  padding: 9px 4px 9px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: color-mix(in srgb, var(--bg-surface) 60%, var(--bg-canvas));
@@ -986,6 +986,8 @@ body.sticky-prompt-mode .user-bubble-actions::before {
   word-break: break-word;
   max-height: 260px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
   user-select: text;
 }
 .trace-tool-card {
