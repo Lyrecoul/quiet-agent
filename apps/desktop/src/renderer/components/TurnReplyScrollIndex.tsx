@@ -182,6 +182,23 @@ function computeReadableTopOffset(turnEl: HTMLElement): number {
   return Math.ceil(stickyTop + stickyHeight + 16);
 }
 
+function getComposerDockEl(): HTMLElement | null {
+  return document.getElementById('composerIsland') ?? document.getElementById('composerDock');
+}
+
+function computeReadableBottomOffset(scRect: DOMRect): number {
+  const dockEl = getComposerDockEl();
+  if (dockEl && !dockEl.closest('.centered-empty')) {
+    const dockRect = dockEl.getBoundingClientRect();
+    if (dockRect.height > 0 && dockRect.top < scRect.bottom) {
+      // Clear composer island + dock padding + progressive blur haze + .msg-actions
+      // so dragging the left scroll index to the bottom leaves the last line unobstructed
+      return Math.ceil(Math.max(120, scRect.bottom - dockRect.top + 64));
+    }
+  }
+  return 184;
+}
+
 // Recreated on every Vite HMR module evaluation so the imperative scroll-index
 // effect cleanly re-subscribes with fresh closures instead of retaining stale code.
 const EFFECT_EPOCH = {};
@@ -358,6 +375,8 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     let measureRafId = 0;
     let idleTimer = 0;
     let dpr = Math.max(1, window.devicePixelRatio || 1);
+    let ro: ResizeObserver | null = null;
+    let observedDockEl: HTMLElement | null = null;
 
     paletteRef.current = readThemePalette();
 
@@ -489,6 +508,17 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     const measureAndCompute = (wakeOnChange: boolean) => {
       if (disposed) return;
 
+      const dockEl = getComposerDockEl();
+      if (ro && dockEl !== observedDockEl) {
+        if (observedDockEl) {
+          ro.unobserve(observedDockEl);
+        }
+        observedDockEl = dockEl;
+        if (observedDockEl) {
+          ro.observe(observedDockEl);
+        }
+      }
+
       const rootRect = root.getBoundingClientRect();
       const trackH = Math.max(0, rootRect.height);
       const trackW = Math.max(CANVAS_WIDTH, rootRect.width || CANVAS_WIDTH);
@@ -545,7 +575,8 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
 
       const replyHeight = Math.max(0, replyBottom - replyTop);
       const readableTopOffset = computeReadableTopOffset(turnEl);
-      const readableH = Math.max(120, sc.clientHeight - readableTopOffset - 96);
+      const readableBottomOffset = computeReadableBottomOffset(scRect);
+      const readableH = Math.max(120, sc.clientHeight - readableTopOffset - readableBottomOffset);
       const turnId = turnEl.dataset.turnId ?? 'turn';
 
       type RawMarker = {
@@ -664,7 +695,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       const maxContainerScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
       const minScrollTop = clamp(replyTop - readableTopOffset, 0, maxContainerScroll);
       const maxScrollTop = clamp(
-        Math.max(minScrollTop, replyBottom - sc.clientHeight + 120),
+        Math.max(minScrollTop, replyBottom - sc.clientHeight + readableBottomOffset),
         minScrollTop,
         maxContainerScroll
       );
@@ -1153,7 +1184,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     window.addEventListener('pointercancel', onPointerUp);
     window.addEventListener('resize', onResize, { passive: true });
 
-    const ro = new ResizeObserver(() => scheduleMeasure(false));
+    ro = new ResizeObserver(() => scheduleMeasure(false));
     ro.observe(sc);
     ro.observe(root);
 
@@ -1194,7 +1225,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
       window.removeEventListener('resize', onResize);
-      ro.disconnect();
+      ro?.disconnect();
       mo.disconnect();
       themeMo.disconnect();
       bodyClassMo.disconnect();
