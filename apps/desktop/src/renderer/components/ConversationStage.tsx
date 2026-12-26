@@ -1298,6 +1298,7 @@ export function ConversationStage() {
   const userPausedTraceFollowRef = useRef(false);
   const proseAnchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const navHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelProgrammaticScrollRef = useRef<(() => void) | null>(null);
   const copyTimerRefs = useRef<{
     code: ReturnType<typeof setTimeout> | null;
     turn: ReturnType<typeof setTimeout> | null;
@@ -1471,6 +1472,7 @@ export function ConversationStage() {
     activeConvIdRef.current = activeConvId;
 
     if (prevConvId !== activeConvId) {
+      cancelProgrammaticScrollRef.current?.();
       if (proseAnchorTimerRef.current) {
         clearTimeout(proseAnchorTimerRef.current);
         proseAnchorTimerRef.current = null;
@@ -1481,6 +1483,7 @@ export function ConversationStage() {
     const el = stageScrollRef.current;
     if (!el) return;
 
+    cancelProgrammaticScrollRef.current?.();
     isRestoringScrollRef.current = true;
     if (!activeConvId || isLoadingConv || isEmpty) {
       restoredConvIdRef.current = null;
@@ -1578,6 +1581,7 @@ export function ConversationStage() {
 
   useEffect(() => {
     return () => {
+      cancelProgrammaticScrollRef.current?.();
       if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
       if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
       if (copyTimerRefs.current.code) clearTimeout(copyTimerRefs.current.code);
@@ -1794,22 +1798,161 @@ export function ConversationStage() {
     updateScrollDownCue,
   ]);
 
+  const cancelProgrammaticScroll = useCallback(() => {
+    const cancel = cancelProgrammaticScrollRef.current;
+    if (cancel) {
+      cancel();
+      if (cancelProgrammaticScrollRef.current === cancel) {
+        cancelProgrammaticScrollRef.current = null;
+      }
+    }
+  }, []);
+
+  const startProgrammaticScroll = useCallback(
+    (job: { kind: 'bottom' } | { kind: 'turn'; turnId: string }) => {
+      cancelProgrammaticScroll();
+      const el = stageScrollRef.current;
+      if (!el) return;
+
+      let rafId = 0;
+      let lastTime = 0;
+      let prePositioned = false;
+      let settledFrames = 0;
+      const startedAt = performance.now();
+      const prefersReduced =
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+
+      const onUserInteract = () => {
+        cleanup();
+      };
+
+      const cleanup = () => {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        el.removeEventListener('wheel', onUserInteract, true);
+        el.removeEventListener('pointerdown', onUserInteract, true);
+        el.removeEventListener('touchstart', onUserInteract, true);
+        if (cancelProgrammaticScrollRef.current === cleanup) {
+          cancelProgrammaticScrollRef.current = null;
+        }
+      };
+
+      cancelProgrammaticScrollRef.current = cleanup;
+      el.addEventListener('wheel', onUserInteract, { passive: true, capture: true });
+      el.addEventListener('pointerdown', onUserInteract, { passive: true, capture: true });
+      el.addEventListener('touchstart', onUserInteract, { passive: true, capture: true });
+
+      const tick = (now: number) => {
+        const targetEl =
+          job.kind === 'turn'
+            ? el.querySelector<HTMLElement>(`.turn[data-turn-id="${CSS.escape(job.turnId)}"]`)
+            : el.querySelector<HTMLElement>('.turn:last-child');
+        if (!targetEl) {
+          cleanup();
+          return;
+        }
+
+        if (targetEl.classList.contains('turn-deferred') && now - startedAt < 2500) {
+          rafId = requestAnimationFrame(tick);
+          return;
+        }
+
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        let desiredTop = maxScroll;
+        if (job.kind === 'turn') {
+          const topbarH =
+            parseInt(
+              getComputedStyle(document.documentElement).getPropertyValue('--topbar-height'),
+              10
+            ) || 44;
+          const isSticky = document.body.classList.contains('sticky-prompt-mode');
+          const topOffset = isSticky ? topbarH + 4 : topbarH + 28;
+          const scRect = el.getBoundingClientRect();
+          const targetRect = targetEl.getBoundingClientRect();
+          desiredTop = Math.max(
+            0,
+            Math.min(maxScroll, el.scrollTop + (targetRect.top - scRect.top) - topOffset)
+          );
+        }
+
+        if (prefersReduced) {
+          el.scrollTop = desiredTop;
+          if (Math.abs(desiredTop - el.scrollTop) <= 1.5) {
+            settledFrames += 1;
+          } else {
+            settledFrames = 0;
+          }
+          if (settledFrames >= 3 || now - startedAt >= 2500) {
+            cleanup();
+            updateScrollDownCue();
+            return;
+          }
+          rafId = requestAnimationFrame(tick);
+          return;
+        }
+
+        if (!prePositioned) {
+          prePositioned = true;
+          el.scrollTop = el.scrollTop;
+          const dist = desiredTop - el.scrollTop;
+          const jumpThreshold = Math.max(1200, el.clientHeight * 3.5);
+          if (Math.abs(dist) > jumpThreshold) {
+            const lead = Math.sign(dist) * Math.round(el.clientHeight * 1.15);
+            el.scrollTop = Math.max(0, Math.min(maxScroll, desiredTop - lead));
+            lastTime = 0;
+            rafId = requestAnimationFrame(tick);
+            return;
+          }
+        }
+
+        const dt =
+          lastTime === 0 ? 1 / 60 : Math.max(0, Math.min((now - lastTime) / 1000, 0.05));
+        lastTime = now;
+        const remaining = desiredTop - el.scrollTop;
+
+        if (Math.abs(remaining) <= 1.5) {
+          el.scrollTop = desiredTop;
+          settledFrames += 1;
+          if (settledFrames >= 4 || now - startedAt >= 2500) {
+            cleanup();
+            updateScrollDownCue();
+            return;
+          }
+        } else if (now - startedAt >= 2500) {
+          el.scrollTop = desiredTop;
+          cleanup();
+          updateScrollDownCue();
+          return;
+        } else {
+          settledFrames = 0;
+          const alpha = 1 - Math.exp(-12 * dt);
+          const rawStep = remaining * alpha;
+          const step =
+            Math.abs(rawStep) < 1
+              ? Math.sign(remaining) * Math.min(Math.abs(remaining), 1)
+              : rawStep;
+          el.scrollTop = Math.max(0, Math.min(maxScroll, el.scrollTop + step));
+        }
+
+        rafId = requestAnimationFrame(tick);
+      };
+
+      rafId = requestAnimationFrame(tick);
+    },
+    [cancelProgrammaticScroll, updateScrollDownCue]
+  );
+
   const scrollToLatest = useCallback(() => {
     const el = stageScrollRef.current;
     if (!el) return;
     userPausedTraceFollowRef.current = false;
-    const didHydrate =
-      turns.length > 0
-        ? (streamActionsRef.current?.hydrateAroundIndex(turns.length - 1, 5, 0) ?? false)
-        : false;
-    if (didHydrate) {
-      requestAnimationFrame(() => {
-        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-      });
-    } else {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    if (turns.length > 0) {
+      streamActionsRef.current?.hydrateAroundIndex(turns.length - 1, 5, 0);
     }
-  }, [turns.length]);
+    startProgrammaticScroll({ kind: 'bottom' });
+  }, [startProgrammaticScroll, turns.length]);
 
   const handleJumpToTurn = useCallback(
     (turnId: string) => {
@@ -1817,28 +1960,18 @@ export function ConversationStage() {
       if (!el) return;
       userPausedTraceFollowRef.current = true;
       const targetIdx = turns.findIndex((t) => t.id === turnId);
-      const didHydrate =
-        targetIdx >= 0
-          ? (streamActionsRef.current?.hydrateAroundIndex(targetIdx, 2, 4) ?? false)
-          : false;
-      const performJump = () => {
-        const targetEl = el.querySelector<HTMLElement>(`.turn[data-turn-id="${CSS.escape(turnId)}"]`);
-        if (!targetEl) return;
-        scrollElementToTop(targetEl, 'smooth');
-        if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
-        setNavHighlightTurnId(turnId);
-        navHighlightTimerRef.current = setTimeout(() => {
-          navHighlightTimerRef.current = null;
-          setNavHighlightTurnId((cur) => (cur === turnId ? null : cur));
-        }, 900);
-      };
-      if (didHydrate) {
-        requestAnimationFrame(performJump);
-      } else {
-        performJump();
+      if (targetIdx >= 0) {
+        streamActionsRef.current?.hydrateAroundIndex(targetIdx, 3, 4);
       }
+      startProgrammaticScroll({ kind: 'turn', turnId });
+      if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
+      setNavHighlightTurnId(turnId);
+      navHighlightTimerRef.current = setTimeout(() => {
+        navHighlightTimerRef.current = null;
+        setNavHighlightTurnId((cur) => (cur === turnId ? null : cur));
+      }, 900);
     },
-    [scrollElementToTop, turns]
+    [startProgrammaticScroll, turns]
   );
 
   const copyText = useCallback(async (

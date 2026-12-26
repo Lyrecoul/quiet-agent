@@ -685,8 +685,9 @@ body.sticky-prompt-mode .user-bubble-expand-btn {
 }
 body.sticky-prompt-mode .user-bubble-actions {
   position: absolute;
-  top: 6px;
-  right: 8px;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 2;
   margin-top: 0;
   height: auto;
   padding: 2px;
@@ -694,6 +695,14 @@ body.sticky-prompt-mode .user-bubble-actions {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-sm);
+}
+body.sticky-prompt-mode .user-bubble-actions::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -8px;
+  height: 8px;
 }
 
 /* Whisper-Quiet Floating Scroll-to-Bottom Button (appears only when content lies below fold) */

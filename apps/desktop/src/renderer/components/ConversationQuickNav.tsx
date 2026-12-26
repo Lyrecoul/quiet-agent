@@ -297,7 +297,7 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
     // Lock viewport active-turn tracking while smooth-scrolling across intermediate turns
     jumpLockRef.current = {
       targetId: turnId,
-      expiresAt: performance.now() + 950,
+      expiresAt: performance.now() + 1400,
     };
     setActiveTurnId(turnId);
     onSelectTurn(turnId);
