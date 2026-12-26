@@ -12,6 +12,7 @@ import type {
   McpServerSnapshot,
   ModelDefinition,
   ModelsDevProviderPreset,
+  OpenLocalFileInput,
   ParseDocumentInput,
   ProviderConfig,
   ProviderId,
@@ -127,6 +128,8 @@ const bridge: QuietAgentBridge = {
     ipcRenderer.invoke('workspace:listFiles', projectId, query),
   readLocalFilePreview: (input: { projectId?: string; filePath: string }) =>
     ipcRenderer.invoke('workspace:readFileForPreview', input),
+  openLocalFile: (input: OpenLocalFileInput) =>
+    ipcRenderer.invoke('workspace:openLocalFile', input),
 
   listConversations: (projectId?: string) => ipcRenderer.invoke('conversations:list', projectId),
   createConversation: (input: {

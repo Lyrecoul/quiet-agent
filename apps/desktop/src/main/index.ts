@@ -70,6 +70,8 @@ import {
   type ProviderConfig,
   type ProviderId,
   type RunEvent,
+  type OpenLocalFileInput,
+  type OpenLocalFileResult,
   type ReadLocalFilePreviewInput,
   type ReadLocalFilePreviewResult,
   type SandboxCapabilities,
@@ -1501,50 +1503,100 @@ function registerIpcHandlers(): void {
     if (!root) return [];
     return listWorkspaceFilesAsync(root, query ?? '', 40);
   });
+  const SYSTEM_OPEN_REVEAL_ONLY_EXTS = new Set([
+    'exe',
+    'msi',
+    'bat',
+    'cmd',
+    'com',
+    'scr',
+    'vbs',
+    'vbe',
+    'jse',
+    'wsf',
+    'wsh',
+    'ps1',
+    'psm1',
+    'app',
+    'command',
+    'dmg',
+    'pkg',
+    'appimage',
+    'desktop',
+    'run',
+    'dll',
+    'so',
+    'dylib',
+  ]);
+
+  const resolveLocalFileTarget = (input: {
+    projectId?: string;
+    filePath: string;
+  }):
+    | { ok: true; targetPath: string; displayPath: string }
+    | { ok: false; error: string } => {
+    const rawInput = (input?.filePath ?? '').replace(/\s*·\s*L\d+(?:-L\d+)?$/i, '').trim();
+    if (!rawInput) {
+      return { ok: false, error: '文件路径为空' };
+    }
+
+    const expanded =
+      rawInput.startsWith('~/') || rawInput === '~'
+        ? join(homedir(), rawInput.slice(2))
+        : rawInput;
+
+    const projectRoot = input?.projectId ? storage.getProjectRootById(input.projectId) : undefined;
+    let targetPath = expanded;
+    if (!isAbsolute(expanded)) {
+      if (!projectRoot) {
+        return { ok: false, error: '当前项目未绑定本地目录，无法解析相对路径' };
+      }
+      targetPath = resolve(projectRoot, expanded);
+    } else {
+      targetPath = resolve(expanded);
+    }
+
+    const lowerNorm = targetPath.replace(/\\/g, '/').toLowerCase();
+    if (
+      lowerNorm.includes('/.ssh/') ||
+      lowerNorm.endsWith('/etc/shadow') ||
+      lowerNorm.endsWith('/etc/gshadow') ||
+      lowerNorm.endsWith('/secrets.enc.json')
+    ) {
+      return { ok: false, error: '出于安全策略限制，禁止访问敏感凭据文件' };
+    }
+
+    const displayPath =
+      projectRoot && !relative(projectRoot, targetPath).startsWith('..')
+        ? relative(projectRoot, targetPath).replace(/\\/g, '/')
+        : targetPath;
+
+    return { ok: true, targetPath, displayPath };
+  };
+
   ipcMain.handle(
     'workspace:readFileForPreview',
     async (_e, input: ReadLocalFilePreviewInput): Promise<ReadLocalFilePreviewResult> => {
       const rawInput = (input?.filePath ?? '').trim();
-      if (!rawInput) {
-        return { ok: false, error: '文件路径为空，无法预览' };
+      const resolvedTarget = resolveLocalFileTarget(input);
+      if (!resolvedTarget.ok) {
+        return { ok: false, error: resolvedTarget.error };
       }
-
-      const expanded = rawInput.startsWith('~/') || rawInput === '~'
-        ? join(homedir(), rawInput.slice(2))
-        : rawInput;
-
-      const projectRoot = input?.projectId ? storage.getProjectRootById(input.projectId) : undefined;
-      let targetPath = expanded;
-      if (!isAbsolute(expanded)) {
-        if (!projectRoot) {
-          return { ok: false, error: '当前项目未绑定本地目录，无法解析相对路径' };
-        }
-        targetPath = resolve(projectRoot, expanded);
-      } else {
-        targetPath = resolve(expanded);
-      }
-
-      const lowerNorm = targetPath.replace(/\\/g, '/').toLowerCase();
-      if (
-        lowerNorm.includes('/.ssh/') ||
-        lowerNorm.endsWith('/etc/shadow') ||
-        lowerNorm.endsWith('/etc/gshadow') ||
-        lowerNorm.endsWith('/secrets.enc.json')
-      ) {
-        return { ok: false, error: '出于安全策略限制，禁止预览敏感凭据文件' };
-      }
+      const { targetPath, displayPath } = resolvedTarget;
 
       try {
         const st = await stat(targetPath);
         if (!st.isFile()) {
-          return { ok: false, error: '目标路径是目录或非常规文件，暂不支持预览' };
+          return {
+            ok: false,
+            unsupportedPreview: true,
+            resolvedPath: targetPath,
+            displayPath,
+            error: '目标路径是目录或非常规文件，暂不支持预览',
+          };
         }
 
         const ext = targetPath.split('.').pop()?.toLowerCase() ?? '';
-        const displayPath =
-          projectRoot && !relative(projectRoot, targetPath).startsWith('..')
-            ? relative(projectRoot, targetPath).replace(/\\/g, '/')
-            : targetPath;
 
         const IMAGE_MIME_MAP: Record<string, string> = {
           png: 'image/png',
@@ -1560,7 +1612,13 @@ function registerIpcHandlers(): void {
         if (imageMime) {
           const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
           if (st.size > MAX_IMAGE_BYTES) {
-            return { ok: false, error: `图片体积超过 10 MB（当前 ${Math.round(st.size / 1024 / 1024)} MB），暂不支持在侧边栏直接预览` };
+            return {
+              ok: false,
+              unsupportedPreview: true,
+              resolvedPath: targetPath,
+              displayPath,
+              error: `图片体积超过 10 MB（当前 ${Math.round(st.size / 1024 / 1024)} MB），暂不支持在侧边栏直接预览`,
+            };
           }
           const fh = await openFile(targetPath, 'r');
           let imgBuf: Buffer;
@@ -1598,7 +1656,13 @@ function registerIpcHandlers(): void {
         const probeLen = Math.min(buf.length, 4096);
         for (let i = 0; i < probeLen; i++) {
           if (buf[i] === 0) {
-            return { ok: false, error: '该文件为二进制格式，暂不支持在侧边栏直接文本预览' };
+            return {
+              ok: false,
+              unsupportedPreview: true,
+              resolvedPath: targetPath,
+              displayPath,
+              error: '该文件为二进制格式，暂不支持在侧边栏直接文本预览',
+            };
           }
         }
 
@@ -1681,6 +1745,40 @@ function registerIpcHandlers(): void {
         return {
           ok: false,
           error: `读取本地文件失败：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'workspace:openLocalFile',
+    async (_e, input: OpenLocalFileInput): Promise<OpenLocalFileResult> => {
+      const resolvedTarget = resolveLocalFileTarget(input);
+      if (!resolvedTarget.ok) {
+        return { ok: false, error: resolvedTarget.error };
+      }
+      const { targetPath } = resolvedTarget;
+
+      try {
+        const st = await stat(targetPath);
+        const ext = targetPath.split('.').pop()?.toLowerCase() ?? '';
+        if (input.revealInFolder || (st.isFile() && SYSTEM_OPEN_REVEAL_ONLY_EXTS.has(ext))) {
+          shell.showItemInFolder(targetPath);
+          return { ok: true, action: 'revealed', resolvedPath: targetPath };
+        }
+        const err = await shell.openPath(targetPath);
+        if (err) {
+          return { ok: false, error: `系统打开失败：${err}` };
+        }
+        return { ok: true, action: 'opened', resolvedPath: targetPath };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT') {
+          return { ok: false, error: '文件不存在或已被移动' };
+        }
+        return {
+          ok: false,
+          error: `系统打开失败：${err instanceof Error ? err.message : String(err)}`,
         };
       }
     }

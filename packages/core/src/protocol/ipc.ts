@@ -174,6 +174,22 @@ export interface ReadLocalFilePreviewResult {
   language?: string;
   content?: string;
   truncated?: boolean;
+  /** True when the target exists locally but cannot be previewed in the right-hand artifact pane. */
+  unsupportedPreview?: boolean;
+  error?: string;
+}
+
+export interface OpenLocalFileInput {
+  projectId?: string;
+  filePath: string;
+  /** When true, reveal the file in the OS file manager instead of launching its default app. */
+  revealInFolder?: boolean;
+}
+
+export interface OpenLocalFileResult {
+  ok: boolean;
+  action?: 'opened' | 'revealed';
+  resolvedPath?: string;
   error?: string;
 }
 
@@ -265,6 +281,7 @@ export interface QuietAgentBridge {
   pickLocalDirectory(): Promise<string | null>;
   listWorkspaceFiles(projectId: string, query?: string): Promise<string[]>;
   readLocalFilePreview?(input: ReadLocalFilePreviewInput): Promise<ReadLocalFilePreviewResult>;
+  openLocalFile?(input: OpenLocalFileInput): Promise<OpenLocalFileResult>;
   listConversations(projectId?: string): Promise<Conversation[]>;
   createConversation(input: {
     projectId: string;

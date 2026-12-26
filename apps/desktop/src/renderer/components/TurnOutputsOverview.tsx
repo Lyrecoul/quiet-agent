@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Columns2,
+  ExternalLink,
   FileDiff,
   FilePenLine,
   FilePlus2,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { ArtifactDoc } from '@quiet-agent/core';
 import type { InteractiveSurfaceState, TurnFileChangeItem } from '../data/seedData';
+import { useAppStore } from '../store/useAppStore';
 
 interface TurnOutputsOverviewProps {
   fileChanges?: TurnFileChangeItem[];
@@ -61,6 +63,10 @@ export const TurnOutputsOverview = memo(function TurnOutputsOverview({
   artifacts,
   onOpenArtifact,
 }: TurnOutputsOverviewProps) {
+  const openLocalFilePreview = useAppStore((s) => s.openLocalFilePreview);
+  const openLocalFileWithSystem = useAppStore((s) => s.openLocalFileWithSystem);
+  const canOpenWithSystem = Boolean(window.quietAgent?.openLocalFile);
+
   const totalItems = fileChanges.length + interactiveSurfaces.length;
   const [collapsed, setCollapsed] = useState(() => totalItems > 5);
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
@@ -133,6 +139,16 @@ export const TurnOutputsOverview = memo(function TurnOutputsOverview({
                         {dir && <span className="output-file-dir truncate">{dir}</span>}
                         <span className="output-file-base truncate">{base}</span>
                       </button>
+                    ) : window.quietAgent?.readLocalFilePreview || canOpenWithSystem ? (
+                      <button
+                        type="button"
+                        className="output-file-link mono"
+                        title={`点击预览或使用系统方式打开 ${fc.path}`}
+                        onClick={() => void openLocalFilePreview(fc.path)}
+                      >
+                        {dir && <span className="output-file-dir truncate">{dir}</span>}
+                        <span className="output-file-base truncate">{base}</span>
+                      </button>
                     ) : (
                       <span className="output-file-link static mono" title={fc.path}>
                         {dir && <span className="output-file-dir truncate">{dir}</span>}
@@ -180,6 +196,17 @@ export const TurnOutputsOverview = memo(function TurnOutputsOverview({
                           onClick={() => onOpenArtifact(fc.artifactId!, { viewMode: 'diff' })}
                         >
                           <Columns2 size={11.5} strokeWidth={1.7} />
+                        </button>
+                      )}
+                      {canOpenWithSystem && (
+                        <button
+                          type="button"
+                          className="output-split-btn"
+                          title="使用系统默认方式打开"
+                          aria-label={`使用系统默认方式打开 ${base}`}
+                          onClick={() => void openLocalFileWithSystem(fc.path)}
+                        >
+                          <ExternalLink size={11.5} strokeWidth={1.7} />
                         </button>
                       )}
                     </div>

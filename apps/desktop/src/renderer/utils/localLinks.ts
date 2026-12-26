@@ -91,7 +91,9 @@ export function parseLocalFileHref(rawHref: string): ParsedLocalFileLink | null 
     decoded.startsWith('~/') ||
     WINDOWS_DRIVE_RE.test(decoded) ||
     /^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_. -]+)+(?:\.[a-zA-Z0-9]{1,12})?$/.test(decoded) ||
-    /^[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,12}$/.test(decoded);
+    /^[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,12}$/.test(decoded) ||
+    (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded) &&
+      /^[^\s<>:"|?*]+\.[a-zA-Z0-9]{1,12}$/.test(decoded));
 
   if (!looksLocal) {
     return null;

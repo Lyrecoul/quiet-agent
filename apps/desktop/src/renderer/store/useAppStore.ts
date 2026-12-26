@@ -777,6 +777,7 @@ interface AppState {
 
   openArtifact: (artifactId: string, options?: { viewMode?: 'preview' | 'source' | 'diff' }) => void;
   openLocalFilePreview: (href: string, label?: string) => Promise<void>;
+  openLocalFileWithSystem: (filePath: string, options?: { revealInFolder?: boolean }) => Promise<boolean>;
   setArtifactViewMode: (artifactId: string, mode: 'preview' | 'source' | 'diff') => void;
   closeArtifact: (artifactId: string) => void;
   toggleArtifactPane: (force?: boolean) => void;
@@ -3216,6 +3217,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().openArtifact(existingArtifact.id);
         return;
       }
+      if (res.unsupportedPreview && window.quietAgent?.openLocalFile) {
+        await get().openLocalFileWithSystem(res.resolvedPath ?? parsed.filePath);
+        return;
+      }
       get().showToast(res.error ?? '无法在侧边栏预览该本地文件');
       return;
     }
@@ -3225,6 +3230,31 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
     get().showToast('当前预览模式不支持读取本地文件系统');
+  },
+
+  openLocalFileWithSystem: async (filePath, options) => {
+    const cleanPath = filePath.replace(/\s*·\s*L\d+(?:-L\d+)?$/i, '').trim();
+    if (!cleanPath) return false;
+    if (!window.quietAgent?.openLocalFile) {
+      get().showToast('当前运行模式不支持使用系统默认方式打开本地文件');
+      return false;
+    }
+    const res = await window.quietAgent.openLocalFile({
+      projectId: get().activeProjectId,
+      filePath: cleanPath,
+      revealInFolder: options?.revealInFolder,
+    });
+    const fileName = cleanPath.split(/[\\/]/).pop() || cleanPath;
+    if (res.ok) {
+      get().showToast(
+        res.action === 'revealed'
+          ? `已在文件管理器中定位 ${fileName}`
+          : `已使用系统默认方式打开 ${fileName}`
+      );
+      return true;
+    }
+    get().showToast(res.error ?? '无法使用系统默认方式打开该文件');
+    return false;
   },
 
   setArtifactViewMode: (artifactId, mode) =>

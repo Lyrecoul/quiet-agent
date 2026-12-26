@@ -857,7 +857,7 @@ function MdLink({ href, children }: { href?: string; children?: ReactNode }) {
       className={localLink ? 'md-link md-link-local' : 'md-link'}
       title={
         localLink
-          ? `在右侧分屏预览：${localLink.filePath}${localLink.lineLabel ? ` (${localLink.lineLabel})` : ''}`
+          ? `点击预览或使用系统方式打开：${localLink.filePath}${localLink.lineLabel ? ` (${localLink.lineLabel})` : ''}`
           : targetHref && !isHashAnchor
             ? `外部链接：${targetHref}`
             : undefined

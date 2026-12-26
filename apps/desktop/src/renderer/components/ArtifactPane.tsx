@@ -4,6 +4,7 @@ import {
   Braces,
   Code2,
   Download,
+  ExternalLink,
   FileText,
   GitFork,
   Globe,
@@ -63,6 +64,7 @@ export function ArtifactPane() {
 
   const openArtifact = useAppStore((s) => s.openArtifact);
   const openLocalFilePreview = useAppStore((s) => s.openLocalFilePreview);
+  const openLocalFileWithSystem = useAppStore((s) => s.openLocalFileWithSystem);
   const setArtifactViewMode = useAppStore((s) => s.setArtifactViewMode);
   const setAutoOpenArtifactPane = useAppStore((s) => s.setAutoOpenArtifactPane);
   const closeArtifact = useAppStore((s) => s.closeArtifact);
@@ -352,6 +354,18 @@ export function ArtifactPane() {
                     strokeWidth={1.6}
                     className={refreshing ? 'artifact-spin' : undefined}
                   />
+                </button>
+              )}
+              {activeDoc?.filePath && window.quietAgent?.openLocalFile && (
+                <button
+                  type="button"
+                  className="canvas-icon-btn"
+                  style={{ width: 26, height: 26 }}
+                  title="使用系统默认方式打开"
+                  aria-label="使用系统默认方式打开"
+                  onClick={() => void openLocalFileWithSystem(activeDoc.filePath!)}
+                >
+                  <ExternalLink size={13} strokeWidth={1.6} />
                 </button>
               )}
               {activeDoc && (
