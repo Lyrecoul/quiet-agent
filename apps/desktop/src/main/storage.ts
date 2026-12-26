@@ -267,6 +267,10 @@ export class LocalHarnessStorage {
         typeof storedSettings.autoPanguSpacing === 'boolean'
           ? storedSettings.autoPanguSpacing
           : DEFAULT_USER_SETTINGS.autoPanguSpacing,
+      cjkTextAutospace:
+        typeof storedSettings.cjkTextAutospace === 'boolean'
+          ? storedSettings.cjkTextAutospace
+          : DEFAULT_USER_SETTINGS.cjkTextAutospace,
       autoOpenArtifactPane:
         typeof storedSettings.autoOpenArtifactPane === 'boolean'
           ? storedSettings.autoOpenArtifactPane

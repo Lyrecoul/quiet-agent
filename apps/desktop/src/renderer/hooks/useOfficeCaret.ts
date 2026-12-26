@@ -66,6 +66,10 @@ export function useOfficeCaret(
       for (const p of MIRROR_PROPS) {
         mirror.style[p] = cs[p];
       }
+      const autoSpace = cs.getPropertyValue('text-autospace');
+      if (autoSpace) {
+        mirror.style.setProperty('text-autospace', autoSpace);
+      }
       mirror.style.width = `${ta.clientWidth}px`;
       mirrorSyncedWidth = ta.clientWidth;
     };

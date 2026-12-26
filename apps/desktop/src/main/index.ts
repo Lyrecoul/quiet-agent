@@ -541,6 +541,18 @@ function configureLinuxWaylandIme(): void {
 
 configureLinuxWaylandIme();
 
+function enableBlinkFeature(feature: string): void {
+  const existing = app.commandLine.getSwitchValue('enable-blink-features');
+  const features = existing
+    ? existing.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+  if (!features.includes(feature)) {
+    features.push(feature);
+    app.commandLine.appendSwitch('enable-blink-features', features.join(','));
+  }
+}
+enableBlinkFeature('CSSTextAutoSpace');
+
 if (process.platform === 'win32') {
   app.setAppUserModelId('dev.quietagent.desktop');
 }

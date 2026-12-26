@@ -203,6 +203,7 @@ body.is-resizing iframe {
 }
 
 .artifact-body {
+  position: relative;
   flex: 1;
   overflow-y: auto;
   padding: calc(var(--topbar-height) + 18px) 24px 40px;

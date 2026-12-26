@@ -64,6 +64,7 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { TodoChecklistCard } from './TodoChecklistCard';
 import { TurnOutputsOverview } from './TurnOutputsOverview';
 import { ConversationQuickNav } from './ConversationQuickNav';
+import { TurnReplyScrollIndex } from './TurnReplyScrollIndex';
 import { ConversationFindBar } from './ConversationFindBar';
 import {
   countRealTraceSteps,
@@ -2269,6 +2270,10 @@ export function ConversationStage() {
           onEnsureTurnHydrated={handleEnsureTurnHydrated}
           onHighlightTurn={handleFindHighlightTurn}
         />
+      )}
+
+      {!isEmpty && !isLoadingConv && (
+        <TurnReplyScrollIndex turns={turns} scrollContainerRef={stageScrollRef} />
       )}
 
       {!isEmpty && !isLoadingConv && (

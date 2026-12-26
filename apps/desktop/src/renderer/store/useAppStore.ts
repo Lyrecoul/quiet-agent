@@ -632,6 +632,7 @@ interface AppState {
   setReadingMeasure: (measure: ReadingMeasureId) => void;
   setStickyPromptMode: (enabled: boolean) => void;
   setAutoPanguSpacing: (enabled: boolean) => void;
+  setCjkTextAutospace: (enabled: boolean) => void;
   updateCanvasBackground: (patch: Partial<CanvasBackgroundSettings>) => void;
   pickCanvasBackgroundImage: () => Promise<{ ok: boolean; canceled?: boolean; error?: string }>;
   uploadCanvasBackgroundFile: (file: File) => Promise<{ ok: boolean; error?: string }>;
@@ -1067,6 +1068,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   setAutoPanguSpacing: (autoPanguSpacing) => {
     set((s) => ({ settings: { ...s.settings, autoPanguSpacing } }));
     void window.quietAgent?.updateSettings?.({ autoPanguSpacing });
+  },
+  setCjkTextAutospace: (cjkTextAutospace) => {
+    set((s) => ({ settings: { ...s.settings, cjkTextAutospace } }));
+    void window.quietAgent?.updateSettings?.({ cjkTextAutospace });
   },
   updateCanvasBackground: (patch) => {
     const cur = normalizeCanvasBackgroundSettings(get().settings.canvasBackground);

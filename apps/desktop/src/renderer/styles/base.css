@@ -20,6 +20,116 @@ html, body, #root {
   -webkit-user-select: none;
 }
 
+/* Engine-level CJK/Latin/Number optical spacing fallback (iOS UIKit / CoreText style).
+   Requires Blink CSSTextAutoSpace (enabled in Electron main) or Chromium 139+ / Safari 18.4+.
+   Zero text mutation, zero clipboard pollution, zero double-spacing when spaces already exist. */
+html {
+  text-autospace: normal;
+}
+html.no-text-autospace {
+  text-autospace: no-autospace;
+}
+code,
+pre,
+kbd,
+samp,
+var,
+.mono,
+.katex,
+.mermaid,
+.mermaid-source,
+.code-card,
+.ext-link-url-box,
+.ws-create-path,
+.trace-target-cmd,
+.trace-full-cmd,
+.approval-code-preview,
+.approval-diff-box,
+.approval-cmd,
+.rule-tool-name,
+.md-fn-ref {
+  text-autospace: no-autospace;
+}
+
+/* Smooth Animated Text Selection Backdrop */
+html.has-smooth-selection ::selection {
+  background: transparent;
+  color: var(--selection-fg);
+}
+html.has-smooth-selection ::-moz-selection {
+  background: transparent;
+  color: var(--selection-fg);
+}
+html.has-smooth-selection input::selection,
+html.has-smooth-selection textarea::selection {
+  background: var(--selection-bg);
+  color: var(--selection-fg);
+}
+html.has-smooth-selection input::-moz-selection,
+html.has-smooth-selection textarea::-moz-selection {
+  background: var(--selection-bg);
+  color: var(--selection-fg);
+}
+
+.smooth-selection-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  overflow: hidden;
+}
+.smooth-selection-layer.is-fixed {
+  position: fixed;
+}
+.smooth-selection-layer.is-scroll-anchored {
+  inset: auto;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  overflow: visible;
+}
+.smooth-selection-layer.is-window-blurred .smooth-selection-pill:not(.is-entering):not(.is-exiting) {
+  opacity: 0.56;
+}
+
+.smooth-selection-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 3px;
+  background-color: var(--selection-bg);
+  pointer-events: none;
+  will-change: transform, width, height, opacity;
+  opacity: 1;
+  transition:
+    transform 105ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 105ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 105ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 135ms var(--ease-out),
+    background-color var(--duration-base) var(--ease-out);
+}
+.smooth-selection-pill.is-entering {
+  opacity: 0;
+}
+.smooth-selection-pill.is-exiting {
+  opacity: 0;
+  transition: opacity 130ms var(--ease-out);
+}
+.smooth-selection-layer.no-motion .smooth-selection-pill {
+  transition:
+    opacity 135ms var(--ease-out),
+    background-color var(--duration-base) var(--ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  .smooth-selection-pill {
+    transition:
+      opacity 90ms linear,
+      background-color var(--duration-base) var(--ease-out);
+  }
+}
+
 /* Native Desktop Selection Discipline:
    UI chrome is non-selectable by default; ONLY actual user-readable/editable content opts in. */
 input,

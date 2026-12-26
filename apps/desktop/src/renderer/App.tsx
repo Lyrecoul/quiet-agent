@@ -18,6 +18,7 @@ import { WindowControls } from './components/WindowControls';
 import { PaperBackgroundLayer } from './components/PaperBackgroundLayer';
 import { QuietToast } from './components/QuietToast';
 import { installMathSelectionHandlers } from './utils/mathSelection';
+import { installSmoothSelectionBackdrop } from './utils/smoothSelection';
 import { installPanguDomAutoSpacing } from './utils/panguDom';
 
 const FONT_MAP = {
@@ -55,6 +56,8 @@ export function App() {
   }, [hydrateFromDesktop]);
 
   useEffect(() => installMathSelectionHandlers(), []);
+
+  useEffect(() => installSmoothSelectionBackdrop(), []);
 
   useEffect(() => {
     if (!window.quietAgent?.onModelsCatalogUpdated) return;
@@ -105,6 +108,13 @@ export function App() {
     if (!(settings.autoPanguSpacing ?? true)) return;
     return installPanguDomAutoSpacing(document.body);
   }, [settings.autoPanguSpacing]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle(
+      'no-text-autospace',
+      !(settings.cjkTextAutospace ?? true)
+    );
+  }, [settings.cjkTextAutospace]);
 
   // Wire Electron IPC streaming events when running inside Electron, coalescing
   // high-frequency delta tokens per animation frame so rapid streaming never starves UI rendering.

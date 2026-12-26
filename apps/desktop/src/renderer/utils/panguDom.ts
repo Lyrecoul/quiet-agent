@@ -185,7 +185,12 @@ function formatTextNode(textNode: Text): void {
     const firstCode = next.charCodeAt(0);
     if (!isWhitespaceCode(firstCode)) {
       const prev = textNode.previousSibling;
-      if (prev && prev.nodeType === Node.ELEMENT_NODE && INLINE_PHRASING_TAGS.has((prev as Element).tagName)) {
+      if (
+        prev &&
+        prev.nodeType === Node.ELEMENT_NODE &&
+        INLINE_PHRASING_TAGS.has((prev as Element).tagName) &&
+        !(prev as Element).hasAttribute('data-pangu-ignore')
+      ) {
         const prevLast = getLastEdgeCharCode(prev);
         if (prevLast !== 0 && !isWhitespaceCode(prevLast) && needsPanguBoundarySpace(prevLast, firstCode)) {
           next = ` ${next}`;
@@ -199,7 +204,8 @@ function formatTextNode(textNode: Text): void {
       if (
         nextSib &&
         nextSib.nodeType === Node.ELEMENT_NODE &&
-        INLINE_PHRASING_TAGS.has((nextSib as Element).tagName)
+        INLINE_PHRASING_TAGS.has((nextSib as Element).tagName) &&
+        !(nextSib as Element).hasAttribute('data-pangu-ignore')
       ) {
         const nextFirst = getFirstEdgeCharCode(nextSib);
         if (nextFirst !== 0 && !isWhitespaceCode(nextFirst) && needsPanguBoundarySpace(lastCode, nextFirst)) {

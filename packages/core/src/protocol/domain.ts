@@ -279,6 +279,7 @@ export interface UserSettings {
   readingMeasure: ReadingMeasureId;
   stickyPromptMode: boolean;
   autoPanguSpacing: boolean;
+  cjkTextAutospace: boolean;
   autoOpenArtifactPane: boolean;
   outputMode: OutputMode;
   permissionPreset: PermissionPresetId;
@@ -309,6 +310,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   readingMeasure: 'standard',
   stickyPromptMode: false,
   autoPanguSpacing: true,
+  cjkTextAutospace: true,
   autoOpenArtifactPane: false,
   outputMode: 'stream',
   permissionPreset: 'auto',

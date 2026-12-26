@@ -208,6 +208,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
   const setReadingMeasure = useAppStore((s) => s.setReadingMeasure);
   const setStickyPromptMode = useAppStore((s) => s.setStickyPromptMode);
   const setAutoPanguSpacing = useAppStore((s) => s.setAutoPanguSpacing);
+  const setCjkTextAutospace = useAppStore((s) => s.setCjkTextAutospace);
   const setAutoOpenArtifactPane = useAppStore((s) => s.setAutoOpenArtifactPane);
   const updateCanvasBackground = useAppStore((s) => s.updateCanvasBackground);
   const pickCanvasBackgroundImage = useAppStore((s) => s.pickCanvasBackgroundImage);
@@ -1082,6 +1083,23 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                     aria-label="开启中英文自动加空格"
                     className={`quiet-switch${(settings.autoPanguSpacing ?? true) ? ' on' : ''}`}
                     onClick={() => setAutoPanguSpacing(!(settings.autoPanguSpacing ?? true))}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">中西文渲染间距保底</div>
+                    <div className="setting-row-desc">
+                      仅在视觉上为相邻中西文与数字自动拉开间距，不插入真实空格也不影响复制；即使关闭上方自动加空格，正文与输入框内依然生效
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.cjkTextAutospace ?? true}
+                    aria-label="开启中西文渲染间距保底"
+                    className={`quiet-switch${(settings.cjkTextAutospace ?? true) ? ' on' : ''}`}
+                    onClick={() => setCjkTextAutospace(!(settings.cjkTextAutospace ?? true))}
                   />
                 </div>
 

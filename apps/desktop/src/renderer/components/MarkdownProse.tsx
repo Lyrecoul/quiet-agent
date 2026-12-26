@@ -18,7 +18,7 @@ import remarkGfm from 'remark-gfm';
 import mermaid from 'mermaid';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
-import { ChevronDown, ChevronUp, Columns2, Eye } from 'lucide-react';
+import { ChevronDown, ChevronUp, Columns2, CornerDownLeft, Eye } from 'lucide-react';
 import type { OutputMode } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useTransientFlag } from '../hooks/useTransientFlag';
@@ -32,6 +32,12 @@ import {
   preprocessMathMarkdown,
 } from '../utils/mathMarkdown';
 import { formatMathForCopy } from '../utils/mathSelection';
+import {
+  extractMarkdownFootnotes,
+  INLINE_FOOTNOTE_PREFIX,
+  INLINE_FOOTNOTE_SUFFIX,
+  type FootnoteItem,
+} from '../utils/footnotesMarkdown';
 import { parseLocalFileHref } from '../utils/localLinks';
 
 let lastMermaidIsDark: boolean | null = null;
@@ -209,52 +215,128 @@ function wrapStreamingLeaves(node: ReactNode, keyPrefix = 's'): ReactNode {
   if (Array.isArray(node)) {
     return node.map((child, idx) => wrapStreamingLeaves(child, `${keyPrefix}_${idx}`));
   }
-  if (isValidElement<{ children?: ReactNode }>(node) && node.props.children !== undefined) {
-    return cloneElement(node, undefined, wrapStreamingLeaves(node.props.children, keyPrefix));
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    if (node.type === MdCode || node.type === 'code') {
+      return node;
+    }
+    if (node.props.children !== undefined) {
+      return cloneElement(node, undefined, wrapStreamingLeaves(node.props.children, keyPrefix));
+    }
   }
   return node;
 }
 
-/** Splits Markdown into top-level logical blocks while preserving fenced code/mermaid blocks intact. */
+const TOP_LEVEL_OL_RE = /^[ \t]{0,3}\d+[.)][ \t]+/;
+const TOP_LEVEL_UL_RE = /^[ \t]{0,3}[-*+][ \t]+/;
+const INDENTED_LIST_CONT_RE = /^(?: {2,}|\t)\S/;
+const FENCE_MARKER_RE = /^([ \t]{0,3})(`{3,}|~{3,})/;
+
+function getTopLevelListKind(line: string): 'ol' | 'ul' | null {
+  if (TOP_LEVEL_OL_RE.test(line)) return 'ol';
+  if (TOP_LEVEL_UL_RE.test(line)) return 'ul';
+  return null;
+}
+
+function isIndentedListContinuation(line: string): boolean {
+  return INDENTED_LIST_CONT_RE.test(line);
+}
+
+function isClosingFenceMarker(line: string, fenceChar: string, fenceLen: number): boolean {
+  let idx = 0;
+  while (idx < line.length && (line[idx] === ' ' || line[idx] === '\t')) idx++;
+  let count = 0;
+  while (idx < line.length && line[idx] === fenceChar) {
+    count++;
+    idx++;
+  }
+  if (count < fenceLen) return false;
+  while (idx < line.length) {
+    if (line[idx] !== ' ' && line[idx] !== '\t') return false;
+    idx++;
+  }
+  return true;
+}
+
+/** Splits Markdown into top-level logical blocks while preserving fenced blocks and loose lists intact. */
 function splitTopLevelMarkdownBlocks(md: string): string[] {
   const lines = md.split('\n');
   const blocks: string[] = [];
   let current: string[] = [];
+  let currentListKind: 'ol' | 'ul' | null = null;
   let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let fenceIsIndentedInList = false;
 
   const flush = () => {
     const joined = current.join('\n').trim();
     if (joined) blocks.push(joined);
     current = [];
+    currentListKind = null;
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
     const trimmed = line.trim();
-    if (trimmed.startsWith('```')) {
-      if (!inFence) {
-        if (current.length > 0) flush();
-        inFence = true;
-        current.push(line);
-      } else {
-        current.push(line);
+
+    if (inFence) {
+      current.push(line);
+      if (isClosingFenceMarker(line, fenceChar, fenceLen)) {
         inFence = false;
-        flush();
+        const wasIndented = fenceIsIndentedInList;
+        fenceIsIndentedInList = false;
+        if (!wasIndented) {
+          flush();
+        }
       }
       continue;
     }
 
-    if (inFence) {
+    const fenceMatch = FENCE_MARKER_RE.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[2]!;
+      const indentedInList = currentListKind !== null && isIndentedListContinuation(line);
+      if (!indentedInList && current.length > 0) {
+        flush();
+      }
+      inFence = true;
+      fenceChar = marker[0]!;
+      fenceLen = marker.length;
+      fenceIsIndentedInList = indentedInList;
       current.push(line);
       continue;
     }
 
     if (trimmed === '') {
+      if (currentListKind !== null) {
+        let nextNonBlank: string | null = null;
+        for (let j = i + 1; j < lines.length; j++) {
+          if (lines[j]!.trim() !== '') {
+            nextNonBlank = lines[j]!;
+            break;
+          }
+        }
+        if (
+          nextNonBlank !== null &&
+          (isIndentedListContinuation(nextNonBlank) ||
+            getTopLevelListKind(nextNonBlank) === currentListKind)
+        ) {
+          current.push('');
+          continue;
+        }
+      }
       flush();
     } else if (/^#{1,6}\s/.test(trimmed)) {
       if (current.length > 0) flush();
       current.push(line);
       flush();
     } else {
+      if (currentListKind === null) {
+        const kind = getTopLevelListKind(line);
+        if (kind !== null) {
+          currentListKind = kind;
+        }
+      }
       current.push(line);
     }
   }
@@ -778,12 +860,12 @@ function MdUl({ children }: { children?: ReactNode }) {
   );
 }
 
-function MdOl({ children }: { children?: ReactNode }) {
+function MdOl({ children, start }: { children?: ReactNode; start?: number }) {
   const { showInlineCursor } = useContext(StreamBlockContext);
-  if (!showInlineCursor) return <ol>{children}</ol>;
+  if (!showInlineCursor) return <ol start={start}>{children}</ol>;
   const items = Children.toArray(children);
   return (
-    <ol>
+    <ol start={start}>
       {items.map((child, idx) => {
         if (idx === items.length - 1 && isValidElement<{ children?: ReactNode }>(child)) {
           return cloneElement(
@@ -815,6 +897,94 @@ function MdPre({ children }: { children?: ReactNode }) {
   return <InsidePreContext.Provider value={true}>{children}</InsidePreContext.Provider>;
 }
 
+function toSafeDomKey(id: string): string {
+  return id.replace(/[^a-zA-Z0-9_-]/g, (c) => `_${c.charCodeAt(0).toString(16)}`);
+}
+
+function findScrollContainer(el: HTMLElement | null): HTMLElement | null {
+  if (!el) return null;
+  const known = el.closest<HTMLElement>('.stage-scroll, .artifact-body, .settings-body');
+  if (known) return known;
+  let cur = el.parentElement;
+  while (cur) {
+    const oy = window.getComputedStyle(cur).overflowY;
+    if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && cur.scrollHeight > cur.clientHeight + 1) {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function scrollElementIntoReadingZone(el: HTMLElement): void {
+  const container = findScrollContainer(el);
+  if (!container) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+  const elRect = el.getBoundingClientRect();
+  const cRect = container.getBoundingClientRect();
+  const relativeTop = elRect.top - cRect.top + container.scrollTop;
+  const targetTop = relativeTop - container.clientHeight * 0.38 + elRect.height * 0.5;
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+  container.scrollTo({
+    top: Math.max(0, Math.min(maxScroll, targetTop)),
+    behavior: 'smooth',
+  });
+}
+
+interface FootnoteCtxValue {
+  scopeId: string;
+  byId: Record<string, FootnoteItem>;
+  registerRef: (id: string, refEl: HTMLButtonElement | null) => void;
+  unregisterRef: (id: string, refEl: HTMLButtonElement | null) => void;
+  onJumpToFootnote: (id: string, refEl: HTMLButtonElement | null) => void;
+}
+
+const FootnoteContext = createContext<FootnoteCtxValue>({
+  scopeId: '',
+  byId: {},
+  registerRef: () => {},
+  unregisterRef: () => {},
+  onJumpToFootnote: () => {},
+});
+
+function FootnoteRef({ id }: { id: string }) {
+  const { scopeId, byId, registerRef, unregisterRef, onJumpToFootnote } =
+    useContext(FootnoteContext);
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const item = byId[id];
+
+  useEffect(() => {
+    const el = btnRef.current;
+    registerRef(id, el);
+    return () => {
+      unregisterRef(id, el);
+    };
+  }, [id, registerRef, unregisterRef]);
+
+  return (
+    <sup className="md-fn-ref" data-pangu-ignore="">
+      <button
+        ref={btnRef}
+        type="button"
+        data-fn-scope={scopeId}
+        data-fn-ref={id}
+        className={item ? 'md-fn-btn' : 'md-fn-btn is-pending'}
+        title={item ? `[${item.index}] ${item.plainPreview}` : `引用 [${id}]`}
+        aria-label={item ? `查看注释 ${item.index}` : `引用 ${id}`}
+        onClick={() => {
+          if (item) {
+            onJumpToFootnote(id, btnRef.current);
+          }
+        }}
+      >
+        {item ? item.index : id}
+      </button>
+    </sup>
+  );
+}
+
 function MdCode({ className, children }: { className?: string; children?: ReactNode }) {
   const insidePre = useContext(InsidePreContext);
   const { streaming, hasUnclosedFence, hasUnclosedMermaid, hasUnclosedMath } =
@@ -826,6 +996,10 @@ function MdCode({ className, children }: { className?: string; children?: ReactN
     if (rawText.startsWith(INLINE_MATH_PREFIX) && rawText.endsWith(INLINE_MATH_SUFFIX)) {
       const tex = rawText.slice(INLINE_MATH_PREFIX.length, -INLINE_MATH_SUFFIX.length);
       return <MathInline tex={tex} />;
+    }
+    if (rawText.startsWith(INLINE_FOOTNOTE_PREFIX) && rawText.endsWith(INLINE_FOOTNOTE_SUFFIX)) {
+      const fnId = rawText.slice(INLINE_FOOTNOTE_PREFIX.length, -INLINE_FOOTNOTE_SUFFIX.length);
+      return <FootnoteRef id={fnId} />;
     }
     return <code>{children}</code>;
   }
@@ -963,8 +1137,22 @@ function findStablePrefixBoundaries(text: string, fromOffset: number): number[] 
   let inFence = false;
   let inDollarBlock = false;
   let inBracketBlock = false;
+  let activeListKind: 'ol' | 'ul' | null = null;
   let pos = fromOffset;
   const len = text.length;
+
+  const peekNextNonBlankLine = (afterPos: number): string | null => {
+    let p = afterPos;
+    while (p < len) {
+      const nextNl = text.indexOf('\n', p);
+      const nextEnd = nextNl === -1 ? len : nextNl;
+      const nextLine = text.slice(p, nextEnd);
+      if (nextLine.trim() !== '') return nextLine;
+      if (nextNl === -1) break;
+      p = nextNl + 1;
+    }
+    return null;
+  };
 
   while (pos < len) {
     const nl = text.indexOf('\n', pos);
@@ -1007,7 +1195,20 @@ function findStablePrefixBoundaries(text: string, fromOffset: number): number[] 
         !inDollarBlock &&
         !inBracketBlock
       ) {
-        boundaries.push(nl + 1);
+        const nextLine = peekNextNonBlankLine(nl + 1);
+        const continuesList =
+          nextLine !== null &&
+          (isIndentedListContinuation(nextLine) ||
+            (activeListKind === 'ol' && getTopLevelListKind(nextLine) === 'ol'));
+        if (!continuesList) {
+          activeListKind = null;
+          boundaries.push(nl + 1);
+        }
+      } else if (trimmed !== '' && !inDollarBlock && !inBracketBlock) {
+        if (activeListKind === null) {
+          const kind = getTopLevelListKind(line);
+          if (kind !== null) activeListKind = kind;
+        }
       }
     }
 
@@ -1029,6 +1230,7 @@ export const MarkdownProse = memo(function MarkdownProse({
   mode?: OutputMode;
   animateWaterfall?: boolean;
 }) {
+  const scopeId = useId().replace(/:/g, '');
   const wasStreamingRef = useRef(streaming);
   const [playWaterfall, setPlayWaterfall] = useState(animateWaterfall);
   const prefixCacheRef = useRef<{ stableEnd: number; prefix: string; blocks: string[] }>({
@@ -1036,6 +1238,44 @@ export const MarkdownProse = memo(function MarkdownProse({
     prefix: '',
     blocks: [],
   });
+  const lastJumpOriginByIdRef = useRef<
+    Map<string, { refEl: HTMLButtonElement; container: HTMLElement | null; scrollTop: number | null }>
+  >(new Map());
+  const fallbackRefByIdRef = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const activeHighlightElRef = useRef<HTMLElement | null>(null);
+  const activeHighlightTimerRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (activeHighlightTimerRef.current !== 0) {
+        window.clearTimeout(activeHighlightTimerRef.current);
+        activeHighlightTimerRef.current = 0;
+      }
+      activeHighlightElRef.current?.classList.remove('is-fn-target');
+      activeHighlightElRef.current = null;
+    };
+  }, []);
+
+  const flashFootnoteTarget = (el: HTMLElement | null) => {
+    if (!el) return;
+    if (activeHighlightTimerRef.current !== 0) {
+      window.clearTimeout(activeHighlightTimerRef.current);
+    }
+    if (activeHighlightElRef.current && activeHighlightElRef.current !== el) {
+      activeHighlightElRef.current.classList.remove('is-fn-target');
+    }
+    el.classList.remove('is-fn-target');
+    void el.offsetWidth;
+    el.classList.add('is-fn-target');
+    activeHighlightElRef.current = el;
+    activeHighlightTimerRef.current = window.setTimeout(() => {
+      activeHighlightTimerRef.current = 0;
+      el.classList.remove('is-fn-target');
+      if (activeHighlightElRef.current === el) {
+        activeHighlightElRef.current = null;
+      }
+    }, 1400);
+  };
 
   useEffect(() => {
     if (wasStreamingRef.current && !streaming && mode === 'waterfall') {
@@ -1051,18 +1291,21 @@ export const MarkdownProse = memo(function MarkdownProse({
   );
   const activeStreaming = mode === 'stream' && (streaming || isCatchingUp);
 
-  const { blocks, hasUnclosedFence, hasUnclosedMermaid, hasUnclosedMath } = useMemo(() => {
-    const sourceText = mode === 'stream' ? displayedText : content;
-    if (!sourceText) {
+  const { blocks, footnotes, hasUnclosedFence, hasUnclosedMermaid, hasUnclosedMath } = useMemo(() => {
+    const rawSourceText = mode === 'stream' ? displayedText : content;
+    if (!rawSourceText) {
       prefixCacheRef.current = { stableEnd: 0, prefix: '', blocks: [] };
       return {
         blocks: [],
+        footnotes: { items: [] as FootnoteItem[], byId: {} as Record<string, FootnoteItem> },
         hasUnclosedFence: false,
         hasUnclosedMermaid: false,
         hasUnclosedMath: false,
       };
     }
 
+    const extracted = extractMarkdownFootnotes(rawSourceText);
+    const sourceText = extracted.body;
     const cache = prefixCacheRef.current;
     if (cache.stableEnd > 0 && !sourceText.startsWith(cache.prefix)) {
       cache.stableEnd = 0;
@@ -1119,11 +1362,127 @@ export const MarkdownProse = memo(function MarkdownProse({
 
     return {
       blocks: combinedBlocks,
+      footnotes: { items: extracted.items, byId: extracted.byId },
       hasUnclosedFence: unclosedFence,
       hasUnclosedMermaid: unclosedMermaid,
       hasUnclosedMath: unclosedMath,
     };
   }, [displayedText, content, mode, activeStreaming]);
+
+  const registerRef = useMemo(
+    () => (id: string, refEl: HTMLButtonElement | null) => {
+      if (!refEl) return;
+      const prev = fallbackRefByIdRef.current.get(id);
+      if (!prev || !prev.isConnected) {
+        fallbackRefByIdRef.current.set(id, refEl);
+      }
+    },
+    []
+  );
+
+  const unregisterRef = useMemo(
+    () => (id: string, refEl: HTMLButtonElement | null) => {
+      if (refEl && fallbackRefByIdRef.current.get(id) === refEl) {
+        fallbackRefByIdRef.current.delete(id);
+      }
+    },
+    []
+  );
+
+  const onJumpToFootnote = useMemo(
+    () => (id: string, refEl: HTMLButtonElement | null) => {
+      if (refEl) {
+        const container = findScrollContainer(refEl);
+        lastJumpOriginByIdRef.current.set(id, {
+          refEl,
+          container,
+          scrollTop: container ? container.scrollTop : null,
+        });
+      }
+      const target = document.getElementById(`fn-${scopeId}-${toSafeDomKey(id)}`);
+      if (target) {
+        scrollElementIntoReadingZone(target);
+        flashFootnoteTarget(target);
+      }
+    },
+    [scopeId]
+  );
+
+  const onJumpBackToRef = (id: string) => {
+    const origin = lastJumpOriginByIdRef.current.get(id);
+    let refEl: HTMLButtonElement | null =
+      origin?.refEl && origin.refEl.isConnected ? origin.refEl : null;
+
+    if (!refEl) {
+      const fallback = fallbackRefByIdRef.current.get(id);
+      if (fallback && fallback.isConnected) {
+        refEl = fallback;
+      }
+    }
+
+    if (!refEl && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      refEl = document.querySelector<HTMLButtonElement>(
+        `button.md-fn-btn[data-fn-scope="${scopeId}"][data-fn-ref="${CSS.escape(id)}"]`
+      );
+    }
+
+    if (origin && origin.container?.isConnected && origin.scrollTop !== null) {
+      origin.container.scrollTo({ top: origin.scrollTop, behavior: 'smooth' });
+      flashFootnoteTarget(refEl);
+    } else if (refEl) {
+      scrollElementIntoReadingZone(refEl);
+      flashFootnoteTarget(refEl);
+    }
+  };
+
+  const footnoteCtx = useMemo<FootnoteCtxValue>(
+    () => ({
+      scopeId,
+      byId: footnotes.byId,
+      registerRef,
+      unregisterRef,
+      onJumpToFootnote,
+    }),
+    [scopeId, footnotes.byId, registerRef, unregisterRef, onJumpToFootnote]
+  );
+
+  const footnotesSection =
+    footnotes.items.length > 0 ? (
+      <section className="md-footnotes" aria-label="注释">
+        <div className="md-footnotes-title">注释</div>
+        <ol className="md-fn-list">
+          {footnotes.items.map((item) => (
+            <li
+              key={item.id}
+              id={`fn-${scopeId}-${toSafeDomKey(item.id)}`}
+              className="md-fn-item"
+            >
+              <button
+                type="button"
+                className="md-fn-num"
+                title="返回正文引用处"
+                aria-label={`返回引用 ${item.index}`}
+                onClick={() => onJumpBackToRef(item.id)}
+              >
+                {item.index}
+              </button>
+              <div className="md-fn-body">
+                <SingleMarkdownBlock content={preprocessMathMarkdown(item.content)} />
+              </div>
+              <button
+                type="button"
+                className="md-fn-back"
+                title="返回正文引用处"
+                aria-label={`返回引用 ${item.index}`}
+                onClick={() => onJumpBackToRef(item.id)}
+              >
+                <CornerDownLeft size={11.5} strokeWidth={1.7} />
+              </button>
+            </li>
+          ))}
+        </ol>
+      </section>
+    ) : null;
 
   if (mode === 'waterfall' && streaming) {
     return (
@@ -1137,18 +1496,21 @@ export const MarkdownProse = memo(function MarkdownProse({
 
   if (mode === 'waterfall' && playWaterfall) {
     return (
-      <>
+      <FootnoteContext.Provider value={footnoteCtx}>
         {blocks.map((block, idx) => (
           <WaterfallBlock key={idx} delayMs={idx * 115}>
             <SingleMarkdownBlock content={block} />
           </WaterfallBlock>
         ))}
-      </>
+        {footnotesSection && (
+          <WaterfallBlock delayMs={blocks.length * 115}>{footnotesSection}</WaterfallBlock>
+        )}
+      </FootnoteContext.Provider>
     );
   }
 
   return (
-    <>
+    <FootnoteContext.Provider value={footnoteCtx}>
       {blocks.map((block, idx) => {
         const isLast = idx === blocks.length - 1;
         return (
@@ -1163,6 +1525,7 @@ export const MarkdownProse = memo(function MarkdownProse({
           />
         );
       })}
-    </>
+      {footnotesSection}
+    </FootnoteContext.Provider>
   );
 });
