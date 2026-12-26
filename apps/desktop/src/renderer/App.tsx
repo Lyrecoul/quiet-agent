@@ -16,6 +16,7 @@ import { ExternalLinkModal } from './components/ExternalLinkModal';
 import { WindowFileDropOverlay } from './components/WindowFileDropOverlay';
 import { WindowControls } from './components/WindowControls';
 import { PaperBackgroundLayer } from './components/PaperBackgroundLayer';
+import { QuietToast } from './components/QuietToast';
 import { installMathSelectionHandlers } from './utils/mathSelection';
 import { installPanguDomAutoSpacing } from './utils/panguDom';
 
@@ -36,7 +37,6 @@ export function App() {
   const canvasBackgroundObjectUrl = useAppStore((s) => s.canvasBackgroundObjectUrl);
   const zenMode = useAppStore((s) => s.zenMode);
   const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
-  const toastMessage = useAppStore((s) => s.toastMessage);
   const closeAllOverlays = useAppStore((s) => s.closeAllOverlays);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
@@ -269,9 +269,7 @@ export function App() {
       <CommandPalette />
       <ExternalLinkModal />
 
-      <div className={`toast glass-surface${toastMessage ? ' show' : ''}`}>
-        {toastMessage ?? ''}
-      </div>
+      <QuietToast />
     </>
   );
 }

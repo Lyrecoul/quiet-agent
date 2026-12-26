@@ -598,6 +598,7 @@ interface AppState {
   sidebarRenameTarget: SidebarRenameTarget | null;
   pendingExternalLink: { url: string; label?: string } | null;
   toastMessage: string | null;
+  toastId: number;
 
   // Composer & Running state
   draft: string;
@@ -792,6 +793,7 @@ interface AppState {
   closeContextMenu: () => void;
   closeAllOverlays: () => void;
   showToast: (msg: string) => void;
+  dismissToast: () => void;
 
   sendMessage: (
     overridePrompt?: string,
@@ -862,6 +864,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   sidebarRenameTarget: null,
   pendingExternalLink: null,
   toastMessage: null,
+  toastId: 0,
 
   draft: '',
   draftsByConv: {},
@@ -3305,8 +3308,18 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   showToast: (msg) => {
     if (toastTimer) clearTimeout(toastTimer);
-    set({ toastMessage: msg });
-    toastTimer = setTimeout(() => set({ toastMessage: null }), 2200);
+    set((s) => ({ toastMessage: msg, toastId: s.toastId + 1 }));
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      set({ toastMessage: null });
+    }, 2200);
+  },
+  dismissToast: () => {
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    set({ toastMessage: null });
   },
 
   handleRunEvent: (ev) => {
