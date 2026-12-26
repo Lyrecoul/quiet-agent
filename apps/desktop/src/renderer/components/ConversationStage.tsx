@@ -401,11 +401,13 @@ const TraceStepRow = memo(function TraceStepRow({
           if (hasDetails) onToggle(step.id);
         }}
       >
-        <StepIcon
-          size={13}
-          strokeWidth={1.6}
-          className={`trace-step-icon${step.status === 'error' ? ' error' : ''}`}
-        />
+        <span className="trace-step-node">
+          <StepIcon
+            size={13.5}
+            strokeWidth={1.6}
+            className={`trace-step-icon${step.status === 'error' ? ' error' : ''}`}
+          />
+        </span>
         <span className={`trace-step-verb${isRunningStep ? ' shimmer' : ''}`}>
           {desc.verb}
         </span>
@@ -751,7 +753,9 @@ const TraceGroupView = memo(function TraceGroupView({
               {block.steps.map((step) =>
                 step.kind === 'focus' ? (
                   <div key={step.id} className="trace-phase-row">
-                    <Compass size={12} strokeWidth={1.7} />
+                    <span className="trace-step-node">
+                      <Compass size={12.5} strokeWidth={1.7} />
+                    </span>
                     <span>{step.label}</span>
                   </div>
                 ) : (
@@ -1004,6 +1008,13 @@ const ConversationTurnList = memo(function ConversationTurnList({
   const turnsRef = useRef(turns);
   turnsRef.current = turns;
 
+  const lastTodoTurnIndex = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if ((turns[i]?.todoList?.items.length ?? 0) > 0) return i;
+    }
+    return -1;
+  }, [turns]);
+
   const hydrateIds = useCallback(
     (ids: Iterable<string>): boolean => {
       const curDeferred = deferredIdsRef.current;
@@ -1230,6 +1241,9 @@ const ConversationTurnList = memo(function ConversationTurnList({
             key={turn.clientKey ?? turn.id}
             turn={turn}
             subsequentTurnsCount={Math.max(0, turns.length - 1 - idx)}
+            isSupersededTodo={Boolean(
+              turn.todoList && turn.todoList.items.length > 0 && lastTodoTurnIndex > idx
+            )}
             artifacts={artifacts}
             lateHydrated={lateHydratedIdsRef.current.has(turn.id)}
             isNavTarget={navHighlightTurnId === turn.id}
@@ -2396,6 +2410,7 @@ const InteractiveSurfaceStack = memo(function InteractiveSurfaceStack({
 interface TurnRowProps {
   turn: ChatTurn;
   subsequentTurnsCount: number;
+  isSupersededTodo?: boolean;
   artifacts: Record<string, ArtifactDoc>;
   lateHydrated?: boolean;
   isNavTarget: boolean;
@@ -2434,6 +2449,7 @@ interface TurnRowProps {
 const TurnRow = memo(function TurnRow({
   turn,
   subsequentTurnsCount,
+  isSupersededTodo = false,
   artifacts,
   lateHydrated = false,
   isNavTarget,
@@ -2860,7 +2876,12 @@ const TurnRow = memo(function TurnRow({
               }
               case 'todo':
                 return turn.todoList && turn.todoList.items.length > 0 ? (
-                  <TodoChecklistCard key={block.id} todoList={turn.todoList} />
+                  <TodoChecklistCard
+                    key={block.id}
+                    todoList={turn.todoList}
+                    turnStatus={turn.status}
+                    superseded={isSupersededTodo}
+                  />
                 ) : null;
               default:
                 return null;
@@ -2942,7 +2963,9 @@ const TurnRow = memo(function TurnRow({
                       {(turn.traceSteps ?? []).map((step) =>
                         step.kind === 'focus' ? (
                           <div key={step.id} className="trace-phase-row">
-                            <Compass size={12} strokeWidth={1.7} />
+                            <span className="trace-step-node">
+                              <Compass size={12.5} strokeWidth={1.7} />
+                            </span>
                             <span>{step.label}</span>
                           </div>
                         ) : (
@@ -2970,7 +2993,11 @@ const TurnRow = memo(function TurnRow({
           )}
 
           {turn.todoList && turn.todoList.items.length > 0 && (
-            <TodoChecklistCard todoList={turn.todoList} />
+            <TodoChecklistCard
+              todoList={turn.todoList}
+              turnStatus={turn.status}
+              superseded={isSupersededTodo}
+            />
           )}
 
           {turn.approvals && turn.approvals.length > 0 && (

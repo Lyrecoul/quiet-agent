@@ -490,6 +490,17 @@ function finalizeInterruptedTurn(
         })
     : undefined;
 
+  const finalizedTodoList = turn.todoList?.items.some((it) => it.status === 'in_progress')
+    ? {
+        ...turn.todoList,
+        items: turn.todoList.items.map((it) =>
+          it.status === 'in_progress'
+            ? { ...it, status: isCancel ? ('skipped' as const) : ('failed' as const) }
+            : it
+        ),
+      }
+    : undefined;
+
   return {
     ...turn,
     status: nextStatus,
@@ -498,6 +509,7 @@ function finalizeInterruptedTurn(
     traceSummary: nextSummary,
     traceSteps: finalizedSteps,
     ...(finalizedBlocks ? { blocks: finalizedBlocks } : {}),
+    ...(finalizedTodoList ? { todoList: finalizedTodoList } : {}),
     activeTraceStepId: undefined,
     approvals: finalizedApprovals,
     questions: finalizedQuestions,
@@ -3180,8 +3192,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
 
     if (window.quietAgent?.readLocalFilePreview) {
+      const targetProjectId =
+        state.conversations.find((c) => c.id === state.activeConvId)?.projectId ??
+        state.activeProjectId;
       const res = await window.quietAgent.readLocalFilePreview({
-        projectId: state.activeProjectId,
+        projectId: targetProjectId,
         filePath: parsed.filePath,
       });
       if (res.ok && res.content !== undefined) {
@@ -3239,8 +3254,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().showToast('当前运行模式不支持使用系统默认方式打开本地文件');
       return false;
     }
+    const state = get();
+    const targetProjectId =
+      state.conversations.find((c) => c.id === state.activeConvId)?.projectId ??
+      state.activeProjectId;
     const res = await window.quietAgent.openLocalFile({
-      projectId: get().activeProjectId,
+      projectId: targetProjectId,
       filePath: cleanPath,
       revealInFolder: options?.revealInFolder,
     });

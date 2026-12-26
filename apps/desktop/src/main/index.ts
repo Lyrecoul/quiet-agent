@@ -1554,6 +1554,19 @@ function registerIpcHandlers(): void {
       targetPath = resolve(projectRoot, expanded);
     } else {
       targetPath = resolve(expanded);
+      if (projectRoot && !existsSync(targetPath)) {
+        const candidates: string[] = [];
+        if (expanded.startsWith('/mnt/data/')) {
+          candidates.push(resolve(projectRoot, expanded.slice('/mnt/data/'.length)));
+        }
+        candidates.push(resolve(projectRoot, expanded.replace(/^\/+/, '')));
+        for (const candidate of candidates) {
+          if (!relative(projectRoot, candidate).startsWith('..') && existsSync(candidate)) {
+            targetPath = candidate;
+            break;
+          }
+        }
+      }
     }
 
     const lowerNorm = targetPath.replace(/\\/g, '/').toLowerCase();

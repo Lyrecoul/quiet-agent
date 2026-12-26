@@ -832,14 +832,39 @@ body.sticky-prompt-mode .user-bubble-actions::before {
 .trace-timeline-inner { overflow: hidden; }
 .trace-timeline {
   display: flex;
-  margin: 4px 0 10px 6px;
-  padding-left: 12px;
-  border-left: 1px solid var(--border-subtle);
   flex-direction: column;
-  gap: 2px;
+  margin: 4px 0 10px 0;
+  padding-left: 0;
+  gap: 0;
 }
 .trace-step {
+  position: relative;
+  padding-bottom: 4px;
   animation: traceStepIn 220ms var(--ease-decel) both;
+}
+.trace-step:last-child {
+  padding-bottom: 0;
+}
+.trace-step::after {
+  content: "";
+  position: absolute;
+  left: 11.5px;
+  top: 24px;
+  bottom: -2px;
+  width: 1px;
+  background: color-mix(in srgb, var(--border-default) 85%, transparent);
+  pointer-events: none;
+  transition: opacity 180ms var(--ease-out);
+}
+.trace-step.is-expanded::after {
+  top: 28px;
+}
+.trace-step:last-child:not(.is-expanded)::after {
+  opacity: 0;
+}
+.trace-step:last-child.is-expanded::after {
+  opacity: 1;
+  bottom: 8px;
 }
 @keyframes traceStepIn {
   from { opacity: 0; transform: translateY(3px); }
@@ -848,10 +873,10 @@ body.sticky-prompt-mode .user-bubble-actions::before {
 .trace-step-row {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   max-width: 100%;
   min-height: 26px;
-  padding: 2px 8px 2px 6px;
+  padding: 2px 8px 2px 0;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   font-size: 12.5px;
@@ -869,9 +894,19 @@ body.sticky-prompt-mode .user-bubble-actions::before {
 }
 .trace-step.is-expanded > .trace-step-row {
   width: 100%;
-  background: var(--bg-surface);
-  border-color: var(--border-default);
+  background: color-mix(in srgb, var(--bg-surface) 68%, transparent);
+  border-color: color-mix(in srgb, var(--border-subtle) 90%, transparent);
   color: var(--text-primary);
+}
+.trace-step-node {
+  width: 22px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 1;
 }
 .trace-step-icon {
   flex-shrink: 0;
@@ -958,6 +993,7 @@ body.sticky-prompt-mode .user-bubble-actions::before {
 .trace-step-body-shell {
   display: grid;
   grid-template-rows: 0fr;
+  padding-left: 28px;
   opacity: 0;
   transition:
     grid-template-rows 240ms var(--ease-decel),
@@ -1159,11 +1195,6 @@ button.trace-web-item-title:hover {
   gap: 6px;
   padding: 6px 11px 8px;
   border-top: 1px solid var(--border-subtle);
-}
-.trace-working-foot {
-  padding: 3px 6px 1px;
-  font-size: 12px;
-  color: var(--text-muted);
 }
 .tool-row {
   display: flex;
@@ -2811,22 +2842,47 @@ button.trace-web-item-title:hover {
   will-change: transform, opacity;
 }
 .trace-phase-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 6px 2px;
+  gap: 5px;
+  padding: 3px 6px 5px 1px;
   margin-top: 2px;
   font-size: 11.5px;
   font-weight: 500;
   color: var(--text-secondary);
+}
+.trace-phase-row:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 11.5px;
+  top: 25px;
+  bottom: -2px;
+  width: 1px;
+  background: color-mix(in srgb, var(--border-default) 85%, transparent);
+  pointer-events: none;
 }
 .trace-phase-row svg {
   color: var(--accent);
   flex-shrink: 0;
 }
 .trace-working-foot {
-  padding: 4px 8px;
+  position: relative;
+  padding: 3px 8px 2px 28px;
   font-size: 12px;
+  color: var(--text-muted);
+}
+.trace-working-foot::before {
+  content: "";
+  position: absolute;
+  left: 9.5px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.7;
+  transform: translateY(-50%);
 }
 
 /* =========================================================================
@@ -2897,8 +2953,45 @@ button.trace-web-item-title:hover {
   background: var(--accent);
   transition: width 240ms var(--ease-decel);
 }
+.todo-card.is-all-done .todo-card-head-ico {
+  color: var(--status-success);
+}
 .todo-card.is-all-done .todo-card-progress-fill {
   background: var(--status-success);
+}
+.todo-card.is-superseded {
+  background: color-mix(in srgb, var(--bg-surface) 24%, transparent);
+  border-color: color-mix(in srgb, var(--border-subtle) 80%, transparent);
+  opacity: 0.72;
+  transition: border-color var(--duration-fast), opacity var(--duration-fast), background var(--duration-fast);
+}
+.todo-card.is-superseded:hover,
+.todo-card.is-superseded:not(.is-collapsed) {
+  opacity: 1;
+  background: color-mix(in srgb, var(--bg-surface) 40%, transparent);
+}
+.todo-card.is-superseded .todo-card-head {
+  padding: 6px 12px;
+}
+.todo-card.is-superseded .todo-card-head-ico {
+  color: var(--text-muted);
+}
+.todo-card.is-superseded .todo-card-title {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.todo-card.is-superseded .todo-card-progress-fill {
+  background: var(--text-muted);
+  opacity: 0.55;
+}
+.todo-card-superseded-tag {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
 }
 .todo-card-chevron {
   color: var(--text-muted);

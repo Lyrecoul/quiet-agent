@@ -13,7 +13,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
-import ReactMarkdown, { type Components } from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import mermaid from 'mermaid';
 import katex from 'katex';
@@ -894,6 +894,20 @@ const STATIC_MD_COMPONENTS: Components = {
 
 const REMARK_PLUGINS = [remarkGfm];
 
+function markdownUrlTransform(value: string): string {
+  const trimmed = value.trim();
+  if (
+    /^(?:file|sandbox|workspace):/i.test(trimmed) ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  if (/^[^:/\\]+\.[a-zA-Z0-9]{1,12}:\d+(?:-\d+)?(?::\d+)?$/.test(trimmed)) {
+    return trimmed;
+  }
+  return defaultUrlTransform(value);
+}
+
 const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
   content,
   streaming = false,
@@ -922,7 +936,11 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
 
   return (
     <StreamBlockContext.Provider value={ctxValue}>
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={STATIC_MD_COMPONENTS}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        components={STATIC_MD_COMPONENTS}
+        urlTransform={markdownUrlTransform}
+      >
         {content}
       </ReactMarkdown>
     </StreamBlockContext.Provider>

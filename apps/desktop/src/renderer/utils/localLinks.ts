@@ -33,6 +33,7 @@ export function parseLocalFileHref(rawHref: string): ParsedLocalFileLink | null 
 
   let working = trimmed;
   let isFileUri = false;
+  let isVirtualLocalUri = false;
 
   if (/^file:\/\//i.test(working)) {
     isFileUri = true;
@@ -42,6 +43,12 @@ export function parseLocalFileHref(rawHref: string): ParsedLocalFileLink | null 
       working = working.slice('localhost'.length);
     }
     // Windows `file:///C:/path` -> `C:/path`
+    if (/^\/[a-zA-Z]:[\\/]/.test(working)) {
+      working = working.slice(1);
+    }
+  } else if (/^(?:sandbox|workspace):/i.test(working)) {
+    isVirtualLocalUri = true;
+    working = working.replace(/^(?:sandbox|workspace):(?:\/\/(?:localhost)?)?/i, '');
     if (/^\/[a-zA-Z]:[\\/]/.test(working)) {
       working = working.slice(1);
     }
@@ -80,11 +87,20 @@ export function parseLocalFileHref(rawHref: string): ParsedLocalFileLink | null 
     working = working.slice(0, colonMatch.index);
   }
 
-  const decoded = safeDecodeURIComponent(working).trim();
+  let decoded = safeDecodeURIComponent(working).trim();
   if (!decoded) return null;
+
+  if (
+    isVirtualLocalUri &&
+    decoded.startsWith('/') &&
+    !/^\/(?:home|Users|tmp|var|opt|etc|Volumes|root)\//i.test(decoded)
+  ) {
+    decoded = decoded.replace(/^\/+/, '');
+  }
 
   const looksLocal =
     isFileUri ||
+    isVirtualLocalUri ||
     decoded.startsWith('/') ||
     decoded.startsWith('./') ||
     decoded.startsWith('../') ||
@@ -93,7 +109,7 @@ export function parseLocalFileHref(rawHref: string): ParsedLocalFileLink | null 
     /^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_. -]+)+(?:\.[a-zA-Z0-9]{1,12})?$/.test(decoded) ||
     /^[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,12}$/.test(decoded) ||
     (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded) &&
-      /^[^\s<>:"|?*]+\.[a-zA-Z0-9]{1,12}$/.test(decoded));
+      /^[^\r\n\t<>:"|?*]+\.[a-zA-Z0-9]{1,12}$/.test(decoded));
 
   if (!looksLocal) {
     return null;
