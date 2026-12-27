@@ -280,8 +280,12 @@ export function GlisseSegmented<T extends string>({
 
     syncFnRef.current = syncToActive;
 
-    const ro = new ResizeObserver(() => syncToActive(true));
+    const ro = new ResizeObserver(() => {
+      if (!document.body.classList.contains('is-resizing')) syncToActive(true);
+    });
     ro.observe(container);
+    const onSplitResizeEnd = () => syncToActive(true);
+    window.addEventListener('qa-split-resize-end', onSplitResizeEnd);
     let ioRaf = 0;
     const io = new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) {
@@ -303,6 +307,7 @@ export function GlisseSegmented<T extends string>({
       if (settleTimer) clearTimeout(settleTimer);
       ro.disconnect();
       io.disconnect();
+      window.removeEventListener('qa-split-resize-end', onSplitResizeEnd);
       container.removeEventListener('pointerdown', onPointerDown);
       container.removeEventListener('pointermove', onPointerMove);
       container.removeEventListener('pointerup', onPointerUp);

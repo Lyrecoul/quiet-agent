@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { tokenizeCodeLines, type SyntaxToken } from '../utils/syntaxHighlight';
 
 interface HighlightedCodeProps {
@@ -27,7 +27,7 @@ function renderTokens(tokens: SyntaxToken[]) {
  * Synchronous, zero-flicker syntax-highlighted `<pre>` block compatible with
  * Quiet Agent's streaming `.code-line` ink reveal and all 6 paper themes.
  */
-export function HighlightedCode({
+export const HighlightedCode = memo(function HighlightedCode({
   code,
   language = '',
   streaming = false,
@@ -48,4 +48,4 @@ export function HighlightedCode({
       ))}
     </pre>
   );
-}
+});

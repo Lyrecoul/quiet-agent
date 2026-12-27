@@ -1,3 +1,9 @@
+@property --artifact-open-width {
+  syntax: '<length-percentage>';
+  inherits: false;
+  initial-value: 42%;
+}
+
 /* =========================================================================
    Draggable Split Resizer & Multi-Tab Right Artifact Pane
    ========================================================================= */
@@ -40,21 +46,36 @@
   pointer-events: none;
 }
 .split-resizer:hover,
-.split-resizer.dragging {
+.split-resizer.dragging,
+body.is-resizing .split-resizer {
   background: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 .split-resizer:hover::after { opacity: 0.72; }
-.split-resizer.dragging::after { opacity: 1; height: 52px; }
+.split-resizer.dragging::after,
+body.is-resizing .split-resizer::after { opacity: 1; height: 52px; }
 
 body.is-resizing {
   cursor: col-resize !important;
   user-select: none !important;
 }
-body.is-resizing * {
-  cursor: col-resize !important;
-}
+body.is-resizing .sidebar,
+body.is-resizing .main-column,
 body.is-resizing .artifact-pane {
+  pointer-events: none !important;
+}
+body.is-resizing .artifact-pane,
+body.is-resizing .artifact-inner,
+body.is-resizing .split-resizer,
+body.is-resizing .reading-container,
+body.is-resizing .composer-island {
   transition: none !important;
+}
+body.is-resizing .topbar::before,
+body.is-resizing .dock-progressive-blur,
+body.is-resizing .artifact-header::before,
+body.is-resizing .paper-sheet.has-paper-bg .artifact-pane {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 body.is-resizing iframe {
   pointer-events: none !important;
@@ -207,6 +228,7 @@ body.is-resizing iframe {
   flex: 1;
   overflow-y: auto;
   padding: calc(var(--topbar-height) + 18px) 24px 40px;
+  contain: layout style;
 }
 .artifact-tag {
   display: inline-flex;
@@ -290,6 +312,7 @@ body.is-resizing iframe {
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   overflow: hidden;
+  contain: content;
 }
 .artifact-diff-card .diff-view {
   max-height: none;
@@ -616,6 +639,7 @@ body.is-resizing iframe {
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   overflow: hidden;
+  contain: content;
 }
 .artifact-csv-table-wrap {
   margin: 0;
@@ -635,6 +659,7 @@ body.is-resizing iframe {
   border: 1px solid var(--border-subtle);
   background: var(--bg-code);
   overflow: hidden;
+  contain: content;
 }
 .artifact-json-tree {
   padding: 12px 14px;

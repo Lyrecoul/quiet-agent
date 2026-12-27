@@ -739,6 +739,7 @@ export function installSmoothSelectionBackdrop(): () => void {
   document.addEventListener('selectionchange', onSelectionChange);
   document.addEventListener('scroll', onViewportShift, { capture: true, passive: true });
   window.addEventListener('resize', onViewportShift, { passive: true });
+  window.addEventListener('qa-split-resize-end', onViewportShift, { passive: true });
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('focus', onWindowFocus);
 
@@ -756,6 +757,7 @@ export function installSmoothSelectionBackdrop(): () => void {
     document.removeEventListener('selectionchange', onSelectionChange);
     document.removeEventListener('scroll', onViewportShift, true);
     window.removeEventListener('resize', onViewportShift);
+    window.removeEventListener('qa-split-resize-end', onViewportShift);
     window.removeEventListener('blur', onWindowBlur);
     window.removeEventListener('focus', onWindowFocus);
     clearAllPillsImmediate();

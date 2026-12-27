@@ -72,13 +72,14 @@ export function ArtifactPane() {
   const setArtifactPaneWidth = useAppStore((s) => s.setArtifactPaneWidth);
   const showToast = useAppStore((s) => s.showToast);
 
-  const [dragging, setDragging] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [fadeLeft, setFadeLeft] = useState(false);
   const [fadeRight, setFadeRight] = useState(false);
   const [copiedDoc, triggerCopiedDoc] = useTransientFlag(1600);
   const [copiedPath, triggerCopiedPath] = useTransientFlag(1400);
 
+  const resizerRef = useRef<HTMLDivElement | null>(null);
+  const isDraggingRef = useRef(false);
   const paneRef = useRef<HTMLElement | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -137,15 +138,18 @@ export function ArtifactPane() {
     const el = tabsRef.current;
     if (!el) return;
     const syncFade = () => {
+      if (document.body.classList.contains('is-resizing')) return;
       setFadeLeft(el.scrollLeft > 4);
       setFadeRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
     };
     syncFade();
     el.addEventListener('scroll', syncFade, { passive: true });
+    window.addEventListener('qa-split-resize-end', syncFade);
     const ro = new ResizeObserver(syncFade);
     ro.observe(el);
     return () => {
       el.removeEventListener('scroll', syncFade);
+      window.removeEventListener('qa-split-resize-end', syncFade);
       ro.disconnect();
     };
   }, [openArtifactIds, artifactPaneOpen]);
@@ -181,33 +185,73 @@ export function ArtifactPane() {
 
     dragCleanupRef.current?.();
     e.preventDefault();
-    setDragging(true);
-    document.body.classList.add('is-resizing');
 
     const paneEl = paneRef.current;
+    const resizerEl = resizerRef.current;
+    const pointerId = e.pointerId;
+    try {
+      resizerEl?.setPointerCapture(pointerId);
+    } catch {
+      // ignore if capture is unavailable
+    }
+
+    isDraggingRef.current = true;
+    resizerEl?.classList.add('dragging');
+    paneEl.classList.add('resizing');
+    document.body.classList.add('is-resizing');
+
     const startX = e.clientX;
     const startW = paneEl.getBoundingClientRect().width;
     const sheetW = sheet.getBoundingClientRect().width;
+    const minRight = 280;
+    const maxRight = Math.max(minRight, sheetW - 360);
     let latestW = Math.round(startW);
+    let appliedW = latestW;
+    let rafId = 0;
+
+    const flushWidth = () => {
+      rafId = 0;
+      if (latestW === appliedW) return;
+      appliedW = latestW;
+      paneEl.style.width = `${appliedW}px`;
+    };
 
     const onMove = (ev: PointerEvent) => {
       const dx = startX - ev.clientX;
-      const minRight = 280;
-      const maxRight = Math.max(minRight, sheetW - 360);
-      latestW = Math.round(Math.max(minRight, Math.min(maxRight, startW + dx)));
-      paneEl.style.setProperty('--artifact-open-width', `${latestW}px`);
+      const nextW = Math.round(Math.max(minRight, Math.min(maxRight, startW + dx)));
+      latestW = nextW;
+      if (nextW === appliedW || rafId !== 0) return;
+      rafId = requestAnimationFrame(flushWidth);
     };
 
     const cleanup = (commitWidth: boolean) => {
       dragCleanupRef.current = null;
-      setDragging(false);
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      try {
+        if (resizerEl?.hasPointerCapture(pointerId)) {
+          resizerEl.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore if already released
+      }
+      isDraggingRef.current = false;
+      resizerEl?.classList.remove('dragging');
+      paneEl.classList.remove('resizing');
       document.body.classList.remove('is-resizing');
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
       if (commitWidth) {
+        paneEl.style.setProperty('--artifact-open-width', `${latestW}px`);
+        paneEl.style.removeProperty('width');
         setArtifactPaneWidth(latestW);
+        window.dispatchEvent(new Event('qa-split-resize-end'));
+      } else {
+        paneEl.style.removeProperty('width');
       }
     };
 
@@ -277,10 +321,13 @@ export function ArtifactPane() {
   return (
     <>
       <div
-        className={`split-resizer${artifactPaneOpen ? '' : ' hidden'}${dragging ? ' dragging' : ''}`}
+        ref={resizerRef}
+        className={`split-resizer${artifactPaneOpen ? '' : ' hidden'}${isDraggingRef.current ? ' dragging' : ''}`}
         title="左右拖动调整分屏宽度（双击重置比例）"
         onPointerDown={handleResizePointerDown}
         onDoubleClick={() => {
+          paneRef.current?.style.removeProperty('width');
+          paneRef.current?.style.removeProperty('--artifact-open-width');
           setArtifactPaneWidth(null);
           showToast('分屏宽度已重置为默认比例（42%）');
         }}
@@ -288,7 +335,7 @@ export function ArtifactPane() {
 
       <aside
         ref={paneRef}
-        className={`artifact-pane${artifactPaneOpen ? '' : ' hidden'}${dragging ? ' resizing' : ''}`}
+        className={`artifact-pane${artifactPaneOpen ? '' : ' hidden'}${isDraggingRef.current ? ' resizing' : ''}`}
         style={
           artifactPaneWidthPx
             ? ({ '--artifact-open-width': `${artifactPaneWidthPx}px` } as React.CSSProperties)

@@ -103,8 +103,11 @@ export function useSmoothWheelScroll(
       });
     };
 
-    const ro = new ResizeObserver(scheduleSidebarFade);
-    ro.observe(el);
+    let ro: ResizeObserver | null = null;
+    if (options?.isSidebarFade) {
+      ro = new ResizeObserver(scheduleSidebarFade);
+      ro.observe(el);
+    }
 
     let mo: MutationObserver | null = null;
     if (options?.isSidebarFade) {
@@ -117,7 +120,7 @@ export function useSmoothWheelScroll(
         if (hideTimer) clearTimeout(hideTimer);
         if (fadeRafId) cancelAnimationFrame(fadeRafId);
         el.removeEventListener('scroll', onScrollClass);
-        ro.disconnect();
+        ro?.disconnect();
         mo?.disconnect();
       };
     }
@@ -218,7 +221,7 @@ export function useSmoothWheelScroll(
       el.removeEventListener('scroll', onScrollClass);
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('pointerdown', cancel);
-      ro.disconnect();
+      ro?.disconnect();
       mo?.disconnect();
     };
   }, [elRef, options?.isSidebarFade, options?.rebindKey]);

@@ -2504,9 +2504,23 @@ const TurnRow = memo(function TurnRow({
     };
     measure();
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(measure);
+    let rafId = 0;
+    const scheduleMeasure = () => {
+      if (document.body.classList.contains('is-resizing')) return;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        measure();
+      });
+    };
+    const ro = new ResizeObserver(scheduleMeasure);
     ro.observe(el);
-    return () => ro.disconnect();
+    window.addEventListener('qa-split-resize-end', scheduleMeasure);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+      window.removeEventListener('qa-split-resize-end', scheduleMeasure);
+    };
   }, [isEditing, turn.userText]);
 
   useEffect(() => {

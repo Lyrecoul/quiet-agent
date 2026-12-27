@@ -22,6 +22,7 @@
   transition: width var(--duration-base) var(--ease-out), padding var(--duration-base) var(--ease-out);
   user-select: none;
   overflow: hidden;
+  contain: layout style;
 }
 .sidebar.collapsed {
   width: var(--sidebar-collapsed);
@@ -960,6 +961,7 @@
   pointer-events: none;
   overflow: hidden;
   border-radius: inherit;
+  contain: strict;
 }
 .paper-bg-stage {
   position: absolute;

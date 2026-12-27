@@ -974,6 +974,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
 
     const scheduleMeasure = (wakeOnChange: boolean) => {
       if (disposed || measureRafId !== 0) return;
+      if (document.body.classList.contains('is-resizing')) return;
       measureRafId = requestAnimationFrame(() => {
         measureRafId = 0;
         measureAndCompute(wakeOnChange);
@@ -1065,6 +1066,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     };
 
     const onPointerMove = (e: PointerEvent) => {
+      if (document.body.classList.contains('is-resizing')) return;
       const a = animRef.current;
       const snap = snapRef.current;
       if (a.dragging) {

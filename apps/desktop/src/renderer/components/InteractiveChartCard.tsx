@@ -188,14 +188,35 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-    const sync = () => {
-      const w = Math.floor(el.getBoundingClientRect().width);
+    let rafId = 0;
+    let pendingWidth: number | null = null;
+    const flushSync = () => {
+      rafId = 0;
+      const w = Math.floor(pendingWidth ?? el.getBoundingClientRect().width);
+      pendingWidth = null;
       if (w > 120) setContainerWidth(w);
     };
-    sync();
-    const ro = new ResizeObserver(sync);
+    const scheduleSync = (nextWidth?: number) => {
+      if (document.body.classList.contains('is-resizing')) return;
+      if (typeof nextWidth === 'number') {
+        pendingWidth = nextWidth;
+      }
+      if (rafId) return;
+      rafId = requestAnimationFrame(flushSync);
+    };
+    const onSplitResizeEnd = () => scheduleSync();
+    flushSync();
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      scheduleSync(entry ? entry.contentRect.width : undefined);
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    window.addEventListener('qa-split-resize-end', onSplitResizeEnd);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+      window.removeEventListener('qa-split-resize-end', onSplitResizeEnd);
+    };
   }, [showTable]);
 
   const isCartesian =

@@ -128,16 +128,36 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
   useEffect(() => {
     const sc = scrollContainerRef.current;
     if (!sc) return;
-    const syncSize = () => {
-      setNarrowStage(sc.clientWidth < 560);
-      const budget = Math.max(8, Math.min(16, Math.floor((sc.clientHeight - 240) / 14)));
+    const applySize = (width: number, height: number) => {
+      setNarrowStage(width < 560);
+      const budget = Math.max(8, Math.min(16, Math.floor((height - 240) / 14)));
       setMaxRailTicks(budget);
     };
+    const syncSize = () => {
+      if (document.body.classList.contains('is-resizing')) return;
+      applySize(sc.clientWidth, sc.clientHeight);
+    };
     syncSize();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(syncSize);
+    window.addEventListener('qa-split-resize-end', syncSize);
+    if (typeof ResizeObserver === 'undefined') {
+      return () => {
+        window.removeEventListener('qa-split-resize-end', syncSize);
+      };
+    }
+    const ro = new ResizeObserver((entries) => {
+      if (document.body.classList.contains('is-resizing')) return;
+      const entry = entries[0];
+      if (entry) {
+        applySize(entry.contentRect.width, entry.contentRect.height);
+      } else {
+        syncSize();
+      }
+    });
     ro.observe(sc);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('qa-split-resize-end', syncSize);
+    };
   }, [scrollContainerRef]);
 
   // Apply gentle hemispherical arc & top/bottom fade without React re-renders during scroll

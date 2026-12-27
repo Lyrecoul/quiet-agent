@@ -223,7 +223,14 @@ export function useOfficeCaret(
     ta.addEventListener('scroll', onScroll);
     document.addEventListener('selectionchange', onSelectionChange);
 
+    const onSplitResizeEnd = () => {
+      if (ta.clientWidth !== mirrorSyncedWidth) {
+        mirrorSyncedWidth = -1;
+        if (document.activeElement === ta) schedule(true);
+      }
+    };
     const ro = new ResizeObserver(() => {
+      if (document.body.classList.contains('is-resizing')) return;
       // Only snap on horizontal width changes (text reflow / scrollbar toggle),
       // never on pure vertical auto-grow height transitions while typing.
       if (ta.clientWidth !== mirrorSyncedWidth) {
@@ -232,6 +239,7 @@ export function useOfficeCaret(
       }
     });
     ro.observe(ta);
+    window.addEventListener('qa-split-resize-end', onSplitResizeEnd);
 
     // If textarea was already focused before effect mounted, show caret right away
     if (document.activeElement === ta) {
@@ -244,6 +252,7 @@ export function useOfficeCaret(
       if (breatheTimer) clearTimeout(breatheTimer);
       cancelAnimationFrame(rafSync);
       ro.disconnect();
+      window.removeEventListener('qa-split-resize-end', onSplitResizeEnd);
       ta.removeEventListener('focus', onFocus);
       ta.removeEventListener('blur', onBlur);
       ta.removeEventListener('input', onInput);

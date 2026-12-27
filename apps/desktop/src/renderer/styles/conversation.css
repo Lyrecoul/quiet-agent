@@ -10,6 +10,7 @@
   /* Compensate 10px right scrollbar width so reading column shares exact center with composer dock;
      224px bottom breathing room guarantees tall approval cards always clear the composer island + env bar */
   padding: 0 14px 224px 24px;
+  contain: layout style;
 }
 @keyframes stageSlideOutLeft {
   from { opacity: 1; transform: translateX(0); }
@@ -171,6 +172,16 @@ body.sticky-prompt-mode .reading-container.stage-slide-in,
 }
 .turn:last-child {
   min-height: calc(100vh - 220px);
+}
+body:not(.sticky-prompt-mode) .turn:not(:last-child):not(.turn-deferred) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 360px;
+  overflow-clip-margin: 24px;
+}
+body.sticky-prompt-mode .turn:not(:last-child):not(.turn-deferred) .agent-prose {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
+  overflow-clip-margin: 24px;
 }
 .user-row {
   position: relative;
@@ -1318,6 +1329,7 @@ button.trace-web-item-title:hover {
   border: 1px solid var(--border-subtle);
   overflow: hidden;
   font-family: var(--font-sans);
+  contain: content;
 }
 .mermaid-header {
   display: flex;
@@ -2610,6 +2622,7 @@ button.trace-web-item-title:hover {
   border: 1px solid var(--border-subtle);
   overflow: hidden;
   font-family: var(--font-sans);
+  contain: content;
 }
 .code-header {
   display: flex;
