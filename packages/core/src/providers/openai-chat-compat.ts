@@ -12,7 +12,7 @@ import {
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
 import { buildUserMessageTextWithAttachments, getAttachmentImages } from './attachments.js';
 import type { FetchLike } from './openai-responses.js';
-import { fetchWithConnectTimeout, fetchWithTimeout, formatFriendlyNetworkError } from '../shared/http.js';
+import { fetchWithConnectTimeoutManaged, fetchWithTimeout, formatFriendlyNetworkError } from '../shared/http.js';
 
 const DEFAULT_COMPAT_BASE = 'https://api.deepseek.com/v1';
 
@@ -318,7 +318,7 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
       }
     }
 
-    const res = await fetchWithConnectTimeout(
+    const { response: res, cleanup: cleanupConnect } = await fetchWithConnectTimeoutManaged(
       this.fetchImpl,
       `${base}/chat/completions`,
       {
@@ -330,6 +330,7 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
       45_000
     );
 
+    try {
     if (!res.ok) {
       const errText = await res.text();
       yield {
@@ -530,5 +531,8 @@ export class OpenAIChatCompatAdapter implements ProviderAdapter {
 
     yield* finishReasoning();
     yield { type: 'run.completed', runId, conversationId, finishReason: 'stop' };
+    } finally {
+      cleanupConnect();
+    }
   }
 }

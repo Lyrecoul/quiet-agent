@@ -468,7 +468,27 @@ describe('OS command sandbox engine', () => {
     expect(candidates).toContain(
       'C:\\repo\\quiet-agent\\packages\\core\\native\\win-sandbox\\bin\\win32-x64\\quiet-sandbox-win.exe'
     );
-    expect(candidates[candidates.length - 1]).toBe('quiet-sandbox-win.exe');
+    expect(candidates).not.toContain('quiet-sandbox-win.exe');
+
+    const bwrapParentHome = buildBwrapArgs('echo hi', '/home', {
+      allowNetwork: false,
+      supportsNetworkIsolation: true,
+      supportsPidIsolation: true,
+      homeDir: '/home/tester',
+      checkPathExists: (p) =>
+        p === '/home' || p === '/root' || p === '/home/tester/.ssh' || p === '/home/tester/.npmrc',
+    });
+    expect(bwrapParentHome).toContain('/root');
+    const bindIdx = bwrapParentHome.indexOf('--bind');
+    const sshIdx = bwrapParentHome.indexOf('/home/tester/.ssh');
+    expect(bindIdx).toBeGreaterThan(-1);
+    expect(sshIdx).toBeGreaterThan(bindIdx);
+
+    const seatbeltParentHome = buildSeatbeltProfile('/Users', false, '/Users/dev');
+    const allowIdx = seatbeltParentHome.indexOf('(allow file-read* (subpath "/Users"))');
+    const denySshIdx = seatbeltParentHome.indexOf('(deny file-read* (subpath "/Users/dev/.ssh"))');
+    expect(allowIdx).toBeGreaterThan(-1);
+    expect(denySshIdx).toBeGreaterThan(allowIdx);
 
     expect(isLikelySandboxRestrictionError('WSAEACCES: socket forbidden by its access permissions')).toBe(true);
     expect(isLikelySandboxRestrictionError('以一种访问权限不允许的方式做了一个访问套接字的尝试')).toBe(true);

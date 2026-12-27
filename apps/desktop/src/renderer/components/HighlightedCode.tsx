@@ -14,7 +14,7 @@ function renderTokens(tokens: SyntaxToken[]) {
   }
   return tokens.map((tok, idx) =>
     tok.kind === 'plain' ? (
-      <span key={idx}>{tok.text}</span>
+      tok.text
     ) : (
       <span key={idx} className={`syn-${tok.kind}`}>
         {tok.text}
@@ -22,6 +22,20 @@ function renderTokens(tokens: SyntaxToken[]) {
     )
   );
 }
+
+const CodeLine = memo(function CodeLine({
+  tokens,
+  streaming,
+}: {
+  tokens: SyntaxToken[];
+  streaming: boolean;
+}) {
+  return (
+    <span className={streaming ? 'code-line' : undefined} style={{ display: 'block' }}>
+      {renderTokens(tokens)}
+    </span>
+  );
+});
 
 /**
  * Synchronous, zero-flicker syntax-highlighted `<pre>` block compatible with
@@ -33,18 +47,15 @@ export const HighlightedCode = memo(function HighlightedCode({
   streaming = false,
   className,
 }: HighlightedCodeProps) {
-  const tokenizedLines = useMemo(() => tokenizeCodeLines(code, language), [code, language]);
+  const tokenizedLines = useMemo(
+    () => tokenizeCodeLines(code, language, { streaming }),
+    [code, language, streaming]
+  );
 
   return (
     <pre className={className}>
       {tokenizedLines.map((tokens, i) => (
-        <span
-          key={i}
-          className={streaming ? 'code-line' : undefined}
-          style={{ display: 'block' }}
-        >
-          {renderTokens(tokens)}
-        </span>
+        <CodeLine key={i} tokens={tokens} streaming={streaming} />
       ))}
     </pre>
   );

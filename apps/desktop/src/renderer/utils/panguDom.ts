@@ -61,7 +61,10 @@ const IGNORED_CLASSES = [
   'trusted-domain-chip',
   'rule-tool-name',
   'office-caret-mirror',
+  'is-streaming',
+  'stream-chunk',
 ] as const;
+const IGNORED_CLASS_SET = new Set<string>(IGNORED_CLASSES);
 
 const PROSE_BLOCK_TAGS = new Set([
   'P',
@@ -114,8 +117,8 @@ function isIgnoredElement(el: Element): boolean {
 
   const classList = el.classList;
   if (classList.length > 0) {
-    for (let i = 0; i < IGNORED_CLASSES.length; i++) {
-      if (classList.contains(IGNORED_CLASSES[i]!)) return true;
+    for (let i = 0; i < classList.length; i++) {
+      if (IGNORED_CLASS_SET.has(classList[i]!)) return true;
     }
   }
 
@@ -372,10 +375,13 @@ export function installPanguDomAutoSpacing(root: Element = document.body): () =>
           if (state && textNode.nodeValue === state.formatted) {
             continue;
           }
+          const parent = textNode.parentElement;
+          if (parent && isInsideIgnoredAncestor(parent, root)) {
+            continue;
+          }
           dirtyTextNodes.add(textNode);
           // If an inline phrasing element's text changed (e.g. streaming inside <strong> or <code>),
           // re-check its immediate sibling text nodes for boundary spacing.
-          const parent = textNode.parentElement;
           if (parent && INLINE_PHRASING_TAGS.has(parent.tagName)) {
             enqueueInlineNeighbors(parent);
           }
@@ -386,13 +392,16 @@ export function installPanguDomAutoSpacing(root: Element = document.body): () =>
         for (let j = 0; j < added.length; j++) {
           const addedNode = added[j]!;
           if (addedNode.nodeType === Node.TEXT_NODE) {
-            dirtyTextNodes.add(addedNode as Text);
-            hasDirtyText = true;
+            if (!isInsideIgnoredAncestor(addedNode, root)) {
+              dirtyTextNodes.add(addedNode as Text);
+              hasDirtyText = true;
+            }
           } else if (addedNode.nodeType === Node.ELEMENT_NODE) {
             const el = addedNode as Element;
-            if (!isIgnoredElement(el)) {
-              dirtyElements.add(el);
+            if (isIgnoredElement(el) || isInsideIgnoredAncestor(el, root)) {
+              continue;
             }
+            dirtyElements.add(el);
             if (INLINE_PHRASING_TAGS.has(el.tagName)) {
               enqueueInlineNeighbors(el);
               hasDirtyText = true;

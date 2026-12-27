@@ -10,6 +10,7 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { CopyIconMorph } from './CopyIconMorph';
 import { useTransientFlag } from '../hooks/useTransientFlag';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 
 export interface AnalyzedExternalLink {
   rawUrl: string;
@@ -20,7 +21,38 @@ export interface AnalyzedExternalLink {
   isHttpUnencrypted: boolean;
   isIpAddress: boolean;
   isPunycode: boolean;
+  hasUserinfo: boolean;
   spoofedLabelDomain: string | null;
+}
+
+const NON_DOMAIN_FILE_EXTS = new Set([
+  'md', 'markdown', 'mdx', 'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs',
+  'json', 'css', 'scss', 'less', 'html', 'htm', 'xml', 'svg', 'png', 'jpg', 'jpeg',
+  'webp', 'gif', 'pdf', 'docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'csv', 'tsv',
+  'py', 'rs', 'go', 'java', 'kt', 'c', 'h', 'cpp', 'hpp', 'sh', 'bash', 'zsh',
+  'yaml', 'yml', 'toml', 'ini', 'env', 'txt', 'log', 'lock', 'sql', 'vue', 'svelte',
+]);
+
+function detectSpoofedLabelDomain(label: string, targetHost: string): string | null {
+  const cleanLabel = label.trim();
+  if (!cleanLabel) return null;
+
+  const candidateRe = /(?:https?:\/\/)?\b([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?:[/?#:]|\b)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = candidateRe.exec(cleanLabel)) !== null) {
+    const shownHost = match[1]!.toLowerCase();
+    const fullMatch = match[0]!;
+    const hasScheme = /^https?:\/\//i.test(fullMatch);
+    if (!hasScheme) {
+      if (/^v?\d+(?:\.\d+)+$/i.test(shownHost)) continue;
+      const lastLabel = shownHost.split('.').pop() ?? '';
+      if (NON_DOMAIN_FILE_EXTS.has(lastLabel)) continue;
+    }
+    if (shownHost !== targetHost && !targetHost.endsWith(`.${shownHost}`)) {
+      return shownHost;
+    }
+  }
+  return null;
 }
 
 export function analyzeExternalLink(rawUrl: string, label?: string): AnalyzedExternalLink {
@@ -33,21 +65,11 @@ export function analyzeExternalLink(rawUrl: string, label?: string): AnalyzedExt
     const isHttpUnencrypted = protocol === 'http:';
     const isIpAddress = /^(\d{1,3}\.){3}\d{1,3}$/.test(hostname) || hostname.includes(':');
     const isPunycode = hostname.split('.').some((part) => part.startsWith('xn--'));
+    const hasUserinfo = Boolean(parsed.username || parsed.password);
 
-    // Detect link-text spoofing like `[https://github.com](https://evil.test)`
-    let spoofedLabelDomain: string | null = null;
-    if (label && allowedProtocol && hostname) {
-      const cleanLabel = label.trim();
-      const urlLike = /^(?:https?:\/\/)?([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?:[/?#:]|$)/.exec(
-        cleanLabel
-      );
-      if (urlLike) {
-        const shownHost = urlLike[1]!.toLowerCase();
-        if (shownHost !== hostname && !hostname.endsWith(`.${shownHost}`)) {
-          spoofedLabelDomain = shownHost;
-        }
-      }
-    }
+    // Detect link-text spoofing like `[https://github.com](https://evil.test)` or `[Open github.com](https://evil.test)`
+    const spoofedLabelDomain =
+      label && allowedProtocol && hostname ? detectSpoofedLabelDomain(label, hostname) : null;
 
     return {
       rawUrl: parsed.toString(),
@@ -58,6 +80,7 @@ export function analyzeExternalLink(rawUrl: string, label?: string): AnalyzedExt
       isHttpUnencrypted,
       isIpAddress,
       isPunycode,
+      hasUserinfo,
       spoofedLabelDomain,
     };
   } catch {
@@ -70,6 +93,7 @@ export function analyzeExternalLink(rawUrl: string, label?: string): AnalyzedExt
       isHttpUnencrypted: false,
       isIpAddress: false,
       isPunycode: false,
+      hasUserinfo: false,
       spoofedLabelDomain: null,
     };
   }
@@ -85,6 +109,8 @@ export function ExternalLinkModal() {
   const [copied, triggerCopied, clearCopied] = useTransientFlag(1600);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(Boolean(pending), dialogRef, { autoFocus: false });
 
   useEffect(() => {
     if (pending) {
@@ -106,14 +132,16 @@ export function ExternalLinkModal() {
   const info = activeData ? analyzeExternalLink(activeData.url, activeData.label) : null;
   const blocked = Boolean(info && (!info.valid || !info.allowedProtocol));
   const hasHighWarning = Boolean(
-    blocked || info?.spoofedLabelDomain || info?.isPunycode || info?.isIpAddress
+    blocked || info?.spoofedLabelDomain || info?.isPunycode || info?.isIpAddress || info?.hasUserinfo
   );
   const canTrustDomain = Boolean(
     info &&
       !blocked &&
       !info.spoofedLabelDomain &&
+      !info.isIpAddress &&
+      !info.hasUserinfo &&
       info.hostname &&
-      (info.protocol === 'https:' || info.protocol === 'http:')
+      info.protocol === 'https:'
   );
 
   useEffect(() => {
@@ -142,12 +170,14 @@ export function ExternalLinkModal() {
     <div
       className={`modal-backdrop${pending ? ' open' : ''}`}
       aria-hidden={!pending}
+      inert={!pending || undefined}
       onClick={(e) => {
         if (e.target === e.currentTarget) dismissExternalLink();
       }}
     >
       {activeData && info && (
         <div
+          ref={dialogRef}
           className="ext-link-modal elevated-popover"
           role="dialog"
           aria-modal="true"
@@ -194,6 +224,14 @@ export function ExternalLinkModal() {
                 {info.isHttpUnencrypted && <span className="approval-pill warn">非加密 HTTP</span>}
                 {info.isIpAddress && <span className="approval-pill warn">IP 直连</span>}
                 {info.isPunycode && <span className="approval-pill danger">Punycode 域名</span>}
+                {info.hasUserinfo && <span className="approval-pill danger">含账号凭据</span>}
+              </div>
+            )}
+
+            {info.hasUserinfo && (
+              <div className="ext-link-warning-banner">
+                <AlertTriangle size={14} strokeWidth={1.7} style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>链接包含嵌入式账号凭据（user@host），可能用于伪装真实目标域名，请谨慎核对！</span>
               </div>
             )}
 

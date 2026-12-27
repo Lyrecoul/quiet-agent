@@ -1625,6 +1625,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
         const semaphore = new ConcurrencySemaphore(maxParallelTools);
         const eventQueue = new AsyncEventQueue<RunEvent>();
         const orderedResults: Array<ToolResultItem | undefined> = new Array(batch.items.length);
+        const workerErrors: Array<unknown> = [];
         const inFlightPromises: Promise<void>[] = [];
         let abortedInGating = false;
 
@@ -1668,7 +1669,7 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
               if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
                 return;
               }
-              throw err;
+              workerErrors.push(err);
             } finally {
               if (acquired) {
                 semaphore.release();
@@ -1686,12 +1687,9 @@ export async function* runAgentLoop(params: AgentLoopParams): AsyncIterable<RunE
           yield ev;
         }
 
-        const settledWorkers = await Promise.allSettled(inFlightPromises);
-        const workerError = settledWorkers.find(
-          (r): r is PromiseRejectedResult => r.status === 'rejected'
-        );
-        if (workerError && !signal.aborted) {
-          throw workerError.reason;
+        await Promise.allSettled(inFlightPromises);
+        if (workerErrors.length > 0 && !signal.aborted) {
+          throw workerErrors[0];
         }
 
         if (abortedInGating || signal.aborted) {

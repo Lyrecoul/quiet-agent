@@ -10,6 +10,8 @@ import {
   Square,
 } from 'lucide-react';
 import type { ArtifactDoc, WidgetSpec } from '@quiet-agent/core';
+import { useAppStore } from '../store/useAppStore';
+import { buildSandboxedHtmlDocument } from '../utils/sandboxHtml';
 
 export type ArtifactPreviewKind =
   | 'html'
@@ -109,32 +111,31 @@ export function isArtifactTsv(doc: ArtifactDoc): boolean {
    ========================================================================= */
 type HtmlViewport = 'full' | 'desktop' | 'mobile';
 
-function wrapHtmlFragment(raw: string): string {
-  const trimmed = raw.trim();
-  if (/<html[\s>]/i.test(trimmed) || /^<!doctype\s+html/i.test(trimmed)) {
-    return trimmed;
+function readPreviewThemeColors(): { text: string; bg: string; isDark: boolean } {
+  try {
+    const styles = getComputedStyle(document.documentElement);
+    const bg = styles.getPropertyValue('--bg-canvas').trim() || '#ffffff';
+    const text = styles.getPropertyValue('--text-primary').trim() || '#18181b';
+    const isDark = document.documentElement.getAttribute('data-theme') === 'ink';
+    return { text, bg, isDark };
+  } catch {
+    return { text: '#18181b', bg: '#ffffff', isDark: false };
   }
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<style>
-  *, *::before, *::after { box-sizing: border-box; }
-  body {
-    margin: 0;
-    padding: 20px;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    line-height: 1.55;
-    color: #18181b;
-    background: #ffffff;
-  }
-</style>
-</head>
-<body>
-${trimmed}
-</body>
-</html>`;
+}
+
+function wrapHtmlFragment(raw: string, colors: { text: string; bg: string; isDark: boolean }): string {
+  const headStyles = `
+:root { color-scheme: ${colors.isDark ? 'dark' : 'light'}; }
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 20px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  line-height: 1.55;
+  color: ${colors.text};
+  background: ${colors.bg};
+}`;
+  return buildSandboxedHtmlDocument(raw, { headStyles, lang: 'zh-CN' });
 }
 
 export const HtmlLivePreview = memo(function HtmlLivePreview({
@@ -144,10 +145,14 @@ export const HtmlLivePreview = memo(function HtmlLivePreview({
   content: string;
   title: string;
 }) {
+  const theme = useAppStore((s) => s.settings.theme);
   const [viewport, setViewport] = useState<HtmlViewport>('full');
   const [reloadKey, setReloadKey] = useState(0);
 
-  const srcDoc = useMemo(() => wrapHtmlFragment(content), [content]);
+  const srcDoc = useMemo(() => {
+    const colors = readPreviewThemeColors();
+    return wrapHtmlFragment(content, { ...colors, isDark: theme === 'ink' });
+  }, [content, theme]);
 
   return (
     <div className="artifact-preview-shell artifact-html-shell">
@@ -197,7 +202,7 @@ export const HtmlLivePreview = memo(function HtmlLivePreview({
         <iframe
           key={reloadKey}
           title={title}
-          sandbox="allow-scripts allow-forms allow-modals"
+          sandbox="allow-scripts"
           srcDoc={srcDoc}
           className="artifact-html-iframe"
         />
@@ -360,14 +365,26 @@ export const VisualAssetPreview = memo(function VisualAssetPreview({
 /* =========================================================================
    RFC-4180 CSV / TSV Table Preview
    ========================================================================= */
-function parseDelimitedText(text: string, delimiter: string): string[][] {
+const MAX_CSV_BODY_ROWS = 500;
+
+function parseDelimitedText(
+  text: string,
+  delimiter: string,
+  maxRows = MAX_CSV_BODY_ROWS + 1
+): { rows: string[][]; totalRows: number; truncated: boolean } {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
+  let totalRows = 0;
+  let truncated = false;
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
+    if (truncated) {
+      if (ch === '\n') totalRows += 1;
+      continue;
+    }
     if (inQuotes) {
       if (ch === '"') {
         if (text[i + 1] === '"') {
@@ -391,26 +408,36 @@ function parseDelimitedText(text: string, delimiter: string): string[][] {
       if (text[i + 1] === '\n') i += 1;
       row.push(field);
       field = '';
-      if (row.some((cell) => cell.length > 0)) rows.push(row);
+      if (row.some((cell) => cell.length > 0)) {
+        totalRows += 1;
+        if (rows.length < maxRows) rows.push(row);
+        else truncated = true;
+      }
       row = [];
     } else if (ch === '\n') {
       row.push(field);
       field = '';
-      if (row.some((cell) => cell.length > 0)) rows.push(row);
+      if (row.some((cell) => cell.length > 0)) {
+        totalRows += 1;
+        if (rows.length < maxRows) rows.push(row);
+        else truncated = true;
+      }
       row = [];
     } else {
       field += ch;
     }
   }
 
-  row.push(field);
-  if (row.some((cell) => cell.length > 0)) {
-    rows.push(row);
+  if (!truncated) {
+    row.push(field);
+    if (row.some((cell) => cell.length > 0)) {
+      totalRows += 1;
+      if (rows.length < maxRows) rows.push(row);
+      else truncated = true;
+    }
   }
-  return rows;
+  return { rows, totalRows, truncated };
 }
-
-const MAX_CSV_BODY_ROWS = 500;
 
 export const CsvTablePreview = memo(function CsvTablePreview({
   content,
@@ -420,25 +447,25 @@ export const CsvTablePreview = memo(function CsvTablePreview({
   isTsv: boolean;
 }) {
   const parsed = useMemo(
-    () => parseDelimitedText(content, isTsv ? '\t' : ','),
+    () => parseDelimitedText(content, isTsv ? '\t' : ',', MAX_CSV_BODY_ROWS + 1),
     [content, isTsv]
   );
 
-  if (parsed.length === 0) {
+  if (parsed.rows.length === 0) {
     return <div className="artifact-preview-error">表格内容为空</div>;
   }
 
-  const header = parsed[0]!;
-  const allBodyRows = parsed.slice(1);
-  const colCount = Math.max(header.length, ...allBodyRows.slice(0, 100).map((r) => r.length));
-  const visibleRows = allBodyRows.slice(0, MAX_CSV_BODY_ROWS);
-  const truncated = allBodyRows.length > MAX_CSV_BODY_ROWS;
+  const header = parsed.rows[0]!;
+  const visibleRows = parsed.rows.slice(1, MAX_CSV_BODY_ROWS + 1);
+  const colCount = Math.max(header.length, ...visibleRows.map((r) => r.length));
+  const totalBodyRows = Math.max(0, parsed.totalRows - 1);
+  const truncated = parsed.truncated || totalBodyRows > MAX_CSV_BODY_ROWS;
 
   return (
     <div className="artifact-csv-wrap">
       <div className="artifact-preview-bar">
         <span className="artifact-preview-meta mono">
-          {allBodyRows.length} 行 × {colCount} 列{isTsv ? ' · TSV' : ' · CSV'}
+          {totalBodyRows} 行 × {colCount} 列{isTsv ? ' · TSV' : ' · CSV'}
         </span>
         {truncated && (
           <span className="artifact-preview-meta">
@@ -476,28 +503,38 @@ export const CsvTablePreview = memo(function CsvTablePreview({
 /* =========================================================================
    Collapsible JSON Tree Preview (Colored with --syn-* Tokens)
    ========================================================================= */
+const JSON_TREE_PAGE_SIZE = 100;
+const JSON_TREE_MAX_EXPAND_ALL_NODES = 500;
+
 function JsonTreeNode({
   name,
   value,
   depth,
   expandSignal,
+  expandBudget,
 }: {
   name?: string;
   value: unknown;
   depth: number;
   expandSignal: { mode: 'default' | 'all' | 'none'; tick: number };
+  expandBudget?: { remaining: number };
 }) {
   const isArray = Array.isArray(value);
   const isObject = value !== null && typeof value === 'object';
   const [expanded, setExpanded] = useState(() => depth < 2);
+  const [visibleLimit, setVisibleLimit] = useState(JSON_TREE_PAGE_SIZE);
 
   useEffect(() => {
     if (expandSignal.mode === 'all') {
-      setExpanded(true);
+      if (!expandBudget || expandBudget.remaining > 0) {
+        if (expandBudget) expandBudget.remaining -= 1;
+        setExpanded(true);
+      }
     } else if (expandSignal.mode === 'none') {
       setExpanded(depth === 0);
+      setVisibleLimit(JSON_TREE_PAGE_SIZE);
     }
-  }, [expandSignal.mode, expandSignal.tick, depth]);
+  }, [expandSignal.mode, expandSignal.tick, depth, expandBudget]);
 
   if (!isObject) {
     let valNode: React.ReactNode;
@@ -574,15 +611,27 @@ function JsonTreeNode({
       {expanded && entries.length > 0 && (
         <>
           <div className="json-tree-children">
-            {entries.map(([k, v]) => (
+            {entries.slice(0, visibleLimit).map(([k, v]) => (
               <JsonTreeNode
                 key={k}
                 name={isArray ? undefined : k}
                 value={v}
                 depth={depth + 1}
                 expandSignal={expandSignal}
+                expandBudget={expandBudget}
               />
             ))}
+            {entries.length > visibleLimit && (
+              <div className="json-tree-row">
+                <button
+                  type="button"
+                  className="json-tree-summary mono"
+                  onClick={() => setVisibleLimit((n) => n + JSON_TREE_PAGE_SIZE)}
+                >
+                  显示更多（还有 {entries.length - visibleLimit} 项）
+                </button>
+              </div>
+            )}
           </div>
           <div className="json-tree-row">
             <span className="json-tree-spacer" aria-hidden="true" />
@@ -625,6 +674,12 @@ export const JsonTreePreview = memo(function JsonTreePreview({ content }: { cont
       ? `对象 · ${Object.keys(parsed.value as Record<string, unknown>).length} 键`
       : '基础值';
 
+  const expandBudget = useMemo(
+    () => ({ remaining: JSON_TREE_MAX_EXPAND_ALL_NODES }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [expandSignal.tick]
+  );
+
   return (
     <div className="artifact-json-wrap">
       <div className="artifact-preview-bar">
@@ -648,7 +703,12 @@ export const JsonTreePreview = memo(function JsonTreePreview({ content }: { cont
       </div>
 
       <div className="artifact-json-tree mono">
-        <JsonTreeNode value={parsed.value} depth={0} expandSignal={expandSignal} />
+        <JsonTreeNode
+          value={parsed.value}
+          depth={0}
+          expandSignal={expandSignal}
+          expandBudget={expandBudget}
+        />
       </div>
     </div>
   );
@@ -664,10 +724,26 @@ function sanitizeFileName(raw: string): string {
 export function downloadArtifactDoc(doc: ArtifactDoc): void {
   const baseTitle = sanitizeFileName(doc.title);
 
-  if (/^data:image\//i.test(doc.content.trim())) {
+  const trimmedContent = doc.content.trim();
+  const dataImgMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,/i.exec(trimmedContent);
+  if (dataImgMatch) {
+    const mimeSub = dataImgMatch[1]!.toLowerCase().split('/')[1] ?? 'png';
+    const mimeExtMap: Record<string, string> = {
+      png: '.png',
+      jpeg: '.jpg',
+      jpg: '.jpg',
+      webp: '.webp',
+      gif: '.gif',
+      avif: '.avif',
+      bmp: '.bmp',
+      'svg+xml': '.svg',
+      'x-icon': '.ico',
+    };
+    const inferredExt = mimeExtMap[mimeSub] ?? '.png';
+    const hasExt = /\.[a-zA-Z0-9]{1,10}$/.test(baseTitle);
     const link = document.createElement('a');
-    link.href = doc.content.trim();
-    link.download = baseTitle;
+    link.href = trimmedContent;
+    link.download = hasExt ? baseTitle : `${baseTitle}${inferredExt}`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -735,5 +811,5 @@ export function downloadArtifactDoc(doc: ArtifactDoc): void {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 15_000);
 }

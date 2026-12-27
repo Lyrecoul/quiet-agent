@@ -15,7 +15,6 @@ import {
 } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import mermaid from 'mermaid';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import { ChevronDown, ChevronUp, Columns2, CornerDownLeft, Eye } from 'lucide-react';
@@ -40,15 +39,62 @@ import {
 } from '../utils/footnotesMarkdown';
 import { parseLocalFileHref } from '../utils/localLinks';
 
+type MermaidApi = (typeof import('mermaid'))['default'];
+let mermaidModulePromise: Promise<MermaidApi> | null = null;
+let mermaidRenderQueue: Promise<void> = Promise.resolve();
 let lastMermaidIsDark: boolean | null = null;
-function ensureMermaidInit(isDark: boolean) {
+
+function loadMermaid(): Promise<MermaidApi> {
+  if (!mermaidModulePromise) {
+    mermaidModulePromise = import('mermaid').then((m) => m.default);
+  }
+  return mermaidModulePromise;
+}
+
+function resolveMermaidFontFamily(): string {
+  try {
+    const val = getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim();
+    if (val) return val;
+  } catch {
+    // ignore
+  }
+  return 'Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+}
+
+function ensureMermaidInit(mermaidApi: MermaidApi, isDark: boolean) {
   if (lastMermaidIsDark === isDark) return;
   lastMermaidIsDark = isDark;
-  mermaid.initialize({
+  mermaidApi.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
     theme: isDark ? 'dark' : 'neutral',
-    fontFamily: 'var(--font-sans)',
+    fontFamily: resolveMermaidFontFamily(),
+  });
+}
+
+function normalizeMermaidSvgForImg(rawSvg: string): string {
+  const trimmed = rawSvg.trim();
+  if (/<svg\b[^>]*\bxmlns\s*=/i.test(trimmed)) return trimmed;
+  return trimmed.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+}
+
+function enqueueMermaidRender(
+  id: string,
+  source: string,
+  isDark: boolean
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const run = async () => {
+      try {
+        const mermaidApi = await loadMermaid();
+        ensureMermaidInit(mermaidApi, isDark);
+        const { svg } = await mermaidApi.render(id, source);
+        resolve(normalizeMermaidSvgForImg(svg));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    mermaidRenderQueue = mermaidRenderQueue.then(run, run);
   });
 }
 
@@ -357,7 +403,7 @@ function WaterfallBlock({ delayMs, children }: { delayMs: number; children: Reac
   );
 }
 
-function MermaidCard({
+const MermaidCard = memo(function MermaidCard({
   source,
   drafting,
 }: {
@@ -369,8 +415,22 @@ function MermaidCard({
   const uid = useId().replace(/:/g, '');
   const [showSource, setShowSource] = useState(false);
   const [svgHtml, setSvgHtml] = useState<string | null>(null);
+  const [svgBlobUrl, setSvgBlobUrl] = useState<string | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [copied, triggerCopied] = useTransientFlag(1600);
+
+  useEffect(() => {
+    if (!svgHtml) {
+      setSvgBlobUrl(null);
+      return;
+    }
+    const blob = new Blob([svgHtml], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    setSvgBlobUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [svgHtml]);
 
   const handleCopy = async () => {
     try {
@@ -398,22 +458,20 @@ function MermaidCard({
     }
 
     let cancelled = false;
-    ensureMermaidInit(isDark);
-    void (async () => {
-      try {
-        const { svg } = await mermaid.render(`mmd_${uid}_${hashStableId(cacheKey)}`, trimmed);
+    void enqueueMermaidRender(`mmd_${uid}_${hashStableId(cacheKey)}`, trimmed, isDark)
+      .then((svg) => {
         setCachedMermaidSvg(cacheKey, svg);
         if (!cancelled) {
           setSvgHtml(svg);
           setRenderError(null);
         }
-      } catch (err) {
+      })
+      .catch((err) => {
         if (!cancelled) {
           setSvgHtml(null);
           setRenderError(err instanceof Error ? err.message : 'Mermaid 语法解析失败');
         }
-      }
-    })();
+      });
     return () => {
       cancelled = true;
     };
@@ -512,12 +570,18 @@ function MermaidCard({
           >
             Mermaid 渲染失败：{renderError}
           </div>
-        ) : svgHtml ? (
+        ) : svgBlobUrl ? (
           <div
             className="mermaid-svg-wrap"
             style={{ display: 'flex', justifyContent: 'center', overflowX: 'auto' }}
-            dangerouslySetInnerHTML={{ __html: svgHtml }}
-          />
+          >
+            <img
+              src={svgBlobUrl}
+              alt="Mermaid diagram"
+              style={{ maxWidth: '100%', height: 'auto', display: 'block' }}
+              draggable={false}
+            />
+          </div>
         ) : (
           <span className="shimmer" style={{ fontSize: 12 }}>
             正在显影图表…
@@ -528,9 +592,9 @@ function MermaidCard({
       <pre className="mermaid-source">{source}</pre>
     </div>
   );
-}
+});
 
-function MathInline({ tex }: { tex: string }) {
+const MathInline = memo(function MathInline({ tex }: { tex: string }) {
   const html = useMemo(() => {
     try {
       return katex.renderToString(tex, {
@@ -562,13 +626,25 @@ function MathInline({ tex }: { tex: string }) {
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );
-}
+});
 
-function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
+const MathBlock = memo(function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
   const [copied, triggerCopied] = useTransientFlag(1600);
+  const [throttledTex, setThrottledTex] = useState(tex);
+
+  useEffect(() => {
+    if (!drafting) {
+      setThrottledTex(tex);
+      return;
+    }
+    const timer = window.setTimeout(() => setThrottledTex(tex), 150);
+    return () => window.clearTimeout(timer);
+  }, [tex, drafting]);
+
+  const effectiveTex = drafting ? throttledTex : tex;
 
   const rendered = useMemo(() => {
-    const clean = tex.trim();
+    const clean = effectiveTex.trim();
     if (!clean) return { html: null as string | null, incomplete: true };
     if (drafting) {
       try {
@@ -598,7 +674,7 @@ function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
     } catch {
       return { html: null, incomplete: true };
     }
-  }, [tex, drafting]);
+  }, [effectiveTex, drafting]);
 
   const handleCopy = async () => {
     try {
@@ -642,7 +718,7 @@ function MathBlock({ tex, drafting }: { tex: string; drafting?: boolean }) {
       )}
     </div>
   );
-}
+});
 
 function CodeCard({ language, code, streaming }: { language: string; code: string; streaming?: boolean }) {
   const openArtifact = useAppStore((s) => s.openArtifact);
@@ -1052,6 +1128,60 @@ function MdLink({ href, children }: { href?: string; children?: ReactNode }) {
   );
 }
 
+function MdImage({ src, alt }: { src?: string; alt?: string }) {
+  const raw = (src ?? '').trim();
+  if (!raw) return null;
+  if (/^(?:data:image\/|blob:)/i.test(raw)) {
+    return (
+      <img
+        src={raw}
+        alt={alt ?? ''}
+        style={{ maxWidth: '100%', height: 'auto', borderRadius: 'var(--radius-sm)' }}
+        loading="lazy"
+      />
+    );
+  }
+  const label = alt?.trim() || raw;
+  let hostLabel = '';
+  try {
+    hostLabel = new URL(raw).hostname;
+  } catch {
+    hostLabel = raw.slice(0, 48);
+  }
+  return (
+    <button
+      type="button"
+      className="md-link md-link-local"
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 6,
+        padding: '3px 9px',
+        fontSize: 12.5,
+        border: '1px solid var(--border-subtle)',
+        borderRadius: 'var(--radius-sm)',
+        background: 'var(--bg-surface)',
+        color: 'var(--text-secondary)',
+        cursor: 'pointer',
+      }}
+      title={`已阻止自动加载外部图片以防止信息泄露，点击在系统浏览器查看：${raw}`}
+      onClick={() => {
+        if (/^https?:/i.test(raw)) {
+          useAppStore.getState().requestOpenExternalLink(raw, label);
+        }
+      }}
+    >
+      <Eye size={13} strokeWidth={1.6} />
+      <span>{alt?.trim() ? `外部图片：${alt.trim()}` : '外部图片'}</span>
+      {hostLabel && (
+        <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+          {hostLabel}
+        </span>
+      )}
+    </button>
+  );
+}
+
 const STATIC_MD_COMPONENTS: Components = {
   p: MdParagraph,
   h1: MdH1,
@@ -1061,6 +1191,7 @@ const STATIC_MD_COMPONENTS: Components = {
   ul: MdUl,
   ol: MdOl,
   a: MdLink,
+  img: MdImage,
   table: MdTable,
   pre: MdPre,
   code: MdCode,
@@ -1446,12 +1577,21 @@ export const MarkdownProse = memo(function MarkdownProse({
     [scopeId, footnotes.byId, registerRef, unregisterRef, onJumpToFootnote]
   );
 
+  const preprocessedFootnotes = useMemo(
+    () =>
+      footnotes.items.map((item) => ({
+        ...item,
+        processedContent: preprocessMathMarkdown(item.content),
+      })),
+    [footnotes.items]
+  );
+
   const footnotesSection =
-    footnotes.items.length > 0 ? (
+    preprocessedFootnotes.length > 0 ? (
       <section className="md-footnotes" aria-label="注释">
         <div className="md-footnotes-title">注释</div>
         <ol className="md-fn-list">
-          {footnotes.items.map((item) => (
+          {preprocessedFootnotes.map((item) => (
             <li
               key={item.id}
               id={`fn-${scopeId}-${toSafeDomKey(item.id)}`}
@@ -1467,7 +1607,7 @@ export const MarkdownProse = memo(function MarkdownProse({
                 {item.index}
               </button>
               <div className="md-fn-body">
-                <SingleMarkdownBlock content={preprocessMathMarkdown(item.content)} />
+                <SingleMarkdownBlock content={item.processedContent} />
               </div>
               <button
                 type="button"

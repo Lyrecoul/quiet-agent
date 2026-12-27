@@ -25,7 +25,7 @@ function renderStatusIcon(status: TodoItemStatus, isLiveTurn: boolean) {
         return <Circle size={14} strokeWidth={1.6} className="todo-status-ico pending" />;
       }
       return (
-        <span className="todo-pulse-grid" aria-label="进行中">
+        <span className="todo-pulse-grid" role="status" aria-label="进行中">
           <span />
           <span />
           <span />

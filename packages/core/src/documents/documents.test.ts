@@ -365,6 +365,15 @@ describe('LocalDocumentStore context budgeting, on-demand reading & PDF renderin
       allowedDocIds: ['doc_other'],
     });
     expect(denied.isError).toBe(true);
+
+    // Rejects access when allowedDocIds is an empty array (conversation with zero attachments)
+    const deniedEmpty = await store.readPages({
+      docIdOrName: docId,
+      startPage: 1,
+      supportsVision: true,
+      allowedDocIds: [],
+    });
+    expect(deniedEmpty.isError).toBe(true);
   });
 
   it('parses a real multi-page PDF and renders pages via Poppler when installed', async () => {

@@ -1,14 +1,21 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { ArchiveRestore, Check, ChevronDown, Folder, GitBranch, PanelLeft, PanelRight, Pencil, Plus, Sparkles } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { formatModShortcut } from '../utils/platform';
 
-export function Topbar() {
+export const Topbar = memo(function Topbar() {
   const projects = useAppStore((s) => s.projects);
   const conversations = useAppStore((s) => s.conversations);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
   const activeConvId = useAppStore((s) => s.activeConvId);
-  const artifacts = useAppStore((s) => s.artifacts);
+  const convArtifactCount = useAppStore((s) => {
+    if (!s.activeConvId) return 0;
+    let count = 0;
+    for (const a of Object.values(s.artifacts)) {
+      if (a.conversationId === s.activeConvId) count += 1;
+    }
+    return count;
+  });
   const activePopover = useAppStore((s) => s.activePopover);
   const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
   const zenMode = useAppStore((s) => s.zenMode);
@@ -26,9 +33,6 @@ export function Topbar() {
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
   const activeConv = conversations.find((c) => c.id === activeConvId) ?? null;
-  const convArtifactCount = activeConvId
-    ? Object.values(artifacts).filter((a) => a.conversationId === activeConvId).length
-    : 0;
   const displayTitle = activeConv ? activeConv.title : '新对话';
   const isGeneratingTitle = Boolean(activeConv && generatingTitleConvIds[activeConv.id]);
 
@@ -132,6 +136,8 @@ export function Topbar() {
               type="button"
               className={`bc-project-btn${projectMenuOpen ? ' open' : ''}`}
               title="切换项目工作区"
+              aria-label="切换项目工作区"
+              aria-expanded={projectMenuOpen}
               onClick={(e) => {
                 e.stopPropagation();
                 setActivePopover(projectMenuOpen ? null : 'project');
@@ -355,6 +361,8 @@ export function Topbar() {
         <button
           type="button"
           className={`canvas-icon-btn topbar-artifact-btn${artifactPaneOpen ? ' active' : ''}`}
+          aria-label="切换右侧产物分屏"
+          aria-pressed={artifactPaneOpen}
           title={
             convArtifactCount > 0
               ? `切换右侧产物分屏 · 当前会话 ${convArtifactCount} 项 (${formatModShortcut('\\')})`
@@ -370,4 +378,4 @@ export function Topbar() {
       </div>
     </header>
   );
-}
+});

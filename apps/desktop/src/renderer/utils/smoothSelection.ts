@@ -694,6 +694,12 @@ export function installSmoothSelectionBackdrop(): () => void {
     const hasActiveSelection = Boolean(sel && !sel.isCollapsed && sel.rangeCount > 0);
     if (pills.length === 0 && !hasActiveSelection) return;
 
+    if (e?.type === 'scroll' && e.target instanceof Node && currentHost) {
+      if (!e.target.contains(currentHost) && !currentHost.contains(e.target)) {
+        return;
+      }
+    }
+
     // Native GPU compositor scroll: skip DOM reads/writes when anchored inside the scrolling host
     // and no culled offscreen blocks or nested overflow scrollers need refreshing.
     if (

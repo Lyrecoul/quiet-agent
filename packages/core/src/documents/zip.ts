@@ -134,7 +134,7 @@ export function parseZipArchive(input: Buffer | Uint8Array): ZipArchive {
       throw new ZipValidationError('文档解压后总体积超过安全上限（80 MB），疑似异常压缩包');
     }
     if (
-      uncompressedSize > 1024 * 1024 &&
+      uncompressedSize > 64 * 1024 &&
       compressedSize > 0 &&
       uncompressedSize / compressedSize > MAX_COMPRESSION_RATIO
     ) {
@@ -190,9 +190,23 @@ export function readZipEntryBuffer(archive: ZipArchive, rawName: string): Buffer
     return Buffer.from(slice);
   }
   if (meta.compressionMethod === 8) {
-    const out = inflateRawSync(slice, { maxOutputLength: MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES });
+    const remainingBudget = MAX_TOTAL_UNCOMPRESSED_BYTES - archive.actualTotalInflatedBytes;
+    if (remainingBudget <= 0) {
+      throw new ZipValidationError('文档累计解压体积超过安全上限（80 MB），已拦截解析');
+    }
+    const maxOutputLength = Math.min(MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES, remainingBudget);
+    let out: Buffer;
+    try {
+      out = inflateRawSync(slice, { maxOutputLength });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ERR_BUFFER_TOO_LARGE' || err instanceof RangeError) {
+        throw new ZipValidationError(`ZIP 条目「${name}」解压体积超过安全上限，已拦截解析`);
+      }
+      throw new ZipValidationError(`ZIP 条目「${name}」解压失败，文件可能已损坏`);
+    }
     if (
-      out.length > 1024 * 1024 &&
+      out.length > 64 * 1024 &&
       meta.compressedSize > 0 &&
       out.length / meta.compressedSize > MAX_COMPRESSION_RATIO
     ) {

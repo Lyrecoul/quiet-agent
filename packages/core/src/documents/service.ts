@@ -2,7 +2,9 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { estimateTextTokens } from '../context/compaction.js';
 import type {
@@ -253,7 +255,10 @@ export class LocalDocumentStore {
       return { error: '请提供有效的 doc_id 或文档文件名。' };
     }
 
-    if (allowedDocIds && allowedDocIds.length > 0) {
+    if (allowedDocIds !== undefined) {
+      if (allowedDocIds.length === 0) {
+        return { error: '当前对话没有附加文档，无权访问其他会话的文档缓存。' };
+      }
       // Exact docId match inside allowed list
       if (allowedDocIds.includes(raw)) {
         const index = this.loadIndex(raw);
@@ -293,7 +298,10 @@ export class LocalDocumentStore {
       return { error: '请提供有效的 doc_id 或文档文件名。' };
     }
 
-    if (allowedDocIds && allowedDocIds.length > 0) {
+    if (allowedDocIds !== undefined) {
+      if (allowedDocIds.length === 0) {
+        return { error: '当前对话没有附加文档，无权访问其他会话的文档缓存。' };
+      }
       if (allowedDocIds.includes(raw)) {
         const index = await this.loadIndexAsync(raw);
         if (!index) {
@@ -337,14 +345,19 @@ export class LocalDocumentStore {
     await writeFile(originalPath, validated.buffer);
 
     let parsed: ParsedDocumentResult;
-    if (validated.format === 'pdf') {
-      parsed = await parsePdfFile(originalPath, validated.buffer);
-    } else if (validated.format === 'docx') {
-      parsed = parseDocxArchive(validated.zipArchive!, opts.fileName);
-    } else if (validated.format === 'pptx') {
-      parsed = parsePptxArchive(validated.zipArchive!, opts.fileName);
-    } else {
-      parsed = parseXlsxArchive(validated.zipArchive!, opts.fileName);
+    try {
+      if (validated.format === 'pdf') {
+        parsed = await parsePdfFile(originalPath, validated.buffer);
+      } else if (validated.format === 'docx') {
+        parsed = parseDocxArchive(validated.zipArchive!, opts.fileName);
+      } else if (validated.format === 'pptx') {
+        parsed = parsePptxArchive(validated.zipArchive!, opts.fileName);
+      } else {
+        parsed = parseXlsxArchive(validated.zipArchive!, opts.fileName);
+      }
+    } catch (err) {
+      await rm(docDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
     }
 
     const soffice = await findSofficeBinary();
@@ -533,6 +546,8 @@ export class LocalDocumentStore {
     return lines.join('\n');
   }
 
+  private readonly sofficeInFlight = new Map<string, Promise<string | null>>();
+
   private async ensureOfficeConvertedPdf(
     index: PersistedDocumentIndex,
     signal?: AbortSignal
@@ -542,26 +557,48 @@ export class LocalDocumentStore {
       const p = join(docDir, index.convertedPdfFile);
       if (await fileExistsAsync(p)) return p;
     }
+    const existing = this.sofficeInFlight.get(index.docId);
+    if (existing) {
+      return existing;
+    }
     const soffice = await findSofficeBinary();
     if (!soffice || signal?.aborted) return null;
 
-    const srcPath = join(docDir, index.originalFile);
-    try {
-      await execFileAsync(
-        soffice,
-        ['--headless', '--convert-to', 'pdf', '--outdir', docDir, srcPath],
-        { timeout: 45_000, signal, windowsHide: true }
-      );
-      const expected = join(docDir, 'source.pdf');
-      if (await fileExistsAsync(expected)) {
-        index.convertedPdfFile = 'source.pdf';
-        await atomicWriteJsonAsync(join(docDir, 'index.json'), index);
-        return expected;
+    const task = (async () => {
+      const srcPath = join(docDir, index.originalFile);
+      const profileDir = join(tmpdir(), `qa-soffice-${randomUUID()}`);
+      try {
+        await mkdir(profileDir, { recursive: true, mode: 0o700 });
+        const profileUri = pathToFileURL(profileDir).href;
+        await execFileAsync(
+          soffice,
+          [
+            `-env:UserInstallation=${profileUri}`,
+            '--headless',
+            '--convert-to',
+            'pdf',
+            '--outdir',
+            docDir,
+            srcPath,
+          ],
+          { timeout: 45_000, signal, windowsHide: true }
+        );
+        const expected = join(docDir, 'source.pdf');
+        if (await fileExistsAsync(expected)) {
+          index.convertedPdfFile = 'source.pdf';
+          await atomicWriteJsonAsync(join(docDir, 'index.json'), index);
+          return expected;
+        }
+      } catch {
+        // fall through to HTML / embedded image renderers
+      } finally {
+        this.sofficeInFlight.delete(index.docId);
+        await rm(profileDir, { recursive: true, force: true }).catch(() => {});
       }
-    } catch {
-      // fall through to HTML / embedded image renderers
-    }
-    return null;
+      return null;
+    })();
+    this.sofficeInFlight.set(index.docId, task);
+    return task;
   }
 
   private async renderPagesInternal(

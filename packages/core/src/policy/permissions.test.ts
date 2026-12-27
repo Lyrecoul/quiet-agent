@@ -280,4 +280,38 @@ describe('permission policy engine', () => {
     });
     expect(deniedBypass.action).toBe('deny');
   });
+
+  it('catches absolute sensitive paths, dangerous find/dd flags, path traversal rules, and interpreter eval prefixes', () => {
+    expect(analyzeCommandRisk('cat /home/alice/.ssh/id_rsa').flags).toContain('sensitive_path');
+    expect(analyzeCommandRisk('cat /Users/alice/.aws/credentials').flags).toContain('sensitive_path');
+    expect(analyzeCommandRisk('find . -name "*.tmp" -ok rm {} \\;').hardBlockedFromAutoApprove).toBe(true);
+    expect(analyzeCommandRisk('dd of=/dev/sda if=/dev/zero').hardBlockedFromAutoApprove).toBe(true);
+
+    expect(extractCommandPrefix('python3 -c "print(1)"')).toBeUndefined();
+    expect(extractCommandPrefix('git -c core.sshCommand=evil status')).toBeUndefined();
+    expect(extractCommandPrefix('node -e "process.exit(0)"')).toBeUndefined();
+
+    const rules: ApprovalRule[] = [
+      { id: 'r_allow_src', action: 'allow', toolName: 'write_file', pattern: 'src', createdAt: new Date().toISOString() },
+      { id: 'r_deny_env', action: 'deny', toolName: 'read_file', pattern: '.env', createdAt: new Date().toISOString() },
+    ];
+    expect(
+      evaluateToolPermission({
+        preset: 'default',
+        toolName: 'write_file',
+        riskLevel: 'write',
+        args: { path: 'src/../.env' },
+        persistentRules: rules,
+      }).action
+    ).toBe('ask');
+    expect(
+      evaluateToolPermission({
+        preset: 'default',
+        toolName: 'read_file',
+        riskLevel: 'read',
+        args: { path: 'src/../.env' },
+        persistentRules: rules,
+      }).action
+    ).toBe('deny');
+  });
 });

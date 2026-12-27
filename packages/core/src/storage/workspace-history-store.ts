@@ -318,6 +318,10 @@ export class WorkspaceHistoryStore {
   private readonly deletedConversationIds = new Set<string>();
   private readonly knownBlobIds = new Set<string>();
   private readonly recentlyWrittenBlobIds = new Map<string, number>();
+  private indexFlushRetries = 0;
+  private readonly shardFlushRetries = new Map<string, number>();
+  private gcInProgress = false;
+  private readonly gcWriteBarrierBlobIds = new Set<string>();
 
   constructor(rootDir: string, options?: WorkspaceHistoryStoreOptions) {
     this.rootDir = rootDir;
@@ -458,8 +462,19 @@ export class WorkspaceHistoryStore {
       renameSyncWithRetry(tmp, blobPath);
     }
 
+    const now = Date.now();
     this.knownBlobIds.add(blobId);
-    this.recentlyWrittenBlobIds.set(blobId, Date.now());
+    this.recentlyWrittenBlobIds.set(blobId, now);
+    if (this.gcInProgress) {
+      this.gcWriteBarrierBlobIds.add(blobId);
+    }
+    if (this.recentlyWrittenBlobIds.size > 512) {
+      for (const [id, ts] of this.recentlyWrittenBlobIds) {
+        if (now - ts >= RECENT_BLOB_GRACE_MS) {
+          this.recentlyWrittenBlobIds.delete(id);
+        }
+      }
+    }
     return blobId;
   }
 
@@ -805,6 +820,7 @@ export class WorkspaceHistoryStore {
         this.indexSaveDueAt = 0;
         void this.flushIndexAsync({ drainAll: false });
       }, delayMs);
+      this.indexSaveTimer.unref?.();
     }
   }
 
@@ -838,11 +854,18 @@ export class WorkspaceHistoryStore {
           }
           await renameAsyncWithRetry(tmp, this.indexPath);
           this.indexPersistedGen = Math.max(this.indexPersistedGen, targetGen);
+          this.indexFlushRetries = 0;
         } catch (err) {
           console.error('[storage] flushIndexAsync failed:', err);
           await unlink(tmp).catch(() => {});
           this.indexDirty = true;
-          this.scheduleIndexSave(3_000);
+          this.indexFlushRetries += 1;
+          if (this.indexFlushRetries <= 5) {
+            const backoff = Math.min(30_000, 3_000 * 2 ** (this.indexFlushRetries - 1));
+            this.scheduleIndexSave(backoff);
+          } else {
+            console.error('[storage] flushIndexAsync exceeded max retries (5); pausing automatic retries.');
+          }
           return;
         }
       } while (drainAll && (this.indexDirty || this.indexPersistedGen < this.indexWriteGen));
@@ -856,6 +879,7 @@ export class WorkspaceHistoryStore {
             this.indexSaveDueAt = 0;
             void this.flushIndexAsync({ drainAll: false });
           }, delay);
+          this.indexSaveTimer.unref?.();
         }
       }
     })().finally(() => {
@@ -913,6 +937,7 @@ export class WorkspaceHistoryStore {
         shard.saveDueAt = 0;
         void this.flushShardAsync(shard, { drainAll: false });
       }, delayMs);
+      shard.saveTimer.unref?.();
     }
   }
 
@@ -969,12 +994,26 @@ export class WorkspaceHistoryStore {
             break;
           }
           await renameAsyncWithRetry(tmp, shardPath);
+          if (this.deletedConversationIds.has(shard.conversationId)) {
+            await unlink(shardPath).catch(() => {});
+            break;
+          }
           shard.persistedGen = Math.max(shard.persistedGen, targetGen);
+          this.shardFlushRetries.delete(shard.conversationId);
         } catch (err) {
           console.error(`[storage] flushShardAsync(${shard.conversationId}) failed:`, err);
           await unlink(tmp).catch(() => {});
           shard.dirty = true;
-          this.scheduleShardSave(shard, 3_000);
+          const retries = (this.shardFlushRetries.get(shard.conversationId) ?? 0) + 1;
+          this.shardFlushRetries.set(shard.conversationId, retries);
+          if (retries <= 5) {
+            const backoff = Math.min(30_000, 3_000 * 2 ** (retries - 1));
+            this.scheduleShardSave(shard, backoff);
+          } else {
+            console.error(
+              `[storage] flushShardAsync(${shard.conversationId}) exceeded max retries (5); pausing automatic retries.`
+            );
+          }
           return;
         }
       } while (
@@ -1476,13 +1515,21 @@ export class WorkspaceHistoryStore {
     onlyBlobIds?: ReadonlySet<string>;
     minAgeMs?: number;
   }): Promise<string[]> {
-    const referencedBlobIds =
-      options?.referencedBlobIds ?? (await this.collectReferencedAssets()).blobIds;
+    this.gcInProgress = true;
+    this.gcWriteBarrierBlobIds.clear();
+    let referencedBlobIds: ReadonlySet<string>;
+    try {
+      referencedBlobIds =
+        options?.referencedBlobIds ?? (await this.collectReferencedAssets()).blobIds;
+    } finally {
+      this.gcInProgress = false;
+    }
 
     let entries;
     try {
       entries = await readdir(this.blobsDir, { withFileTypes: true });
     } catch (err) {
+      this.gcWriteBarrierBlobIds.clear();
       if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
         return [];
       }
@@ -1497,7 +1544,7 @@ export class WorkspaceHistoryStore {
       if (!ent.isFile()) continue;
       const blobId = ent.name;
       if (!BLOB_ID_RE.test(blobId)) continue;
-      if (referencedBlobIds.has(blobId)) continue;
+      if (referencedBlobIds.has(blobId) || this.gcWriteBarrierBlobIds.has(blobId)) continue;
       if (options?.onlyBlobIds && !options.onlyBlobIds.has(blobId)) continue;
 
       const recentlyWrittenAt = this.recentlyWrittenBlobIds.get(blobId);
@@ -1531,6 +1578,7 @@ export class WorkspaceHistoryStore {
       }
     }
 
+    this.gcWriteBarrierBlobIds.clear();
     return removed;
   }
 

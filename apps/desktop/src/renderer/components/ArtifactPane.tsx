@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Braces,
@@ -42,17 +42,22 @@ type ArtifactViewMode = 'preview' | 'source' | 'diff';
 function renderDocFormatIcon(doc: ArtifactDoc, size = 12.5) {
   if (doc.kind === 'chart') return <BarChart3 size={size} strokeWidth={1.6} />;
   if (doc.kind === 'widget') return <SlidersHorizontal size={size} strokeWidth={1.6} />;
-  const pk = detectArtifactPreviewKind(doc);
-  if (pk === 'html') return <Globe size={size} strokeWidth={1.6} />;
-  if (pk === 'svg' || pk === 'image') return <ImageIcon size={size} strokeWidth={1.6} />;
-  if (pk === 'csv') return <Table2 size={size} strokeWidth={1.6} />;
-  if (pk === 'json') return <Braces size={size} strokeWidth={1.6} />;
-  if (pk === 'mermaid') return <GitFork size={size} strokeWidth={1.6} />;
-  if (pk === 'markdown') return <FileText size={size} strokeWidth={1.6} />;
+  const ext = (doc.filePath ?? doc.title ?? '').split('.').pop()?.toLowerCase() ?? '';
+  const lang = (doc.language ?? '').toLowerCase();
+  if (ext === 'html' || ext === 'htm' || lang === 'html') return <Globe size={size} strokeWidth={1.6} />;
+  if (doc.kind === 'image' || ext === 'svg' || lang === 'svg' || ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp', 'ico'].includes(ext)) {
+    return <ImageIcon size={size} strokeWidth={1.6} />;
+  }
+  if (ext === 'csv' || ext === 'tsv' || lang === 'csv' || lang === 'tsv') return <Table2 size={size} strokeWidth={1.6} />;
+  if (ext === 'json' || lang === 'json') return <Braces size={size} strokeWidth={1.6} />;
+  if (ext === 'mmd' || ext === 'mermaid' || lang === 'mermaid') return <GitFork size={size} strokeWidth={1.6} />;
+  if (doc.kind === 'markdown' || ext === 'md' || ext === 'markdown' || ext === 'mdx' || lang === 'markdown') {
+    return <FileText size={size} strokeWidth={1.6} />;
+  }
   return <Code2 size={size} strokeWidth={1.6} />;
 }
 
-export function ArtifactPane() {
+export const ArtifactPane = memo(function ArtifactPane() {
   const activeConvId = useAppStore((s) => s.activeConvId);
   const artifacts = useAppStore((s) => s.artifacts);
   const openArtifactIds = useAppStore((s) => s.openArtifactIds);
@@ -88,6 +93,22 @@ export function ArtifactPane() {
   useSmoothWheelScroll(bodyRef);
 
   const activeDoc = activeArtifactId ? artifacts[activeArtifactId] : null;
+  const parsedChartSpec = useMemo<ChartSpec | null>(() => {
+    if (!activeDoc || activeDoc.kind !== 'chart') return null;
+    try {
+      return JSON.parse(activeDoc.content) as ChartSpec;
+    } catch {
+      return null;
+    }
+  }, [activeDoc]);
+  const parsedWidgetSpec = useMemo<WidgetSpec | null>(() => {
+    if (!activeDoc || activeDoc.kind !== 'widget') return null;
+    try {
+      return JSON.parse(activeDoc.content) as WidgetSpec;
+    } catch {
+      return null;
+    }
+  }, [activeDoc]);
   const activePreviewKind = useMemo(
     () => (activeDoc ? detectArtifactPreviewKind(activeDoc) : null),
     [activeDoc]
@@ -322,7 +343,10 @@ export function ArtifactPane() {
     <>
       <div
         ref={resizerRef}
-        className={`split-resizer${artifactPaneOpen ? '' : ' hidden'}${isDraggingRef.current ? ' dragging' : ''}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整产物分屏宽度"
+        className={`split-resizer${artifactPaneOpen ? '' : ' hidden'}`}
         title="左右拖动调整分屏宽度（双击重置比例）"
         onPointerDown={handleResizePointerDown}
         onDoubleClick={() => {
@@ -335,7 +359,9 @@ export function ArtifactPane() {
 
       <aside
         ref={paneRef}
-        className={`artifact-pane${artifactPaneOpen ? '' : ' hidden'}${isDraggingRef.current ? ' resizing' : ''}`}
+        aria-hidden={!artifactPaneOpen}
+        inert={!artifactPaneOpen || undefined}
+        className={`artifact-pane${artifactPaneOpen ? '' : ' hidden'}`}
         style={
           artifactPaneWidthPx
             ? ({ '--artifact-open-width': `${artifactPaneWidthPx}px` } as React.CSSProperties)
@@ -525,41 +551,27 @@ export function ArtifactPane() {
                   </div>
                 ) : activeDoc.kind === 'chart' ? (
                   <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.title}>
-                    {(() => {
-                      try {
-                        const parsed = JSON.parse(activeDoc.content) as ChartSpec;
-                        return (
-                          <InteractiveChartCard
-                            spec={parsed}
-                            artifactId={activeDoc.id}
-                            inSplitPane
-                          />
-                        );
-                      } catch {
-                        return (
-                          <pre className="trace-tool-output mono">{activeDoc.content}</pre>
-                        );
-                      }
-                    })()}
+                    {parsedChartSpec ? (
+                      <InteractiveChartCard
+                        spec={parsedChartSpec}
+                        artifactId={activeDoc.id}
+                        inSplitPane
+                      />
+                    ) : (
+                      <pre className="trace-tool-output mono">{activeDoc.content}</pre>
+                    )}
                   </ErrorBoundary>
                 ) : activeDoc.kind === 'widget' ? (
                   <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.title}>
-                    {(() => {
-                      try {
-                        const parsed = JSON.parse(activeDoc.content) as WidgetSpec;
-                        return (
-                          <InteractiveWidgetCard
-                            spec={parsed}
-                            artifactId={activeDoc.id}
-                            inSplitPane
-                          />
-                        );
-                      } catch {
-                        return (
-                          <pre className="trace-tool-output mono">{activeDoc.content}</pre>
-                        );
-                      }
-                    })()}
+                    {parsedWidgetSpec ? (
+                      <InteractiveWidgetCard
+                        spec={parsedWidgetSpec}
+                        artifactId={activeDoc.id}
+                        inSplitPane
+                      />
+                    ) : (
+                      <pre className="trace-tool-output mono">{activeDoc.content}</pre>
+                    )}
                   </ErrorBoundary>
                 ) : resolvedViewMode === 'preview' && activePreviewKind === 'html' ? (
                   <ErrorBoundary variant="inline" resetKey={activeDoc.id} fallbackText={activeDoc.title}>
@@ -666,4 +678,4 @@ export function ArtifactPane() {
       </aside>
     </>
   );
-}
+});

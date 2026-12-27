@@ -74,20 +74,16 @@ function requireQuery(args: Record<string, unknown>): string {
   return query;
 }
 
+import { assertSafePublicHttpUrl, readResponseTextBounded } from '../shared/http.js';
+
+const MAX_SEARCH_RESPONSE_BYTES = 8 * 1024 * 1024;
+
 function requireUrl(args: Record<string, unknown>): string {
   const url = asNonEmptyString(args.url);
   if (!url) {
     throw new Error('缺少网页链接（url）');
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new Error(`无效的网页链接：${url}`);
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`仅支持抓取 http/https 链接，当前协议为 ${parsed.protocol}`);
-  }
+  const parsed = assertSafePublicHttpUrl(url, { allowLocalhost: false });
   return parsed.toString();
 }
 
@@ -155,7 +151,11 @@ async function fetchJsonWithTimeout<T>(
       ...init,
       signal: timeoutController.signal,
     });
-    const rawText = await res.text();
+    const rawText = await readResponseTextBounded(
+      res,
+      MAX_SEARCH_RESPONSE_BYTES,
+      timeoutController.signal
+    );
     if (!res.ok) {
       throw new Error(extractReadableHttpError(providerName, res.status, rawText));
     }

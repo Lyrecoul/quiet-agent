@@ -587,27 +587,56 @@ export function finalizeRunningTraceGroups(
 ): TurnBlock[] {
   const collapse = options?.collapse !== false;
   const dropEmpty = Boolean(options?.dropEmpty);
+
+  let needsChange = false;
+  for (const block of blocks) {
+    if (block.kind !== 'trace') continue;
+    if (block.running) {
+      needsChange = true;
+      break;
+    }
+    if (dropEmpty && countRealTraceSteps(block.steps) === 0) {
+      needsChange = true;
+      break;
+    }
+    if (collapse && !block.userToggled && block.open) {
+      needsChange = true;
+      break;
+    }
+  }
+  if (!needsChange) {
+    return blocks as TurnBlock[];
+  }
+
+  let mutated = false;
   const out: TurnBlock[] = [];
   for (const block of blocks) {
     if (block.kind !== 'trace') {
       out.push(block);
       continue;
     }
-    const nextRunning = false;
     if (dropEmpty && countRealTraceSteps(block.steps) === 0) {
+      mutated = true;
       continue;
     }
+    const shouldCollapse = collapse && (block.running || !block.userToggled) && block.open;
+    const shouldClearUserToggled = collapse && (block.running || !block.userToggled) && block.userToggled;
+    if (!block.running && !shouldCollapse && !shouldClearUserToggled) {
+      out.push(block);
+      continue;
+    }
+    mutated = true;
     const finalizedSteps = block.steps;
     const nextSummary =
       finalizedSteps.length > 0 ? summarizeTraceSteps(finalizedSteps) : block.summary;
     out.push({
       ...block,
-      running: nextRunning,
+      running: false,
       summary: nextSummary,
       ...(collapse && (block.running || !block.userToggled) ? { open: false, userToggled: false } : {}),
     });
   }
-  return out;
+  return mutated ? out : (blocks as TurnBlock[]);
 }
 
 export function upsertApprovalBlock(blocks: readonly TurnBlock[], callId: string): TurnBlock[] {

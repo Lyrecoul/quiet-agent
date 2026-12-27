@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { ApprovalRule, PermissionPresetId } from '../protocol/models.js';
 import { isInteractiveToolName } from '../interactive/types.js';
 import type { ToolRiskLevel } from '../tools/types.js';
@@ -76,13 +77,14 @@ const DESTRUCTIVE_COMMAND_PATTERNS: Array<{ re: RegExp; flag: string }> = [
   { re: /\bgit\s+reset\s+--hard\b/i, flag: 'git_hard_reset' },
   { re: /\bgit\s+clean\s+-[a-zA-Z]*f/i, flag: 'git_clean' },
   { re: /\bmkfs(\.[a-z0-9]+)?\b/i, flag: 'disk_format' },
+  { re: /\bdd\b[^\n]*\bof=/i, flag: 'raw_disk_write' },
   { re: /\bdd\s+if=/i, flag: 'raw_disk_write' },
   { re: /\b(shutdown|reboot|poweroff|halt)\b/i, flag: 'system_power' },
   { re: /\bchmod\s+-R\s+777\b/i, flag: 'unsafe_chmod' },
   { re: /\bchown\s+-R\b/i, flag: 'recursive_chown' },
   { re: /\b(curl|wget)\b[^\n]*\|\s*(sh|bash|zsh|dash|python|node)\b/i, flag: 'pipe_to_shell' },
   { re: /\beval\s+/i, flag: 'shell_eval' },
-  { re: /\bfind\b[^\n]*\s(-delete|-exec|-execdir)\b/i, flag: 'find_exec_or_delete' },
+  { re: /\bfind\b[^\n]*\s(-delete|-exec|-execdir|-ok|-okdir|-fprint|-fprintf|-fls)\b/i, flag: 'find_exec_or_delete' },
   { re: /\b(del|erase)\s+[^\n]*\/[fsq]\b/i, flag: 'destructive_rm' },
   { re: /\b(rd|rmdir)\s+[^\n]*\/s\b/i, flag: 'destructive_rm' },
   { re: /\b(Remove-Item|ri)\b[^\n]*-(Recurse|Force|r|fo)\b/i, flag: 'destructive_rm' },
@@ -108,7 +110,7 @@ const NETWORK_COMMAND_PATTERNS = [
 ];
 
 const SENSITIVE_PATH_PATTERNS = [
-  /(^|[\s"'=])~?[\\/]?(\.ssh|\.aws|\.gnupg|\.kube|\.config[\\/]gh)([\\/]|\b)/i,
+  /(^|[\\/\s"'=])~?[\\/]?(\.ssh|\.aws|\.gnupg|\.kube|\.config[\\/]gh)([\\/]|\b)/i,
   /(^|[\s"'=])\/(etc|root|boot|sys|proc|dev|usr\/local\/bin)(\/|\b)/i,
   /(^|[\s"'=])\.\.(\/|\\)/,
   /(^|[\s"'=])([a-z]:[\\/]+(windows|programdata)[\\/]|%(systemroot|windir|userprofile|appdata|localappdata)%)/i,
@@ -173,8 +175,18 @@ export function extractCommandPrefix(command: string): string | undefined {
     return undefined;
   }
 
-  if (MULTI_WORD_PREFIX_BINARIES.has(firstLower) && tokens.length >= 2 && !tokens[1]!.startsWith('-')) {
-    return `${firstLower} ${tokens[1]}`;
+  if (MULTI_WORD_PREFIX_BINARIES.has(firstLower)) {
+    if (tokens.length >= 2 && !tokens[1]!.startsWith('-')) {
+      return `${firstLower} ${tokens[1]}`;
+    }
+    return undefined;
+  }
+  if (
+    (firstLower === 'node' || firstLower === 'ruby' || firstLower === 'perl') &&
+    tokens.length >= 2 &&
+    /^(-e|--eval|-p|--print|-c)$/i.test(tokens[1]!)
+  ) {
+    return undefined;
   }
   return firstLower;
 }
@@ -261,9 +273,17 @@ export function formatSessionRuleKey(toolName: string, pattern?: string): string
   return cleanPattern ? `${toolName}:${cleanPattern}` : toolName;
 }
 
+function normalizePolicyPath(raw: string): string {
+  const slashed = raw.trim().replace(/\\/g, '/');
+  if (!slashed) return '';
+  const normalized = path.posix.normalize(slashed).replace(/\/+$/, '');
+  const stripped = normalized === '.' ? '' : normalized.replace(/^\.\//, '');
+  return stripped.toLowerCase();
+}
+
 function matchesPathPrefix(targetPath: string, pattern: string): boolean {
-  const normTarget = targetPath.replace(/\\/g, '/').replace(/\/+$/, '');
-  const normPattern = pattern.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  const normTarget = normalizePolicyPath(targetPath);
+  const normPattern = normalizePolicyPath(pattern);
   if (!normTarget || !normPattern) return false;
   return normTarget === normPattern || normTarget.startsWith(`${normPattern}/`);
 }

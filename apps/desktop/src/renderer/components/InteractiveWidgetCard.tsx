@@ -1,11 +1,12 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Code2, Columns2, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { MAX_WIDGET_HEIGHT, MIN_WIDGET_HEIGHT, type WidgetSpec } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { CopyIconMorph } from './CopyIconMorph';
 import { HighlightedCode } from './HighlightedCode';
+import { buildSandboxedHtmlDocument } from '../utils/sandboxHtml';
 
 const THEME_VAR_KEYS = [
   '--bg-canvas',
@@ -69,8 +70,7 @@ function wrapWidgetDocument(
   isDark: boolean,
   widgetToken: string
 ): string {
-  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:;" />`;
-  const themeStyle = `<style id="qa-theme-vars">
+  const themeStyleText = `
 ${buildThemeCssText(vars, isDark)}
 *, *::before, *::after { box-sizing: border-box; }
 html, body {
@@ -117,10 +117,9 @@ input[type="text"], input[type="number"], textarea, select {
   border-radius: var(--radius-sm, 8px);
   padding: 5px 9px;
   font-size: 12.5px;
-}
-</style>`;
+}`;
 
-  const bridgeScript = `<script>
+  const bridgeScriptText = `
 (function() {
   var TOKEN = ${JSON.stringify(widgetToken)};
   function postHeight() {
@@ -152,38 +151,13 @@ input[type="text"], input[type="number"], textarea, select {
     setTimeout(postHeight, 60);
     setTimeout(postHeight, 240);
   });
-})();
-</script>`;
+})();`;
 
-  const trimmed = rawHtml.trim();
-  const headInjection = `${cspMeta}\n${themeStyle}`;
-
-  if (/<html[\s>]/i.test(trimmed)) {
-    let out = trimmed;
-    if (/<head[\s>]/i.test(out)) {
-      out = out.replace(/<head([^>]*)>/i, `<head$1>\n${headInjection}`);
-    } else {
-      out = out.replace(/<html([^>]*)>/i, `<html$1>\n<head>${headInjection}</head>`);
-    }
-    if (/<\/body>/i.test(out)) {
-      out = out.replace(/<\/body>/i, `${bridgeScript}\n</body>`);
-    } else {
-      out += `\n${bridgeScript}`;
-    }
-    return out;
-  }
-
-  return `<!doctype html>
-<html>
-<head>
-<meta charset="UTF-8" />
-${headInjection}
-</head>
-<body>
-${trimmed}
-${bridgeScript}
-</body>
-</html>`;
+  return buildSandboxedHtmlDocument(rawHtml, {
+    headStyles: themeStyleText,
+    bodyEndScript: bridgeScriptText,
+    lang: 'zh-CN',
+  });
 }
 
 export const InteractiveWidgetCard = memo(function InteractiveWidgetCard({
@@ -200,6 +174,7 @@ export const InteractiveWidgetCard = memo(function InteractiveWidgetCard({
   const openArtifact = useAppStore((s) => s.openArtifact);
   const showToast = useAppStore((s) => s.showToast);
 
+  const reduced = useReducedMotion();
   const widgetToken = useId();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [frameHeight, setFrameHeight] = useState(spec.height);
@@ -358,7 +333,7 @@ export const InteractiveWidgetCard = memo(function InteractiveWidgetCard({
               initial={{ opacity: 0, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
               className="widget-source-pre"
             >
               <HighlightedCode code={spec.html} language="html" />
@@ -369,7 +344,7 @@ export const InteractiveWidgetCard = memo(function InteractiveWidgetCard({
               initial={{ opacity: 0, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
               className="widget-iframe-wrap"
             >
               <iframe

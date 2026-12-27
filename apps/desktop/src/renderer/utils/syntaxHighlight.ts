@@ -678,12 +678,17 @@ interface CachedLineEntry {
 }
 
 const MAX_LINE_TOKEN_CACHE = 2000;
+const MAX_CACHED_LINE_CHARS = 1000;
 const lineTokenCache = new Map<string, CachedLineEntry>();
 
 function tokenizeLineWithCache(
   key: string,
-  compute: () => CachedLineEntry
+  compute: () => CachedLineEntry,
+  skipCache = false
 ): CachedLineEntry {
+  if (skipCache) {
+    return compute();
+  }
   const hit = lineTokenCache.get(key);
   if (hit !== undefined) {
     lineTokenCache.delete(key);
@@ -703,9 +708,15 @@ function tokenizeLineWithCache(
  * Synchronously tokenizes a code block into per-line syntax tokens with zero async flash.
  * Safe to invoke on partial/streaming code blocks (gracefully handles unclosed strings/comments).
  */
-export function tokenizeCodeLines(code: string, language = ''): SyntaxToken[][] {
+export function tokenizeCodeLines(
+  code: string,
+  language = '',
+  options?: { streaming?: boolean }
+): SyntaxToken[][] {
   const family = normalizeLang(language);
   const lines = code.split('\n');
+  const lastIdx = lines.length - 1;
+  const isStreaming = Boolean(options?.streaming);
 
   if (family === 'plain') {
     return lines.map((line) => [{ kind: 'plain', text: line }]);
@@ -716,42 +727,52 @@ export function tokenizeCodeLines(code: string, language = ''): SyntaxToken[][] 
   }
 
   if (family === 'json' || family === 'yaml' || family === 'shell') {
-    return lines.map((line) => {
+    return lines.map((line, i) => {
+      const skip = line.length > MAX_CACHED_LINE_CHARS || (isStreaming && i === lastIdx);
       const key = `${family}\0${line}`;
-      return tokenizeLineWithCache(key, () => {
-        const tokens =
-          family === 'json'
-            ? tokenizeJsonLine(line)
-            : family === 'yaml'
-              ? tokenizeYamlLine(line)
-              : tokenizeShellLine(line);
-        return { tokens, inBlockComment: false, tripleQuote: null };
-      }).tokens;
+      return tokenizeLineWithCache(
+        key,
+        () => {
+          const tokens =
+            family === 'json'
+              ? tokenizeJsonLine(line)
+              : family === 'yaml'
+                ? tokenizeYamlLine(line)
+                : tokenizeShellLine(line);
+          return { tokens, inBlockComment: false, tripleQuote: null };
+        },
+        skip
+      ).tokens;
     });
   }
 
   const state = { inBlockComment: false, tripleQuote: null as string | null };
 
-  return lines.map((line) => {
+  return lines.map((line, i) => {
+    const skip = line.length > MAX_CACHED_LINE_CHARS || (isStreaming && i === lastIdx);
     const stateTag = state.inBlockComment ? 'C' : (state.tripleQuote ?? '');
     const key = `${family}\0${stateTag}\0${line}`;
-    const entry = tokenizeLineWithCache(key, () => {
-      const nextState = {
-        inBlockComment: state.inBlockComment,
-        tripleQuote: state.tripleQuote,
-      };
-      const tokens =
-        family === 'css'
-          ? tokenizeCssLine(line, nextState)
-          : family === 'html'
-            ? tokenizeHtmlLine(line, nextState)
-            : tokenizeGeneralCodeLine(line, family, nextState);
-      return {
-        tokens,
-        inBlockComment: nextState.inBlockComment,
-        tripleQuote: nextState.tripleQuote,
-      };
-    });
+    const entry = tokenizeLineWithCache(
+      key,
+      () => {
+        const nextState = {
+          inBlockComment: state.inBlockComment,
+          tripleQuote: state.tripleQuote,
+        };
+        const tokens =
+          family === 'css'
+            ? tokenizeCssLine(line, nextState)
+            : family === 'html'
+              ? tokenizeHtmlLine(line, nextState)
+              : tokenizeGeneralCodeLine(line, family, nextState);
+        return {
+          tokens,
+          inBlockComment: nextState.inBlockComment,
+          tripleQuote: nextState.tripleQuote,
+        };
+      },
+      skip
+    );
     state.inBlockComment = entry.inBlockComment;
     state.tripleQuote = entry.tripleQuote;
     return entry.tokens;

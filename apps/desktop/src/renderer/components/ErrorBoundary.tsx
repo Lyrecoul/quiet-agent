@@ -92,12 +92,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <div style={{ display: 'flex', gap: 10 }}>
               <button
                 type="button"
-                className="quiet-btn-primary"
+                className="btn-primary"
                 onClick={() => window.location.reload()}
               >
                 重新载入
               </button>
-              <button type="button" className="quiet-btn-ghost" onClick={this.handleReset}>
+              <button type="button" className="btn-ghost" onClick={this.handleReset}>
                 尝试恢复
               </button>
             </div>
@@ -131,7 +131,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           <span>{title ?? '该内容块渲染失败，已切换为纯文本降级显示'}</span>
           <button
             type="button"
-            className="quiet-btn-ghost"
+            className="btn-ghost"
             style={{ padding: '2px 8px', fontSize: 11.5 }}
             onClick={this.handleReset}
           >

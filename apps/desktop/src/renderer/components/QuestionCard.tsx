@@ -310,58 +310,57 @@ export const QuestionCard = memo(function QuestionCard({
                 <span className="question-head-title truncate">
                   {spec.title ?? '需要您的确认'}
                 </span>
-                {spec.description && !collapsedPending && (
-                  <span className="question-head-desc">{spec.description}</span>
+                {spec.description && (
+                  <span
+                    className={`question-head-desc${collapsedPending ? ' is-hidden' : ''}`}
+                    aria-hidden={collapsedPending}
+                  >
+                    {spec.description}
+                  </span>
                 )}
               </span>
+              <ChevronDown
+                size={13.5}
+                strokeWidth={1.6}
+                className="question-head-chevron"
+                aria-hidden="true"
+              />
             </button>
 
-            <div className="question-head-right">
-              {hasMultipleQuestions && !collapsedPending && (
-                <>
-                  <div className="question-step-dots" role="tablist" aria-label="切换问题">
-                    {spec.questions.map((q, idx) => {
-                      const answered = isQuestionAnswered(q, drafts[q.id]);
-                      const isActive = idx === safeIndex;
-                      return (
-                        <button
-                          key={q.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={isActive}
-                          aria-label={`第 ${idx + 1} 题${answered ? '（已答）' : ''}`}
-                          className={`question-step-pill mono${isActive ? ' active' : ''}${answered ? ' answered' : ''}`}
-                          onClick={() => goToStep(idx)}
-                        >
-                          <span>{idx + 1}</span>
-                          {answered && <span className="question-step-dot" aria-hidden="true" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <span className="question-progress-text mono">
-                    {safeIndex + 1}/{spec.questions.length}
-                  </span>
-                </>
-              )}
-              <button
-                type="button"
-                className="question-collapse-btn"
-                aria-expanded={!collapsedPending}
-                aria-label={collapsedPending ? '展开提问内容' : '收起提问内容'}
-                title={collapsedPending ? '展开提问内容' : '收起提问内容'}
-                onClick={() => setCollapsedPending((v) => !v)}
-              >
-                <ChevronDown size={13.5} strokeWidth={1.6} className="question-head-chevron" />
-              </button>
-            </div>
+            {hasMultipleQuestions && !collapsedPending && (
+              <div className="question-head-right">
+                <div className="question-step-dots" role="tablist" aria-label="切换问题">
+                  {spec.questions.map((q, idx) => {
+                    const answered = isQuestionAnswered(q, drafts[q.id]);
+                    const isActive = idx === safeIndex;
+                    return (
+                      <button
+                        key={q.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        aria-label={`第 ${idx + 1} 题${answered ? '（已答）' : ''}`}
+                        className={`question-step-pill mono${isActive ? ' active' : ''}${answered ? ' answered' : ''}`}
+                        onClick={() => goToStep(idx)}
+                      >
+                        <span>{idx + 1}</span>
+                        {answered && <span className="question-step-dot" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                <span className="question-progress-text mono">
+                  {safeIndex + 1}/{spec.questions.length}
+                </span>
+              </div>
+            )}
           </div>
 
-          <div className="question-card-body-shell" aria-hidden={collapsedPending}>
+          <div className="question-card-body-shell" aria-hidden={collapsedPending} inert={collapsedPending || undefined}>
             <div className="question-card-body-inner">
               <div
                 className="question-step-stage"
-                style={stepStageHeight !== undefined ? { height: stepStageHeight } : undefined}
+                style={!collapsedPending && stepStageHeight !== undefined ? { height: stepStageHeight } : undefined}
               >
                 <div ref={stepMeasureRef} className="question-step-measure">
                   <AnimatePresence mode="wait" initial={false}>
@@ -448,6 +447,7 @@ export const QuestionCard = memo(function QuestionCard({
                               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                               if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && allRequiredAnswered) {
                                 e.preventDefault();
+                                e.stopPropagation();
                                 handleSubmit();
                               }
                             }}

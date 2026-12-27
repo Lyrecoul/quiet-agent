@@ -531,8 +531,15 @@ export function ModelSelector() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       const inSearchInput = document.activeElement === searchInputRef.current;
+      const inExternalInput =
+        !inSearchInput &&
+        document.activeElement instanceof HTMLElement &&
+        !popoverRef.current?.contains(document.activeElement) &&
+        (document.activeElement.tagName === 'INPUT' ||
+          document.activeElement.tagName === 'TEXTAREA' ||
+          document.activeElement.isContentEditable);
 
-      if (e.key === '/' && !searchOpen && !inSearchInput) {
+      if (e.key === '/' && !searchOpen && !inSearchInput && !inExternalInput) {
         e.preventDefault();
         setSearchOpen(true);
         return;
@@ -587,7 +594,7 @@ export function ModelSelector() {
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [isOpen, searchOpen, filteredModels, kbIndex, drilledId, currentModel, selectModel, setActivePopover, commitDrilledId, resetAimState]);
+  }, [isOpen, searchOpen, searchQuery, filteredModels, kbIndex, drilledId, currentModel, selectModel, setActivePopover, commitDrilledId, resetAimState]);
 
   const openList = (e: React.MouseEvent) => {
     e.stopPropagation();

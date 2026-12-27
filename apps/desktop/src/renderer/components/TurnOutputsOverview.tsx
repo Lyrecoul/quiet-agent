@@ -18,7 +18,7 @@ import { useAppStore } from '../store/useAppStore';
 interface TurnOutputsOverviewProps {
   fileChanges?: TurnFileChangeItem[];
   interactiveSurfaces?: InteractiveSurfaceState[];
-  artifacts: Record<string, ArtifactDoc>;
+  artifacts?: Record<string, ArtifactDoc>;
   onOpenArtifact: (artifactId: string, options?: { viewMode?: 'preview' | 'source' | 'diff' }) => void;
 }
 
@@ -60,9 +60,11 @@ export const UnifiedDiffView = memo(function UnifiedDiffView({ diff }: { diff: s
 export const TurnOutputsOverview = memo(function TurnOutputsOverview({
   fileChanges = [],
   interactiveSurfaces = [],
-  artifacts,
+  artifacts: artifactsProp,
   onOpenArtifact,
 }: TurnOutputsOverviewProps) {
+  const storeArtifacts = useAppStore((s) => (artifactsProp ? undefined : s.artifacts));
+  const artifacts = artifactsProp ?? storeArtifacts ?? {};
   const openLocalFilePreview = useAppStore((s) => s.openLocalFilePreview);
   const openLocalFileWithSystem = useAppStore((s) => s.openLocalFileWithSystem);
   const canOpenWithSystem = Boolean(window.quietAgent?.openLocalFile);

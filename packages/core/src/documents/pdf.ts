@@ -305,9 +305,11 @@ export function parsePdfFallbackPureNode(buffer: Buffer): ParsedDocumentResult {
     }
   }
 
+  const MAX_PDF_PAGES = 500;
+  const cappedPageCount = Math.min(pageCount, MAX_PDF_PAGES);
   const fullText = extractedChunks.join('\n').trim();
   const pages: ParsedDocumentPage[] = [];
-  for (let p = 1; p <= pageCount; p++) {
+  for (let p = 1; p <= cappedPageCount; p++) {
     const text = p === 1 ? fullText : '';
     const reasons = analyzePageTextComplexity(text, {
       imageCount: hasImages ? 1 : 0,
@@ -325,11 +327,14 @@ export function parsePdfFallbackPureNode(buffer: Buffer): ParsedDocumentResult {
 
   return {
     format: 'pdf',
-    pageCount,
+    pageCount: cappedPageCount,
     totalChars: pages.reduce((sum, p) => sum + p.charCount, 0),
     pages,
     canRenderPageImages: false,
-    note: '未检测到本地 Poppler 工具，已使用内置基础 PDF 解析器（复杂版面视觉渲染不可用）',
+    note:
+      pageCount > MAX_PDF_PAGES
+        ? `未检测到本地 Poppler 工具，已使用内置基础 PDF 解析器（已截断至前 ${MAX_PDF_PAGES} 页）`
+        : '未检测到本地 Poppler 工具，已使用内置基础 PDF 解析器（复杂版面视觉渲染不可用）',
   };
 }
 
@@ -363,7 +368,9 @@ export async function parsePdfFile(pdfPath: string, buffer: Buffer): Promise<Par
     caps.pdffonts ? detectPdfMathFonts(pdfPath) : Promise.resolve(false),
   ]);
 
-  const pageCount = Math.max(info.pageCount, pageTexts.length, 1);
+  const MAX_PDF_PAGES = 500;
+  const rawPageCount = Math.max(info.pageCount, pageTexts.length, 1);
+  const pageCount = Math.min(rawPageCount, MAX_PDF_PAGES);
   const pages: ParsedDocumentPage[] = [];
 
   for (let i = 0; i < pageCount; i++) {

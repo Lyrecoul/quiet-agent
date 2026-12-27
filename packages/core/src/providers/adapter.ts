@@ -455,6 +455,16 @@ const HTTP_STATUS_LABELS: Record<number, string> = {
   504: '上游网关超时',
 };
 
+export function redactSecretsFromText(text: string): string {
+  return text
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{12,})\b/g, 'sk-[REDACTED]')
+    .replace(/\b(AIza[0-9A-Za-z_-]{20,})\b/g, 'AIza[REDACTED]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{16,})\b/g, 'gh*_[REDACTED]')
+    .replace(/\b(xox[baprs]-[A-Za-z0-9-]{16,})\b/g, 'xox*-[REDACTED]')
+    .replace(/\b(tvly-[A-Za-z0-9_-]{12,})\b/g, 'tvly-[REDACTED]');
+}
+
 function translateProviderErrorDetail(msg: string): string {
   const trimmed = msg.trim();
   if (!trimmed) return '';
@@ -489,7 +499,8 @@ function translateProviderErrorDetail(msg: string): string {
     hints.push('上游网关连接异常');
   }
 
-  const compact = trimmed.length > 500 ? `${trimmed.slice(0, 500)}…` : trimmed;
+  const scrubbed = redactSecretsFromText(trimmed);
+  const compact = scrubbed.length > 500 ? `${scrubbed.slice(0, 500)}…` : scrubbed;
   if (hints.length > 0 && !compact.includes(hints[0]!)) {
     return `${hints.join('；')}（原始信息：${compact}）`;
   }

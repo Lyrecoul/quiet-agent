@@ -348,6 +348,8 @@ const TraceStepRow = memo(function TraceStepRow({
   // both on open (mount body first, then flip `visualExpanded` next frame) and on close (collapse first, then unmount).
   const [renderBody, setRenderBody] = useState(isExpanded);
   const [visualExpanded, setVisualExpanded] = useState(isExpanded);
+  const renderBodyRef = useRef(renderBody);
+  renderBodyRef.current = renderBody;
   useEffect(() => {
     if (isExpanded) {
       setRenderBody(true);
@@ -364,13 +366,20 @@ const TraceStepRow = memo(function TraceStepRow({
       };
     }
     setVisualExpanded(false);
-    if (!renderBody) return;
+    if (!renderBodyRef.current) return;
     const timer = setTimeout(() => setRenderBody(false), 260);
     return () => clearTimeout(timer);
-  }, [isExpanded, renderBody]);
+  }, [isExpanded]);
 
   const autoPanguSpacing = useAppStore((s) => s.settings.autoPanguSpacing ?? true);
   const desc = describeTraceStep(step);
+  const webPreview = useMemo(
+    () =>
+      step.detail && step.status !== 'error'
+        ? parseWebToolDetail(step.toolName, step.detail)
+        : null,
+    [step.detail, step.status, step.toolName]
+  );
   const reasoningDetail = useMemo(
     () =>
       desc.isReasoning && step.detail
@@ -493,10 +502,6 @@ const TraceStepRow = memo(function TraceStepRow({
                     )}
                     {step.detail ? (
                       (() => {
-                        const webPreview =
-                          step.status !== 'error'
-                            ? parseWebToolDetail(step.toolName, step.detail)
-                            : null;
                         if (webPreview?.kind === 'search') {
                           return (
                             <div className="trace-web-preview">
@@ -650,6 +655,8 @@ const TraceGroupView = memo(function TraceGroupView({
 }) {
   const [renderTimeline, setRenderTimeline] = useState(Boolean(block.open));
   const [visualOpen, setVisualOpen] = useState(Boolean(block.open));
+  const renderTimelineRef = useRef(renderTimeline);
+  renderTimelineRef.current = renderTimeline;
 
   useEffect(() => {
     if (block.open) {
@@ -667,10 +674,10 @@ const TraceGroupView = memo(function TraceGroupView({
       };
     }
     setVisualOpen(false);
-    if (!renderTimeline) return;
+    if (!renderTimelineRef.current) return;
     const timer = setTimeout(() => setRenderTimeline(false), 260);
     return () => clearTimeout(timer);
-  }, [block.open, renderTimeline]);
+  }, [block.open]);
 
   const realStepCount = countRealTraceSteps(block.steps);
   if (realStepCount === 0) {
@@ -929,7 +936,6 @@ interface ConversationTurnListProps {
   turnHeightCacheRef: MutableRefObject<Map<string, number>>;
   recordMeasuredTurnHeights: (container: HTMLElement) => void;
   streamActionsRef: MutableRefObject<StreamActionsHandle | null>;
-  artifacts: Record<string, ArtifactDoc>;
   navHighlightTurnId: string | null;
   editingTurnId: string | null;
   isRunning: boolean;
@@ -972,7 +978,6 @@ const ConversationTurnList = memo(function ConversationTurnList({
   turnHeightCacheRef,
   recordMeasuredTurnHeights,
   streamActionsRef,
-  artifacts,
   navHighlightTurnId,
   editingTurnId,
   isRunning,
@@ -1140,23 +1145,22 @@ const ConversationTurnList = memo(function ConversationTurnList({
     };
   }, [hydrateIds, streamActionsRef]);
 
-  // Viewport-driven IntersectionObserver hydration for deferred turns
+  // Persistent IntersectionObserver hydration for deferred turns (avoid teardown on every batch)
+  const ioRef = useRef<IntersectionObserver | null>(null);
   useEffect(() => {
-    if (deferredIds.size === 0 || typeof IntersectionObserver === 'undefined') return;
+    if (typeof IntersectionObserver === 'undefined') return;
     const stageEl = stageScrollRef.current;
-    const listEl = listRef.current;
-    if (!stageEl || !listEl) return;
-
-    const deferredNodes = listEl.querySelectorAll<HTMLElement>('.turn-deferred[data-turn-id]');
-    if (deferredNodes.length === 0) return;
-
+    if (!stageEl) return;
     const io = new IntersectionObserver(
       (entries) => {
         const intersecting: string[] = [];
         for (const entry of entries) {
           if (entry.isIntersecting) {
             const tid = (entry.target as HTMLElement).dataset.turnId;
-            if (tid) intersecting.push(tid);
+            if (tid) {
+              intersecting.push(tid);
+              io.unobserve(entry.target);
+            }
           }
         }
         if (intersecting.length > 0) {
@@ -1168,10 +1172,20 @@ const ConversationTurnList = memo(function ConversationTurnList({
         rootMargin: '1200px 0px 1400px 0px',
       }
     );
+    ioRef.current = io;
+    return () => {
+      io.disconnect();
+      ioRef.current = null;
+    };
+  }, [stageScrollRef, hydrateIds]);
 
+  useEffect(() => {
+    const io = ioRef.current;
+    const listEl = listRef.current;
+    if (!io || !listEl || deferredIds.size === 0) return;
+    const deferredNodes = listEl.querySelectorAll<HTMLElement>('.turn-deferred[data-turn-id]');
     deferredNodes.forEach((node) => io.observe(node));
-    return () => io.disconnect();
-  }, [deferredIds, turns.length, stageScrollRef, hydrateIds]);
+  }, [deferredIds.size, turns.length]);
 
   // Gentle idle lookahead pre-hydration after the 260ms entrance animation finishes
   useEffect(() => {
@@ -1252,7 +1266,6 @@ const ConversationTurnList = memo(function ConversationTurnList({
             isSupersededTodo={Boolean(
               turn.todoList && turn.todoList.items.length > 0 && lastTodoTurnIndex > idx
             )}
-            artifacts={artifacts}
             lateHydrated={lateHydratedIdsRef.current.has(turn.id)}
             isNavTarget={navHighlightTurnId === turn.id}
             isEditing={editingTurnId === turn.id}
@@ -1293,7 +1306,6 @@ export function ConversationStage() {
     s.activeConvId ? s.turnsByConv[s.activeConvId] : undefined
   );
   const agentMode = useAppStore((s) => s.settings.activeAgentMode);
-  const artifacts = useAppStore((s) => s.artifacts);
   const setAgentMode = useAppStore((s) => s.setAgentMode);
   const setDraft = useAppStore((s) => s.setDraft);
   const openArtifact = useAppStore((s) => s.openArtifact);
@@ -1578,6 +1590,15 @@ export function ConversationStage() {
     if (!el) return;
     let scrollRafId = 0;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    const saveScrollPos = (convId: string, pos: SavedConvScroll) => {
+      const map = scrollPositionsRef.current;
+      if (map.has(convId)) map.delete(convId);
+      map.set(convId, pos);
+      if (map.size > 100) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+    };
     const flushSettledMeasurements = () => {
       if (settleTimer) {
         clearTimeout(settleTimer);
@@ -1585,7 +1606,7 @@ export function ConversationStage() {
       }
       const convId = activeConvIdRef.current;
       if (convId && restoredConvIdRef.current === convId && !isRestoringScrollRef.current) {
-        scrollPositionsRef.current.set(convId, captureVisibleScrollAnchor(el));
+        saveScrollPos(convId, captureVisibleScrollAnchor(el));
         recordMeasuredTurnHeights(el);
       }
     };
@@ -1595,7 +1616,7 @@ export function ConversationStage() {
           scrollRafId = 0;
           const convId = activeConvIdRef.current;
           if (convId && restoredConvIdRef.current === convId && !isRestoringScrollRef.current) {
-            scrollPositionsRef.current.set(convId, {
+            saveScrollPos(convId, {
               scrollTop: el.scrollTop,
               anchorTurnId: null,
               anchorOffset: 0,
@@ -2023,12 +2044,19 @@ export function ConversationStage() {
     startProgrammaticScroll({ kind: 'bottom' });
   }, [startProgrammaticScroll, turns.length]);
 
+  const turnsRefForJump = useRef(turns);
+  turnsRefForJump.current = turns;
+
+  const handleCloseFindBar = useCallback(() => {
+    setConversationFindOpen(false);
+  }, [setConversationFindOpen]);
+
   const handleJumpToTurn = useCallback(
     (turnId: string) => {
       const el = stageScrollRef.current;
       if (!el) return;
       userPausedTraceFollowRef.current = true;
-      const targetIdx = turns.findIndex((t) => t.id === turnId);
+      const targetIdx = turnsRefForJump.current.findIndex((t) => t.id === turnId);
       if (targetIdx >= 0) {
         streamActionsRef.current?.hydrateAroundIndex(targetIdx, 3, 4);
       }
@@ -2040,7 +2068,7 @@ export function ConversationStage() {
         setNavHighlightTurnId((cur) => (cur === turnId ? null : cur));
       }, 900);
     },
-    [startProgrammaticScroll, turns]
+    [startProgrammaticScroll]
   );
 
   const copyText = useCallback(async (
@@ -2266,7 +2294,6 @@ export function ConversationStage() {
             turnHeightCacheRef={turnHeightCacheRef}
             recordMeasuredTurnHeights={recordMeasuredTurnHeights}
             streamActionsRef={streamActionsRef}
-            artifacts={artifacts}
             navHighlightTurnId={navHighlightTurnId}
             editingTurnId={editingTurnId}
             isRunning={Boolean(runningId)}
@@ -2301,7 +2328,7 @@ export function ConversationStage() {
           focusTick={conversationFindFocusTick}
           turns={turns}
           stageScrollRef={stageScrollRef}
-          onClose={() => setConversationFindOpen(false)}
+          onClose={handleCloseFindBar}
           onEnsureTurnHydrated={handleEnsureTurnHydrated}
           onHighlightTurn={handleFindHighlightTurn}
         />
@@ -2451,7 +2478,6 @@ interface TurnRowProps {
   turn: ChatTurn;
   subsequentTurnsCount: number;
   isSupersededTodo?: boolean;
-  artifacts: Record<string, ArtifactDoc>;
   lateHydrated?: boolean;
   isNavTarget: boolean;
   isEditing: boolean;
@@ -2490,7 +2516,6 @@ const TurnRow = memo(function TurnRow({
   turn,
   subsequentTurnsCount,
   isSupersededTodo = false,
-  artifacts,
   lateHydrated = false,
   isNavTarget,
   isEditing,
@@ -2528,7 +2553,7 @@ const TurnRow = memo(function TurnRow({
   );
 
   useLayoutEffect(() => {
-    if (isEditing || !turn.userText) {
+    if (isEditing || !turn.userText || turn.userText.length < 180) {
       setIsUserOverflowing(false);
       return;
     }
@@ -2607,11 +2632,13 @@ const TurnRow = memo(function TurnRow({
     [onResolveQuestion, turn.id]
   );
 
-  const beforeProseSurfaces = (turn.interactiveSurfaces ?? []).filter(
-    (s) => s.placement === 'before_prose'
+  const beforeProseSurfaces = useMemo(
+    () => (turn.interactiveSurfaces ?? []).filter((s) => s.placement === 'before_prose'),
+    [turn.interactiveSurfaces]
   );
-  const afterProseSurfaces = (turn.interactiveSurfaces ?? []).filter(
-    (s) => s.placement !== 'before_prose'
+  const afterProseSurfaces = useMemo(
+    () => (turn.interactiveSurfaces ?? []).filter((s) => s.placement !== 'before_prose'),
+    [turn.interactiveSurfaces]
   );
 
   const streamedText = turn.streamChunks && turn.streamChunks.length > 0 ? turn.streamChunks.join('') : '';
@@ -3184,7 +3211,6 @@ const TurnRow = memo(function TurnRow({
       <TurnOutputsOverview
         fileChanges={turn.fileChanges}
         interactiveSurfaces={turn.interactiveSurfaces}
-        artifacts={artifacts}
         onOpenArtifact={onOpenArtifact}
       />
 

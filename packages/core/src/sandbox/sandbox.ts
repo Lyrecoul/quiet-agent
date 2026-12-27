@@ -9,7 +9,7 @@ import type { SandboxBackend, SandboxCapabilities, SandboxPolicyConfig } from '.
 const execFileAsync = promisify(execFile);
 
 const SENSITIVE_ENV_KEY_RE =
-  /(API_KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH_HEADER|BEARER|SSH_AUTH_SOCK|SSH_AGENT_PID|GPG_AGENT_INFO|DBUS_SESSION_BUS_ADDRESS|XAUTHORITY|WAYLAND_DISPLAY|DISPLAY)/i;
+  /(API_KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH_HEADER|BEARER|COOKIE|KUBECONFIG|DATABASE_URL|_URI$|NPM_CONFIG__AUTH|SSH_AUTH_SOCK|SSH_AGENT_PID|GPG_AGENT_INFO|DBUS_SESSION_BUS_ADDRESS|XAUTHORITY|WAYLAND_DISPLAY|DISPLAY)/i;
 
 const SENSITIVE_HOME_DIRS = [
   '.ssh',
@@ -21,6 +21,13 @@ const SENSITIVE_HOME_DIRS = [
   '.mozilla',
   '.pki',
   '.password-store',
+];
+
+const SENSITIVE_MACOS_HOME_DIRS = [
+  'Library/Keychains',
+  'Library/Cookies',
+  'Library/Application Support/Quiet Agent',
+  'Library/Application Support/quiet-agent',
 ];
 
 const SENSITIVE_HOME_FILES = [
@@ -191,13 +198,19 @@ function collectSafeToolchainMounts(
     }
   }
 
-  // Preserve custom user PATH entries inside $HOME (excluding $HOME itself or sensitive dirs)
+  // Preserve custom user PATH entries inside $HOME (excluding $HOME itself, broad `.local`, or sensitive dirs)
   if (pathEnv) {
     for (const rawEntry of pathEnv.split(':')) {
       const entry = rawEntry.trim();
       if (!entry || !entry.startsWith(`${canonicalHome}/`)) continue;
       const normalized = posix.resolve(entry);
-      if (normalized === canonicalHome) continue;
+      if (
+        normalized === canonicalHome ||
+        normalized === posix.resolve(canonicalHome, '.local') ||
+        normalized === posix.resolve(canonicalHome, '.local/share')
+      ) {
+        continue;
+      }
       const isSensitive = SENSITIVE_HOME_DIRS.some((s) =>
         isSameOrChildPath(normalized, posix.resolve(canonicalHome, s))
       );
@@ -289,17 +302,20 @@ export function buildBwrapArgs(
     '/tmp'
   );
 
-  // Mask host runtime sockets (/run/user: D-Bus, Wayland, ssh-agent, systemd user) & /var/tmp
-  for (const hostDir of ['/run/user', '/var/tmp']) {
+  // Mask host runtime sockets (/run/user: D-Bus, Wayland, ssh-agent, systemd user), /var/tmp, and /root
+  for (const hostDir of ['/run/user', '/var/tmp', '/root']) {
     if (!isSameOrChildPath(canonicalWorkspace, hostDir) && pathExists(hostDir)) {
       args.push('--tmpfs', hostDir);
     }
   }
 
   // Read-side isolation for $HOME / /home & workspace bind mount
-  if (canonicalHome && canonicalWorkspace === canonicalHome) {
-    // User explicitly bound their entire $HOME as workspace: bind $HOME FIRST, then overlay secret masks LAST
-    // so bwrap applies the tmpfs/dev-null masks on top of the bound $HOME directory.
+  const workspaceEnclosesHome = Boolean(
+    canonicalHome && isSameOrChildPath(canonicalHome, canonicalWorkspace)
+  );
+  if (workspaceEnclosesHome && canonicalHome) {
+    // Workspace is $HOME or a parent directory enclosing $HOME (e.g. /home, /Users, /):
+    // bind workspace FIRST, then overlay secret masks LAST so bwrap masks stay on top.
     args.push('--bind', canonicalWorkspace, canonicalWorkspace);
     for (const rel of SENSITIVE_HOME_DIRS) {
       const target = posix.resolve(canonicalHome, rel);
@@ -309,6 +325,12 @@ export function buildBwrapArgs(
     }
     for (const rel of SENSITIVE_HOME_FILES) {
       const target = posix.resolve(canonicalHome, rel);
+      if (pathExists(target)) {
+        args.push('--ro-bind', '/dev/null', target);
+      }
+    }
+    for (const credFile of ['.cargo/credentials', '.cargo/credentials.toml']) {
+      const target = posix.resolve(canonicalHome, credFile);
       if (pathExists(target)) {
         args.push('--ro-bind', '/dev/null', target);
       }
@@ -333,6 +355,15 @@ export function buildBwrapArgs(
       );
       for (const mountDir of toolchainMounts) {
         args.push('--ro-bind', mountDir, mountDir);
+      }
+      // Hide Cargo registry credentials if ~/.cargo was mounted
+      if (toolchainMounts.some((m) => isSameOrChildPath(posix.resolve(canonicalHome, '.cargo'), m))) {
+        for (const credFile of ['.cargo/credentials', '.cargo/credentials.toml']) {
+          const target = posix.resolve(canonicalHome, credFile);
+          if (pathExists(target)) {
+            args.push('--ro-bind', '/dev/null', target);
+          }
+        }
       }
     }
     // Re-bind workspaceRoot read-write LAST (works even when workspaceRoot is inside /home or /tmp)
@@ -376,7 +407,10 @@ export function buildSeatbeltProfile(
     '(allow file-write* (subpath "/tmp") (subpath "/private/tmp") (literal "/dev/null") (literal "/dev/tty"))',
   ];
 
-  if (canonicalHome && canonicalWorkspace !== canonicalHome) {
+  const workspaceEnclosesHome = Boolean(
+    canonicalHome && isSameOrChildPath(canonicalHome, canonicalWorkspace)
+  );
+  if (canonicalHome && !workspaceEnclosesHome) {
     // Read-side isolation for $HOME on macOS
     lines.push(`(deny file-read* (subpath "${esc(canonicalHome)}"))`);
     lines.push(`(allow file-read* (literal "${esc(canonicalHome)}"))`);
@@ -385,11 +419,16 @@ export function buildSeatbeltProfile(
       const target = posix.join(canonicalHome, rel);
       lines.push(`(allow file-read* (subpath "${esc(target)}"))`);
     }
+    for (const credFile of ['.cargo/credentials', '.cargo/credentials.toml']) {
+      lines.push(`(deny file-read* (literal "${esc(posix.join(canonicalHome, credFile))}"))`);
+    }
   } else if (canonicalHome) {
-    for (const rel of SENSITIVE_HOME_DIRS) {
+    // Workspace is $HOME or encloses $HOME: emit sensitive denies LAST (Seatbelt is last-match-wins)
+    lines.push(`(allow file-read* (subpath "${esc(canonicalWorkspace)}"))`);
+    for (const rel of [...SENSITIVE_HOME_DIRS, ...SENSITIVE_MACOS_HOME_DIRS]) {
       lines.push(`(deny file-read* (subpath "${esc(posix.join(canonicalHome, rel))}"))`);
     }
-    for (const rel of SENSITIVE_HOME_FILES) {
+    for (const rel of [...SENSITIVE_HOME_FILES, '.cargo/credentials', '.cargo/credentials.toml']) {
       lines.push(`(deny file-read* (literal "${esc(posix.join(canonicalHome, rel))}"))`);
     }
   }
@@ -702,13 +741,14 @@ export function getWinSandboxBinaryCandidates(options?: {
         'quiet-sandbox-win.exe'
       )
     );
-    push(resolveLikePath(cwd, 'packages/core/native/win-sandbox/bin', archDir, 'quiet-sandbox-win.exe'));
-    push(
-      resolveLikePath(cwd, 'quiet-agent/packages/core/native/win-sandbox/bin', archDir, 'quiet-sandbox-win.exe')
-    );
+    if (getEnvValueCI(env, 'QUIET_AGENT_DEV') === '1') {
+      push(resolveLikePath(cwd, 'packages/core/native/win-sandbox/bin', archDir, 'quiet-sandbox-win.exe'));
+      push(
+        resolveLikePath(cwd, 'quiet-agent/packages/core/native/win-sandbox/bin', archDir, 'quiet-sandbox-win.exe')
+      );
+    }
   }
 
-  push('quiet-sandbox-win.exe');
   return candidates;
 }
 

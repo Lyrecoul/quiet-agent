@@ -38,6 +38,10 @@ export function parseLocalFileHref(rawHref: string): ParsedLocalFileLink | null 
   if (/^file:\/\//i.test(working)) {
     isFileUri = true;
     working = working.replace(/^file:\/\//i, '');
+    // Reject non-local UNC/authority paths (e.g. file://evil.host/share/x or file:////host/share)
+    if (/^\/{2,}/.test(working) || (/^[^/\\]+[/\\]/.test(working) && !/^localhost\//i.test(working) && !WINDOWS_DRIVE_RE.test(working))) {
+      return null;
+    }
     // Strip optional `localhost` authority: `file://localhost/home/...` -> `/home/...`
     if (/^localhost\//i.test(working)) {
       working = working.slice('localhost'.length);
@@ -89,6 +93,7 @@ export function parseLocalFileHref(rawHref: string): ParsedLocalFileLink | null 
 
   let decoded = safeDecodeURIComponent(working).trim();
   if (!decoded) return null;
+  if (/^(\\\\|\/\/)/.test(decoded)) return null;
 
   if (
     isVirtualLocalUri &&

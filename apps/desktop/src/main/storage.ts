@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -153,7 +154,13 @@ function readJsonSafe<T>(
     console.error(`[storage] Failed to read/parse JSON (${filePath}):`, err);
     try {
       if (existsSync(filePath)) {
-        copyFileSync(filePath, `${filePath}.corrupt.${Date.now()}.bak`);
+        const bakPath = `${filePath}.corrupt.${Date.now()}.bak`;
+        copyFileSync(filePath, bakPath);
+        try {
+          chmodSync(bakPath, 0o600);
+        } catch {
+          // ignore on filesystems that don't support POSIX modes
+        }
       }
     } catch {
       // Ignore backup copy errors
@@ -243,8 +250,14 @@ export class LocalHarnessStorage {
   constructor() {
     this.dir = join(app.getPath('userData'), 'quiet-agent-data');
     this.wallpapersDir = join(this.dir, 'wallpapers');
-    mkdirSync(this.dir, { recursive: true });
-    mkdirSync(this.wallpapersDir, { recursive: true });
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    mkdirSync(this.wallpapersDir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(this.dir, 0o700);
+      chmodSync(this.wallpapersDir, 0o700);
+    } catch {
+      // ignore on platforms without POSIX mode support
+    }
 
     this.settingsPath = join(this.dir, 'settings.json');
     this.providersPath = join(this.dir, 'providers.json');
@@ -327,7 +340,7 @@ export class LocalHarnessStorage {
         : Boolean(this.secrets[p.id]?.value),
     }));
     if (missingDefaults.length > 0) {
-      atomicWriteJson(this.providersPath, this.providers);
+      atomicWriteJson(this.providersPath, this.providers, { mode: 0o600 });
     }
 
     const storedSearchProviders = readJsonSafe<SearchProviderConfig[]>(
@@ -347,7 +360,7 @@ export class LocalHarnessStorage {
         p.type === 'searxng' ? Boolean(this.secrets[`search:${p.id}:password`]?.value) : undefined,
     }));
     if (missingSearchDefaults.length > 0 || !existsSync(this.searchProvidersPath)) {
-      atomicWriteJson(this.searchProvidersPath, this.searchProviders);
+      atomicWriteJson(this.searchProvidersPath, this.searchProviders, { mode: 0o600 });
     }
 
     this.modelsDev = readJsonSafe<ModelsDevSnapshot | null>(
@@ -473,7 +486,7 @@ export class LocalHarnessStorage {
           })
         : this.settings.skills,
     };
-    atomicWriteJson(this.settingsPath, this.settings);
+    atomicWriteJson(this.settingsPath, this.settings, { mode: 0o600 });
     return this.settings;
   }
 
@@ -605,7 +618,7 @@ export class LocalHarnessStorage {
       ...this.settings,
       approvalRules: [rule, ...this.settings.approvalRules],
     };
-    atomicWriteJson(this.settingsPath, this.settings);
+    atomicWriteJson(this.settingsPath, this.settings, { mode: 0o600 });
     return this.settings;
   }
 
@@ -613,9 +626,39 @@ export class LocalHarnessStorage {
     return this.providers;
   }
 
+  getDataDir(): string {
+    return this.dir;
+  }
+
   saveProvider(input: Omit<ProviderConfig, 'hasStoredSecret'> & { apiKey?: string }): ProviderConfig {
-    if (input.apiKey && input.apiKey.trim().length > 0) {
-      this.setSecret(input.id, input.apiKey.trim());
+    const SAFE_PROVIDER_ID_RE = /^[a-zA-Z0-9._-]+$/;
+    if (
+      !SAFE_PROVIDER_ID_RE.test(input.id) ||
+      input.id === '__proto__' ||
+      input.id === 'constructor' ||
+      input.id === 'prototype'
+    ) {
+      throw new Error(`非法的供应商 ID：${input.id}`);
+    }
+
+    const existing = this.providers.find((p) => p.id === input.id);
+    const hasNewApiKey = Boolean(input.apiKey && input.apiKey.trim().length > 0);
+    if (existing && !hasNewApiKey && existing.baseUrl && input.baseUrl) {
+      const originOf = (u: string) => {
+        try {
+          return new URL(u).origin;
+        } catch {
+          return u.trim().toLowerCase();
+        }
+      };
+      if (originOf(existing.baseUrl) !== originOf(input.baseUrl) && this.secrets[input.id]) {
+        delete this.secrets[input.id];
+        this.persistSecrets();
+      }
+    }
+
+    if (hasNewApiKey) {
+      this.setSecret(input.id, input.apiKey!.trim());
     }
 
     const hasStoredSecret = !providerRequiresSecret(input)
@@ -644,7 +687,7 @@ export class LocalHarnessStorage {
       this.providers[idx] = { ...this.providers[idx], ...nextConfig };
     }
 
-    atomicWriteJson(this.providersPath, this.providers);
+    atomicWriteJson(this.providersPath, this.providers, { mode: 0o600 });
     const saved = this.providers[isNewProvider ? this.providers.length - 1 : idx]!;
 
     // Seed presets from cached models.dev snapshot immediately for newly added custom providers
@@ -668,7 +711,7 @@ export class LocalHarnessStorage {
     this.providers = this.providers.filter((p) => p.id !== providerId);
     delete this.secrets[providerId];
     this.models = this.models.filter((m) => m.providerId !== providerId);
-    atomicWriteJson(this.providersPath, this.providers);
+    atomicWriteJson(this.providersPath, this.providers, { mode: 0o600 });
     this.persistSecrets();
     atomicWriteJson(this.modelsPath, this.models);
   }
@@ -811,7 +854,7 @@ export class LocalHarnessStorage {
         ? { ...p, lastSyncedAt: new Date().toISOString(), lastLatencyMs: latencyMs }
         : p
     );
-    atomicWriteJson(this.providersPath, this.providers);
+    atomicWriteJson(this.providersPath, this.providers, { mode: 0o600 });
     return this.models;
   }
 
@@ -849,7 +892,7 @@ export class LocalHarnessStorage {
     this.providers = this.providers.map((p) =>
       p.id === providerId ? { ...p, hasStoredSecret: !providerRequiresSecret(p) } : p
     );
-    atomicWriteJson(this.providersPath, this.providers);
+    atomicWriteJson(this.providersPath, this.providers, { mode: 0o600 });
   }
 
   listSearchProviders(): SearchProviderConfig[] {
@@ -897,7 +940,7 @@ export class LocalHarnessStorage {
     } else {
       this.searchProviders[idx] = { ...this.searchProviders[idx], ...nextConfig };
     }
-    atomicWriteJson(this.searchProvidersPath, this.searchProviders);
+    atomicWriteJson(this.searchProvidersPath, this.searchProviders, { mode: 0o600 });
     return this.searchProviders[idx === -1 ? this.searchProviders.length - 1 : idx]!;
   }
 
@@ -915,7 +958,7 @@ export class LocalHarnessStorage {
       };
       return updated;
     });
-    atomicWriteJson(this.searchProvidersPath, this.searchProviders);
+    atomicWriteJson(this.searchProvidersPath, this.searchProviders, { mode: 0o600 });
     return updated;
   }
 
@@ -932,7 +975,7 @@ export class LocalHarnessStorage {
         ? { ...p, lastTestedAt: new Date().toISOString(), lastLatencyMs: latencyMs }
         : p
     );
-    atomicWriteJson(this.searchProvidersPath, this.searchProviders);
+    atomicWriteJson(this.searchProvidersPath, this.searchProviders, { mode: 0o600 });
   }
 
   private persistSecrets(): void {
@@ -1234,7 +1277,7 @@ export class LocalHarnessStorage {
     } else {
       this.mcpServers.push(nextConfig);
     }
-    atomicWriteJson(this.mcpServersPath, this.mcpServers);
+    atomicWriteJson(this.mcpServersPath, this.mcpServers, { mode: 0o600 });
     return nextConfig;
   }
 
@@ -1255,7 +1298,7 @@ export class LocalHarnessStorage {
     if (secretsDirty) {
       this.persistSecrets();
     }
-    atomicWriteJson(this.mcpServersPath, this.mcpServers);
+    atomicWriteJson(this.mcpServersPath, this.mcpServers, { mode: 0o600 });
     return true;
   }
 
@@ -1272,7 +1315,7 @@ export class LocalHarnessStorage {
       updatedAt: new Date().toISOString(),
     };
     this.mcpServers[idx] = updated;
-    atomicWriteJson(this.mcpServersPath, this.mcpServers);
+    atomicWriteJson(this.mcpServersPath, this.mcpServers, { mode: 0o600 });
     return updated;
   }
 

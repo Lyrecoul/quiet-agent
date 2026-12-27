@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   DEFAULT_CANVAS_BACKGROUND_SETTINGS,
   type RunEvent,
@@ -8,11 +8,7 @@ import { SharedSvgDefs } from './components/icons/BrandAndProviderIcons';
 import { Sidebar } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
 import { ConversationStage } from './components/ConversationStage';
-import { ArtifactPane } from './components/ArtifactPane';
 import { ContextMenu } from './components/ContextMenu';
-import { SettingsModal } from './components/SettingsModal';
-import { CommandPalette } from './components/CommandPalette';
-import { ExternalLinkModal } from './components/ExternalLinkModal';
 import { WindowFileDropOverlay } from './components/WindowFileDropOverlay';
 import { WindowControls } from './components/WindowControls';
 import { PaperBackgroundLayer } from './components/PaperBackgroundLayer';
@@ -20,6 +16,19 @@ import { QuietToast } from './components/QuietToast';
 import { installMathSelectionHandlers } from './utils/mathSelection';
 import { installSmoothSelectionBackdrop } from './utils/smoothSelection';
 import { installPanguDomAutoSpacing } from './utils/panguDom';
+
+const ArtifactPane = lazy(() =>
+  import('./components/ArtifactPane').then((m) => ({ default: m.ArtifactPane }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const ExternalLinkModal = lazy(() =>
+  import('./components/ExternalLinkModal').then((m) => ({ default: m.ExternalLinkModal }))
+);
 
 const FONT_MAP = {
   serif: 'var(--font-serif)',
@@ -34,10 +43,32 @@ const MEASURE_MAP = {
 } as const;
 
 export function App() {
-  const settings = useAppStore((s) => s.settings);
+  const theme = useAppStore((s) => s.settings.theme);
+  const proseFont = useAppStore((s) => s.settings.proseFont);
+  const readingMeasure = useAppStore((s) => s.settings.readingMeasure);
+  const stickyPromptMode = useAppStore((s) => s.settings.stickyPromptMode);
+  const autoPanguSpacing = useAppStore((s) => s.settings.autoPanguSpacing ?? true);
+  const cjkTextAutospace = useAppStore((s) => s.settings.cjkTextAutospace ?? true);
+  const canvasBackground = useAppStore((s) => s.settings.canvasBackground);
   const canvasBackgroundObjectUrl = useAppStore((s) => s.canvasBackgroundObjectUrl);
   const zenMode = useAppStore((s) => s.zenMode);
   const artifactPaneOpen = useAppStore((s) => s.artifactPaneOpen);
+  const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
+  const hasPendingExternalLink = useAppStore((s) => Boolean(s.pendingExternalLink));
+  const [artifactEverOpened, setArtifactEverOpened] = useState(artifactPaneOpen);
+  const [settingsEverOpened, setSettingsEverOpened] = useState(settingsOpen);
+  const [extLinkEverOpened, setExtLinkEverOpened] = useState(hasPendingExternalLink);
+
+  useEffect(() => {
+    if (artifactPaneOpen) setArtifactEverOpened(true);
+  }, [artifactPaneOpen]);
+  useEffect(() => {
+    if (settingsOpen) setSettingsEverOpened(true);
+  }, [settingsOpen]);
+  useEffect(() => {
+    if (hasPendingExternalLink) setExtLinkEverOpened(true);
+  }, [hasPendingExternalLink]);
   const closeAllOverlays = useAppStore((s) => s.closeAllOverlays);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
@@ -89,32 +120,29 @@ export function App() {
 
   // Sync design tokens to <html> and <body>
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', settings.theme);
-  }, [settings.theme]);
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
 
   useEffect(() => {
-    document.documentElement.style.setProperty('--font-prose', FONT_MAP[settings.proseFont]);
-  }, [settings.proseFont]);
+    document.documentElement.style.setProperty('--font-prose', FONT_MAP[proseFont]);
+  }, [proseFont]);
 
   useEffect(() => {
-    document.documentElement.style.setProperty('--measure-active', MEASURE_MAP[settings.readingMeasure]);
-  }, [settings.readingMeasure]);
+    document.documentElement.style.setProperty('--measure-active', MEASURE_MAP[readingMeasure]);
+  }, [readingMeasure]);
 
   useEffect(() => {
-    document.body.classList.toggle('sticky-prompt-mode', settings.stickyPromptMode);
-  }, [settings.stickyPromptMode]);
+    document.body.classList.toggle('sticky-prompt-mode', stickyPromptMode);
+  }, [stickyPromptMode]);
 
   useEffect(() => {
-    if (!(settings.autoPanguSpacing ?? true)) return;
+    if (!autoPanguSpacing) return;
     return installPanguDomAutoSpacing(document.body);
-  }, [settings.autoPanguSpacing]);
+  }, [autoPanguSpacing]);
 
   useEffect(() => {
-    document.documentElement.classList.toggle(
-      'no-text-autospace',
-      !(settings.cjkTextAutospace ?? true)
-    );
-  }, [settings.cjkTextAutospace]);
+    document.documentElement.classList.toggle('no-text-autospace', !cjkTextAutospace);
+  }, [cjkTextAutospace]);
 
   // Wire Electron IPC streaming events when running inside Electron, coalescing
   // high-frequency delta tokens per animation frame so rapid streaming never starves UI rendering.
@@ -175,15 +203,24 @@ export function App() {
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
 
+      const hasModalBlocking = (s: ReturnType<typeof useAppStore.getState>) =>
+        s.settingsOpen ||
+        s.commandPaletteOpen ||
+        Boolean(s.pendingExternalLink) ||
+        s.attachmentPreviewOpenCount > 0;
+
       if (mod && key === 'k') {
+        const state = useAppStore.getState();
+        if (state.attachmentPreviewOpenCount > 0) return;
         e.preventDefault();
         setCommandPaletteOpen(true);
       } else if (mod && e.key === '.') {
         e.preventDefault();
         toggleZenMode();
       } else if (mod && e.key === ',') {
-        e.preventDefault();
         const state = useAppStore.getState();
+        if (state.attachmentPreviewOpenCount > 0) return;
+        e.preventDefault();
         if (state.settingsOpen) {
           closeSettings();
         } else {
@@ -192,9 +229,7 @@ export function App() {
       } else if (mod && key === 'f') {
         const state = useAppStore.getState();
         if (
-          !state.settingsOpen &&
-          !state.commandPaletteOpen &&
-          !state.pendingExternalLink &&
+          !hasModalBlocking(state) &&
           state.activeConvId &&
           (state.turnsByConv[state.activeConvId]?.length ?? 0) > 0
         ) {
@@ -203,19 +238,19 @@ export function App() {
         }
       } else if (mod && key === 'n') {
         const state = useAppStore.getState();
-        if (!state.settingsOpen && !state.commandPaletteOpen && !state.pendingExternalLink) {
+        if (!hasModalBlocking(state)) {
           e.preventDefault();
           state.startNewConversation();
         }
       } else if (mod && key === 'b') {
         const state = useAppStore.getState();
-        if (!state.settingsOpen && !state.commandPaletteOpen && !state.pendingExternalLink) {
+        if (!hasModalBlocking(state)) {
           e.preventDefault();
           state.toggleSidebar();
         }
       } else if (mod && e.key === '\\') {
         const state = useAppStore.getState();
-        if (!state.settingsOpen && !state.commandPaletteOpen && !state.pendingExternalLink) {
+        if (!hasModalBlocking(state)) {
           e.preventDefault();
           state.toggleArtifactPane();
         }
@@ -223,17 +258,26 @@ export function App() {
         if (e.defaultPrevented) return;
         const state = useAppStore.getState();
         if (state.pendingExternalLink) {
+          e.preventDefault();
           dismissExternalLink();
         } else if (state.commandPaletteOpen) {
+          e.preventDefault();
           setCommandPaletteOpen(false);
+        } else if (state.settingsOpen) {
+          e.preventDefault();
+          closeSettings();
+        } else if (state.attachmentPreviewOpenCount > 0) {
+          // Handled by AttachmentPreviewModal
+          return;
         } else if (state.contextMenu.open) {
+          e.preventDefault();
           state.closeContextMenu();
         } else if (state.activePopover !== null) {
+          e.preventDefault();
           state.setActivePopover(null);
         } else if (state.conversationFindOpen) {
+          e.preventDefault();
           state.setConversationFindOpen(false);
-        } else if (state.settingsOpen) {
-          closeSettings();
         }
       }
     };
@@ -241,7 +285,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [closeAllOverlays, closeSettings, dismissExternalLink, setCommandPaletteOpen, toggleZenMode]);
 
-  const canvasBg = settings.canvasBackground ?? DEFAULT_CANVAS_BACKGROUND_SETTINGS;
+  const canvasBg = canvasBackground ?? DEFAULT_CANVAS_BACKGROUND_SETTINGS;
   const hasPaperBg = Boolean(canvasBg.enabled && canvasBackgroundObjectUrl);
 
   return (
@@ -268,16 +312,32 @@ export function App() {
             <Topbar />
             <ConversationStage />
           </div>
-          <ArtifactPane />
+          {artifactEverOpened && (
+            <Suspense fallback={null}>
+              <ArtifactPane />
+            </Suspense>
+          )}
           <WindowControls />
         </main>
       </div>
 
       <ContextMenu />
       <WindowFileDropOverlay />
-      <SettingsModal />
-      <CommandPalette />
-      <ExternalLinkModal />
+      {settingsEverOpened && (
+        <Suspense fallback={null}>
+          <SettingsModal />
+        </Suspense>
+      )}
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette />
+        </Suspense>
+      )}
+      {extLinkEverOpened && (
+        <Suspense fallback={null}>
+          <ExternalLinkModal />
+        </Suspense>
+      )}
 
       <QuietToast />
     </>

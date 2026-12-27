@@ -150,7 +150,7 @@ export function installMathSelectionHandlers(): () => void {
     } else {
       const scopeEl =
         common.nodeType === Node.ELEMENT_NODE ? (common as Element) : common.parentElement;
-      if (scopeEl) {
+      if (scopeEl && scopeEl.querySelector('[data-math-tex]')) {
         const candidates = scopeEl.querySelectorAll<HTMLElement>('[data-math-tex]');
         for (const el of candidates) {
           try {

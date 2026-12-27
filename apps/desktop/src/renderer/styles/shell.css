@@ -846,7 +846,7 @@
 }
 .conv-hover-card {
   position: fixed;
-  z-index: 1100;
+  z-index: var(--z-popover);
   width: 248px;
   padding: 11px 13px;
   border-radius: var(--radius-md);

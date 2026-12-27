@@ -293,7 +293,7 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
     a.href = url;
     a.download = `${spec.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'}.svg`;
     a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => URL.revokeObjectURL(url), 15_000);
   };
 
   const handleExpandSplit = () => {
@@ -326,7 +326,9 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
       : Math.min(330, Math.max(240, Math.round(chartW * 0.48)));
 
   const placeTooltip = (localX: number, localY: number, title: string, rows: TooltipState['rows']) => {
-    const clampedX = Math.max(12, Math.min(chartW - 180, localX + 14));
+    const flipLeft = localX > chartW * 0.6;
+    const rawX = flipLeft ? localX - 200 : localX + 14;
+    const clampedX = Math.max(8, Math.min(chartW - 216, rawX));
     const clampedY = Math.max(8, Math.min(chartH - 72, localY - 12));
     setTooltip({ x: clampedX, y: clampedY, title, rows });
   };
@@ -894,8 +896,8 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
                                 animate={{ cx: pt.x, cy: pt.y, r: targetR, opacity: 1 }}
                                 transition={{
                                   r: { duration: reduced ? 0 : 0.14, ease: 'easeOut' },
-                                  cx: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
-                                  cy: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                                  cx: { duration: 0 },
+                                  cy: { duration: 0 },
                                   opacity: {
                                     duration: reduced ? 0 : 0.2,
                                     delay:
@@ -1330,8 +1332,8 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
                   }}
                   transition={{
                     r: { duration: reduced ? 0 : 0.14, ease: 'easeOut' },
-                    cx: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
-                    cy: { duration: reduced ? 0 : 0.32, ease: CHART_EASE },
+                    cx: { duration: 0 },
+                    cy: { duration: 0 },
                   }}
                   fill={hoverIdx === dIdx ? 'var(--bg-canvas)' : color}
                   stroke={color}
@@ -1564,7 +1566,7 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
                     exit={reduced ? undefined : { opacity: 0, scale: 0.96, y: 2 }}
                     transition={{ duration: reduced ? 0 : 0.14, ease: CHART_EASE }}
                     className="chart-tooltip"
-                    style={{ left: tooltip.x + 14, top: tooltip.y + 14 }}
+                    style={{ left: tooltip.x, top: tooltip.y + 14 }}
                   >
                     <div className="chart-tooltip-title">{tooltip.title}</div>
                     {tooltip.rows.map((row, idx) => (
@@ -1595,7 +1597,10 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
                         onClick={() => {
                           setHiddenSeries((prev) => {
                             const next = { ...prev, [idx]: !prev[idx] };
-                            const remaining = spec.categories.filter((_, i) => !next[i]).length;
+                            const primaryVals = spec.series[0]?.values ?? [];
+                            const remaining = spec.categories.filter(
+                              (_, i) => !next[i] && Number(primaryVals[i] ?? 0) > 0
+                            ).length;
                             return remaining === 0 ? prev : next;
                           });
                         }}

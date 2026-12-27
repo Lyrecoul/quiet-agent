@@ -360,6 +360,7 @@ function runShellCommand(
       killEscalationTimer.unref?.();
     };
 
+    let timeoutSettleTimer: ReturnType<typeof setTimeout> | null = null;
     const cleanup = () => {
       clearTimeout(timer);
       if (killEscalationTimer) {
@@ -370,6 +371,10 @@ function runShellCommand(
         clearTimeout(abortSettleTimer);
         abortSettleTimer = null;
       }
+      if (timeoutSettleTimer) {
+        clearTimeout(timeoutSettleTimer);
+        timeoutSettleTimer = null;
+      }
       signal.removeEventListener('abort', onAbort);
     };
 
@@ -377,6 +382,28 @@ function runShellCommand(
       timedOut = true;
       killProcessTree(child, 'SIGTERM');
       scheduleForceKill(2_000);
+      timeoutSettleTimer = setTimeout(() => {
+        timeoutSettleTimer = null;
+        if (settled) return;
+        settled = true;
+        killProcessTree(child, 'SIGKILL');
+        try {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } catch {
+          // Ignore stream destroy errors
+        }
+        cleanup();
+        resolvePromise({
+          stdout,
+          stderr,
+          exitCode: null,
+          timedOut: true,
+          sandboxed: spec.sandboxed,
+          sandboxBackend: spec.backend,
+        });
+      }, 3_500);
+      timeoutSettleTimer.unref?.();
     }, timeoutMs);
 
     const onAbort = () => {
@@ -420,11 +447,13 @@ function runShellCommand(
     };
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdoutTruncated) return;
       const res = appendBounded(stdout, stdoutTruncated, stdoutDecoder.write(chunk));
       stdout = res.next;
       stdoutTruncated = res.truncated;
     });
     child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrTruncated) return;
       const res = appendBounded(stderr, stderrTruncated, stderrDecoder.write(chunk));
       stderr = res.next;
       stderrTruncated = res.truncated;
@@ -964,6 +993,9 @@ export class LocalWorkspaceToolExecutor {
         case 'write_file': {
           const rawPath = String(args.path ?? '');
           const content = String(args.content ?? '');
+          if (Buffer.byteLength(content, 'utf-8') > MAX_EDIT_FILE_BYTES) {
+            throw new Error(`写入内容超过 5 MB 大小上限（${rawPath}）`);
+          }
           const abs = resolveWorkspacePath(ctx.workspaceRoot, rawPath);
           const existed = existsSync(abs);
           let before = '';

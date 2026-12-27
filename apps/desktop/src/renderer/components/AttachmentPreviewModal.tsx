@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
 import type { AttachmentItem } from '@quiet-agent/core';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { useAppStore } from '../store/useAppStore';
 import { formatAttachmentSize } from '../utils/attachments';
 import { GlisseSegmented } from './GlisseSegmented';
 
@@ -51,6 +53,17 @@ export const AttachmentPreviewModal = memo(function AttachmentPreviewModal({
       bodyRef.current.scrollTop = 0;
     }
   }, [displayed?.id, activeTab, pageIdx]);
+
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(isOpen, dialogRef);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    useAppStore.getState().adjustAttachmentPreviewOpenCount(1);
+    return () => {
+      useAppStore.getState().adjustAttachmentPreviewOpenCount(-1);
+    };
+  }, [isOpen]);
 
   useSmoothWheelScroll(bodyRef, {
     rebindKey: `${isOpen}-${displayed?.id ?? 'none'}-${activeTab}-${pageIdx}`,
@@ -111,11 +124,13 @@ export const AttachmentPreviewModal = memo(function AttachmentPreviewModal({
     <div
       className={`modal-backdrop attach-preview-backdrop${isOpen ? ' open' : ''}`}
       aria-hidden={!isOpen}
+      inert={!isOpen || undefined}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
+        ref={dialogRef}
         className="attach-preview-modal elevated-popover"
         role="dialog"
         aria-modal="true"
@@ -167,6 +182,7 @@ export const AttachmentPreviewModal = memo(function AttachmentPreviewModal({
                   className="attach-preview-nav-btn"
                   disabled={pageIdx <= 0}
                   title="上一页 (←)"
+                  aria-label="上一页"
                   onClick={() => setPageIdx((i) => Math.max(0, i - 1))}
                 >
                   <ChevronLeft size={14} strokeWidth={1.8} />
@@ -188,6 +204,7 @@ export const AttachmentPreviewModal = memo(function AttachmentPreviewModal({
                   className="attach-preview-nav-btn"
                   disabled={pageIdx >= pageImages.length - 1}
                   title="下一页 (→)"
+                  aria-label="下一页"
                   onClick={() => setPageIdx((i) => Math.min(pageImages.length - 1, i + 1))}
                 >
                   <ChevronRight size={14} strokeWidth={1.8} />
@@ -221,13 +238,24 @@ export const AttachmentPreviewModal = memo(function AttachmentPreviewModal({
                         : ''}
                   </figcaption>
                 </figure>
-              ) : (
+              ) : textSections.length > 0 ? (
                 <div className="attach-preview-text-list">
                   {textSections.map((section, idx) => (
                     <pre key={idx} className="attach-preview-text mono">
                       {section}
                     </pre>
                   ))}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    padding: '48px 24px',
+                    textAlign: 'center',
+                    fontSize: 13.5,
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  该附件暂无可预览的图片或文本内容
                 </div>
               )}
             </div>

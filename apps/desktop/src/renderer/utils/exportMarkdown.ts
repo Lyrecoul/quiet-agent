@@ -63,6 +63,30 @@ function extractTurnAssistantMarkdown(turn: ChatTurn): string {
         sections.push(`> [${kindLabel}] ${title}`);
       }
     }
+    if (turn.questions?.length) {
+      const qaLines: string[] = [];
+      for (const q of turn.questions) {
+        if (q.resolution?.status === 'submitted' && q.resolution.answers.length > 0) {
+          const answerSummary = q.resolution.answers
+            .map((a) => {
+              const vals = [...a.selectedOptions, ...(a.customText ? [a.customText] : [])].join('、');
+              return `${a.question}: ${vals}`;
+            })
+            .join('；');
+          qaLines.push(`- **${q.spec.title || '确认问题'}**：${answerSummary}`);
+        }
+      }
+      if (qaLines.length > 0) {
+        sections.push(`> **已确认问答**\n${qaLines.join('\n')}`);
+      }
+    }
+    if (turn.todoList?.items?.length) {
+      const todoLines = turn.todoList.items.map((item) => {
+        const mark = item.status === 'done' ? 'x' : item.status === 'skipped' ? '-' : ' ';
+        return `- [${mark}] ${item.title}`;
+      });
+      sections.push(todoLines.join('\n'));
+    }
   }
 
   return sections.join('\n\n').trim();
@@ -102,7 +126,7 @@ export function formatConversationAsMarkdown(options: {
   return `${header}\n\n---\n\n${body.join('\n\n---\n\n')}`;
 }
 
-export function downloadMarkdownFile(title: string, markdown: string): void {
+export function downloadMarkdownFile(title: string, markdown: string): string {
   const baseName = title.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'conversation';
   const fileName = baseName.toLowerCase().endsWith('.md') ? baseName : `${baseName}.md`;
   const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
@@ -113,7 +137,8 @@ export function downloadMarkdownFile(title: string, markdown: string): void {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 15_000);
+  return fileName;
 }
 
 export async function loadConversationTurnsForExport(convId: string): Promise<ChatTurn[]> {

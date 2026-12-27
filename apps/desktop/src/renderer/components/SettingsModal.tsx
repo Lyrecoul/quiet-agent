@@ -47,6 +47,7 @@ import {
 } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { GlisseSegmented } from './GlisseSegmented';
 import { QuietSelect, type QuietSelectOption } from './QuietSelect';
 import { ProviderBrandIcon } from './icons/BrandAndProviderIcons';
@@ -176,6 +177,8 @@ export function SettingsModal() {
   return (
     <div
       className={`modal-backdrop${settingsOpen ? ' open' : ''}`}
+      aria-hidden={!settingsOpen}
+      inert={!settingsOpen || undefined}
       onClick={(e) => {
         if (e.target === e.currentTarget) closeSettings();
       }}
@@ -282,6 +285,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
 
   useEffect(() => {
     setConfirmDangerKey(null);
+    setShowKeyText(false);
   }, [selectedProviderId, settingsTab]);
 
   useEffect(() => {
@@ -521,9 +525,12 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
       setAdvancedOpen(false);
       if (syncAfterCreate) {
         setSyncingId(created.id);
-        const res = await syncProviderModels(created.id);
-        setSyncStatus((prev) => ({ ...prev, [created.id]: res }));
-        setSyncingId(null);
+        try {
+          const res = await syncProviderModels(created.id);
+          setSyncStatus((prev) => ({ ...prev, [created.id]: res }));
+        } finally {
+          setSyncingId(null);
+        }
       }
     } finally {
       setCreatingProvider(false);
@@ -620,9 +627,29 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
     });
   };
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(settingsOpen, dialogRef, { autoFocus: true });
+
+  useEffect(() => {
+    if (!settingsOpen || !addingProvider) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        setAddingProvider(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [settingsOpen, addingProvider]);
+
   return (
       <div
+        ref={dialogRef}
         className="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="设置"
         onClick={(e) => e.stopPropagation()}
       >
         <nav className="settings-nav">
@@ -719,7 +746,12 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                   </button>
                 </>
               )}
-              <button type="button" className="canvas-icon-btn" onClick={closeSettings}>
+              <button
+                type="button"
+                className="canvas-icon-btn"
+                aria-label="关闭设置"
+                onClick={closeSettings}
+              >
                 <X size={16} strokeWidth={1.6} />
               </button>
             </div>
@@ -944,6 +976,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                             </div>
                             <input
                               type="range"
+                              aria-label="背景不透明度"
                               className="quiet-range"
                               min={5}
                               max={60}
@@ -974,6 +1007,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                             </div>
                             <input
                               type="range"
+                              aria-label="背景柔焦程度"
                               className="quiet-range"
                               min={0}
                               max={24}
@@ -1206,6 +1240,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                       <button
                         type="button"
                         role="switch"
+                        aria-label="允许审批时临时绕过沙盒"
                         aria-checked={sandboxSettings.allowBypassInApproval}
                         className={`quiet-switch${sandboxSettings.allowBypassInApproval ? ' on' : ''}`}
                         onClick={() =>
@@ -1213,9 +1248,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                             allowBypassInApproval: !sandboxSettings.allowBypassInApproval,
                           })
                         }
-                      >
-                        <span className="quiet-switch-thumb" />
-                      </button>
+                      />
                     </div>
 
                     <div className="setting-row">
@@ -1228,6 +1261,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                       <button
                         type="button"
                         role="switch"
+                        aria-label="隔离敏感环境变量"
                         aria-checked={sandboxSettings.stripSensitiveEnv}
                         className={`quiet-switch${sandboxSettings.stripSensitiveEnv ? ' on' : ''}`}
                         onClick={() =>
@@ -1235,9 +1269,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                             stripSensitiveEnv: !sandboxSettings.stripSensitiveEnv,
                           })
                         }
-                      >
-                        <span className="quiet-switch-thumb" />
-                      </button>
+                      />
                     </div>
                   </>
                 )}
@@ -1344,6 +1376,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                       value={newRulePattern}
                       onChange={(e) => setNewRulePattern(e.target.value)}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === 'Enter') {
                           e.preventDefault();
                           handleAddRule();
@@ -2004,7 +2037,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                                 void saveProviderToDesktop(activeProvider.id);
                               }}
                               onKeyDown={(e) => {
-                                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                                   e.preventDefault();
                                   void handleSaveProvider();
                                 }
@@ -2039,7 +2072,12 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                         <button
                           type="button"
                           className="btn-primary"
-                          disabled={syncingId === activeProvider.id}
+                          disabled={Boolean(syncingId)}
+                          title={
+                            syncingId && syncingId !== activeProvider.id
+                              ? '另一个供应商正在同步模型，请稍候'
+                              : undefined
+                          }
                           style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
                           onClick={() => void handleSyncModels()}
                         >
@@ -2100,7 +2138,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                               value={manualModelId}
                               onChange={(e) => setManualModelId(e.target.value)}
                               onKeyDown={(e) => {
-                                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                                   e.preventDefault();
                                   void handleAddManualModel();
                                 } else if (e.key === 'Escape') {
@@ -2117,7 +2155,7 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                               value={manualModelName}
                               onChange={(e) => setManualModelName(e.target.value)}
                               onKeyDown={(e) => {
-                                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                                   e.preventDefault();
                                   void handleAddManualModel();
                                 } else if (e.key === 'Escape') {
@@ -2132,7 +2170,12 @@ function SettingsModalContent({ settingsOpen }: { settingsOpen: boolean }) {
                             <button type="button" className="btn-ghost" onClick={() => setAddingManualModel(false)}>
                               取消
                             </button>
-                            <button type="button" className="btn-primary" onClick={() => void handleAddManualModel()}>
+                            <button
+                              type="button"
+                              className="btn-primary"
+                              disabled={!manualModelId.trim()}
+                              onClick={() => void handleAddManualModel()}
+                            >
                               添加并启用
                             </button>
                           </div>

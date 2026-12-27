@@ -46,12 +46,22 @@ const THEME_NAMES: Record<ThemeId, string> = {
   ink: '墨石暗夜',
 };
 
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+
 export function CommandPalette() {
+  const open = useAppStore((s) => s.commandPaletteOpen);
+  if (!open) return null;
+  return <CommandPaletteInner />;
+}
+
+function CommandPaletteInner() {
   const open = useAppStore((s) => s.commandPaletteOpen);
   const setOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const conversations = useAppStore((s) => s.conversations);
   const activeConvId = useAppStore((s) => s.activeConvId);
-  const turnsByConv = useAppStore((s) => s.turnsByConv);
+  const hasActiveTurns = useAppStore((s) =>
+    s.activeConvId ? (s.turnsByConv[s.activeConvId]?.length ?? 0) > 0 : false
+  );
   const runningId = useAppStore((s) => s.runningId);
   const projects = useAppStore((s) => s.projects);
   const agentMode = useAppStore((s) => s.settings.activeAgentMode);
@@ -143,7 +153,6 @@ export function CommandPalette() {
       },
     }));
 
-    const hasActiveTurns = Boolean(activeConvId && (turnsByConv[activeConvId]?.length ?? 0) > 0);
     const actionEntries: CommandEntry[] = [
       {
         id: 'act:new',
@@ -217,8 +226,8 @@ export function CommandPalette() {
                       projectName: projName,
                       turns,
                     });
-                    downloadMarkdownFile(conv.title, md);
-                    showToast(`已导出「${conv.title}.md」`);
+                    const fileName = downloadMarkdownFile(conv.title, md);
+                    showToast(`已导出「${fileName}」`);
                   } catch {
                     showToast('导出 Markdown 失败');
                   }
@@ -419,7 +428,7 @@ export function CommandPalette() {
     query,
     conversations,
     activeConvId,
-    turnsByConv,
+    hasActiveTurns,
     runningId,
     projects,
     agentMode,
@@ -492,6 +501,11 @@ export function CommandPalette() {
     });
   };
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, dialogRef);
+
+  const safeSelectedIdx = entries.length > 0 ? Math.min(selectedIdx, entries.length - 1) : 0;
+
   return (
     <div
       className={`modal-backdrop${open ? ' open' : ''}`}
@@ -499,44 +513,64 @@ export function CommandPalette() {
         if (e.target === e.currentTarget) setOpen(false);
       }}
     >
-      <div className="cmd-palette" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="cmd-palette"
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          const isIme = e.nativeEvent.isComposing || e.keyCode === 229;
+          if (isIme) return;
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            moveSelectionByKeyboard((i) => i + 1);
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            moveSelectionByKeyboard((i) => i - 1);
+          } else if (e.key === 'PageDown') {
+            e.preventDefault();
+            moveSelectionByKeyboard((i) => i + 8);
+          } else if (e.key === 'PageUp') {
+            e.preventDefault();
+            moveSelectionByKeyboard((i) => i - 8);
+          } else if (e.key === 'Enter' && entries[safeSelectedIdx]) {
+            e.preventDefault();
+            entries[safeSelectedIdx]!.onSelect();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            setOpen(false);
+          }
+        }}
+      >
         <div className="cmd-input-row">
           <Search size={15} strokeWidth={1.6} style={{ color: 'var(--text-muted)' }} />
           <input
             ref={inputRef}
             className="cmd-input"
             type="text"
+            role="combobox"
+            aria-expanded={open}
+            aria-controls="cmd-palette-listbox"
+            aria-activedescendant={entries[safeSelectedIdx] ? `cmd-opt-${safeSelectedIdx}` : undefined}
             value={query}
             placeholder="搜索会话、项目工作区、主题或设置…"
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              const isIme = e.nativeEvent.isComposing || e.keyCode === 229;
-              if (isIme) return;
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                moveSelectionByKeyboard((i) => i + 1);
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                moveSelectionByKeyboard((i) => i - 1);
-              } else if (e.key === 'PageDown') {
-                e.preventDefault();
-                moveSelectionByKeyboard((i) => i + 8);
-              } else if (e.key === 'PageUp') {
-                e.preventDefault();
-                moveSelectionByKeyboard((i) => i - 8);
-              } else if (e.key === 'Enter' && entries[selectedIdx]) {
-                e.preventDefault();
-                entries[selectedIdx]!.onSelect();
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                setOpen(false);
-              }
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelectedIdx(0);
             }}
           />
           <span className="ctx-kbd">Esc</span>
         </div>
 
-        <div ref={listRef} className={`cmd-list${isKeyboardNav ? ' kb-nav' : ''}`}>
+        <div
+          ref={listRef}
+          id="cmd-palette-listbox"
+          role="listbox"
+          aria-label="命令选项"
+          className={`cmd-list${isKeyboardNav ? ' kb-nav' : ''}`}
+        >
           {entries.length === 0 ? (
             <div style={{ padding: '18px 12px', textAlign: 'center', fontSize: 13, color: 'var(--text-muted)' }}>
               没有找到匹配项
@@ -548,11 +582,14 @@ export function CommandPalette() {
                   <div className="cmd-group-label">{entry.group}</div>
                 )}
                 <button
+                  id={`cmd-opt-${idx}`}
+                  role="option"
+                  aria-selected={idx === safeSelectedIdx}
                   ref={(el) => {
                     itemRefs.current[idx] = el;
                   }}
                   type="button"
-                  className={`cmd-item${idx === selectedIdx ? ' selected' : ''}`}
+                  className={`cmd-item${idx === safeSelectedIdx ? ' selected' : ''}`}
                   onMouseMove={(e) => {
                     const prev = lastPointerPosRef.current;
                     if (prev && prev.x === e.clientX && prev.y === e.clientY) return;

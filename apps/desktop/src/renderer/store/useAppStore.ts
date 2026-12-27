@@ -217,6 +217,7 @@ const pendingToolArgsByCallId = new Map<string, { runId: string; argsJson: strin
 let pendingStartRun: { convId: string; tempTurnId: string } | null = null;
 let isStartingRun = false;
 let hydrateInFlight: Promise<void> | null = null;
+let wallpaperEpoch = 0;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let canvasBgSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let cancelWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
@@ -322,21 +323,38 @@ function pruneRendererConversationCache(
     AppState,
     | 'turnsByConv'
     | 'artifacts'
+    | 'artifactViewModeById'
+    | 'sessionAllowRulesByConv'
     | 'openArtifactIds'
     | 'activeConvId'
     | 'runningConvId'
     | 'pendingApprovalConvId'
     | 'pendingQuestionConvId'
   >
-): { turnsByConv: Record<string, ChatTurn[]>; artifacts: Record<string, ArtifactDoc> } {
+): {
+  turnsByConv: Record<string, ChatTurn[]>;
+  artifacts: Record<string, ArtifactDoc>;
+  artifactViewModeById: Record<string, 'preview' | 'source' | 'diff'>;
+  sessionAllowRulesByConv: Record<string, string[]>;
+} {
   // In browser preview mode (`dev:web`), Zustand is the sole persistence layer — never evict turns.
   if (!window.quietAgent?.getConversationItems) {
-    return { turnsByConv: state.turnsByConv, artifacts: state.artifacts };
+    return {
+      turnsByConv: state.turnsByConv,
+      artifacts: state.artifacts,
+      artifactViewModeById: state.artifactViewModeById,
+      sessionAllowRulesByConv: state.sessionAllowRulesByConv,
+    };
   }
 
   const cachedIds = Object.keys(state.turnsByConv);
   if (cachedIds.length <= MAX_CACHED_CONVERSATIONS_IN_RENDERER) {
-    return { turnsByConv: state.turnsByConv, artifacts: state.artifacts };
+    return {
+      turnsByConv: state.turnsByConv,
+      artifacts: state.artifacts,
+      artifactViewModeById: state.artifactViewModeById,
+      sessionAllowRulesByConv: state.sessionAllowRulesByConv,
+    };
   }
 
   const protectedConvs = new Set<string>();
@@ -370,25 +388,54 @@ function pruneRendererConversationCache(
   }
 
   if (evictedConvIds.size === 0) {
-    return { turnsByConv: state.turnsByConv, artifacts: state.artifacts };
+    return {
+      turnsByConv: state.turnsByConv,
+      artifacts: state.artifacts,
+      artifactViewModeById: state.artifactViewModeById,
+      sessionAllowRulesByConv: state.sessionAllowRulesByConv,
+    };
   }
 
   removeRecentConvs(Array.from(evictedConvIds));
 
   const openArtSet = new Set(state.openArtifactIds);
   let artifactsChanged = false;
+  const removedArtIds = new Set<string>();
   const nextArtifacts: Record<string, ArtifactDoc> = {};
   for (const [artId, art] of Object.entries(state.artifacts)) {
-    if (art.conversationId && evictedConvIds.has(art.conversationId) && !openArtSet.has(artId)) {
+    const isEvictedConv = Boolean(art.conversationId && evictedConvIds.has(art.conversationId));
+    const isClosedScratch = art.conversationId === 'scratch' && !openArtSet.has(artId);
+    if ((isEvictedConv || isClosedScratch) && !openArtSet.has(artId)) {
       artifactsChanged = true;
+      removedArtIds.add(artId);
       continue;
     }
     nextArtifacts[artId] = art;
   }
 
+  let viewModesChanged = false;
+  const nextViewModes = { ...state.artifactViewModeById };
+  for (const artId of removedArtIds) {
+    if (artId in nextViewModes) {
+      delete nextViewModes[artId];
+      viewModesChanged = true;
+    }
+  }
+
+  let rulesChanged = false;
+  const nextSessionRules = { ...state.sessionAllowRulesByConv };
+  for (const cId of evictedConvIds) {
+    if (cId in nextSessionRules) {
+      delete nextSessionRules[cId];
+      rulesChanged = true;
+    }
+  }
+
   return {
     turnsByConv: nextTurnsByConv,
     artifacts: artifactsChanged ? nextArtifacts : state.artifacts,
+    artifactViewModeById: viewModesChanged ? nextViewModes : state.artifactViewModeById,
+    sessionAllowRulesByConv: rulesChanged ? nextSessionRules : state.sessionAllowRulesByConv,
   };
 }
 
@@ -604,6 +651,8 @@ interface AppState {
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   commandPaletteOpen: boolean;
+  attachmentPreviewOpenCount: number;
+  adjustAttachmentPreviewOpenCount: (delta: number) => void;
   conversationFindOpen: boolean;
   conversationFindFocusTick: number;
   contextMenu: ContextMenuState;
@@ -817,7 +866,11 @@ interface AppState {
   enqueueMessage: (convId: string) => void;
   removeQueuedMessage: (convId: string, queueId: string) => void;
   editQueuedMessage: (convId: string, queueId: string) => void;
-  interruptAndSend: (overridePrompt?: string, overrideAttachments?: AttachmentItem[]) => Promise<void>;
+  interruptAndSend: (
+    overridePrompt?: string,
+    overrideAttachments?: AttachmentItem[],
+    options?: { targetConvId?: string }
+  ) => Promise<void>;
   sendQueuedMessageNow: (convId: string, queueId: string) => Promise<void>;
   regenerateTurn: (convId: string, turnId: string, overridePrompt?: string) => Promise<void>;
   editTurnPrompt: (convId: string, turnId: string, nextPrompt: string) => Promise<void>;
@@ -872,6 +925,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   settingsOpen: false,
   settingsTab: 'appearance',
   commandPaletteOpen: false,
+  attachmentPreviewOpenCount: 0,
+  adjustAttachmentPreviewOpenCount: (delta) =>
+    set((s) => ({
+      attachmentPreviewOpenCount: Math.max(0, s.attachmentPreviewOpenCount + delta),
+    })),
   conversationFindOpen: false,
   conversationFindFocusTick: 0,
   contextMenu: { open: false, x: 0, y: 0, convId: null, projectId: null, label: '' },
@@ -1027,11 +1085,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         // Load managed paper wallpaper asset asynchronously if configured
         const bgCfg = get().settings.canvasBackground;
         if (bgCfg?.imageFileName && bridge.getCanvasBackgroundAsset) {
+          const capturedEpoch = wallpaperEpoch;
           const asset = await bridge.getCanvasBackgroundAsset();
-          if (asset) {
+          if (asset && wallpaperEpoch === capturedEpoch) {
             const nextUrl = createCanvasBackgroundBlobUrl(asset);
             let oldUrlToRevoke: string | null = null;
             set((prev) => {
+              if (wallpaperEpoch !== capturedEpoch) {
+                return prev;
+              }
               if (prev.canvasBackgroundObjectUrl && prev.canvasBackgroundObjectUrl !== nextUrl) {
                 oldUrlToRevoke = prev.canvasBackgroundObjectUrl;
               }
@@ -1097,6 +1159,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!res.ok) {
       return { ok: false, canceled: res.canceled, error: res.error };
     }
+    wallpaperEpoch += 1;
     const nextUrl = createCanvasBackgroundBlobUrl(res.asset);
     const prevUrl = get().canvasBackgroundObjectUrl;
     set((s) => ({
@@ -1131,6 +1194,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!res.ok) {
         return { ok: false, error: res.error ?? '保存背景图失败' };
       }
+      wallpaperEpoch += 1;
       const nextUrl = createCanvasBackgroundBlobUrl(res.asset);
       const prevUrl = get().canvasBackgroundObjectUrl;
       set((s) => ({
@@ -1174,6 +1238,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       canvasBgSaveTimer = null;
     }
     const prevUrl = get().canvasBackgroundObjectUrl;
+    wallpaperEpoch += 1;
     const res = await window.quietAgent?.clearCanvasBackgroundImage?.();
     set((s) => ({
       settings: res?.settings
@@ -1365,6 +1430,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       info.allowedProtocol &&
       !info.spoofedLabelDomain &&
       !info.isPunycode &&
+      !info.isIpAddress &&
+      !info.hasUserinfo &&
+      !info.isHttpUnencrypted &&
       (policy === 'direct' || (info.hostname && trustedDomains.includes(info.hostname)));
 
     if (canSkipPrompt) {
@@ -1388,7 +1456,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ pendingExternalLink: null });
     if (!info.valid || !info.allowedProtocol) return;
 
-    if (trustDomain && info.hostname && !info.spoofedLabelDomain) {
+    if (
+      trustDomain &&
+      info.hostname &&
+      info.protocol === 'https:' &&
+      !info.spoofedLabelDomain &&
+      !info.isIpAddress &&
+      !info.hasUserinfo
+    ) {
       const cur = get().settings.trustedLinkDomains ?? [];
       if (!cur.includes(info.hostname)) {
         const next = [info.hostname, ...cur];
@@ -1622,6 +1697,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         collapsedProjects: nextState.collapsedProjects,
         turnsByConv: pruned.turnsByConv,
         artifacts: pruned.artifacts,
+        artifactViewModeById: pruned.artifactViewModeById,
+        sessionAllowRulesByConv: pruned.sessionAllowRulesByConv,
         draftsByConv: draftPatch.draftsByConv,
         draft: draftPatch.draft,
         attachments: draftPatch.attachments,
@@ -1633,13 +1710,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (get().activeConvId !== targetConvId) return;
       if (window.quietAgent?.listArtifacts) {
         void window.quietAgent.listArtifacts(targetConvId).then((docs) => {
-          if (docs.length > 0) {
-            set((s) => {
-              const nextArtifacts = { ...s.artifacts };
-              for (const doc of docs) nextArtifacts[doc.id] = doc;
-              return { artifacts: nextArtifacts };
-            });
-          }
+          if (docs.length === 0) return;
+          if (get().activeConvId !== targetConvId) return;
+          set((s) => {
+            if (!s.conversations.some((c) => c.id === targetConvId)) return s;
+            let changed = false;
+            const nextArtifacts = { ...s.artifacts };
+            for (const doc of docs) {
+              const prevDoc = s.artifacts[doc.id];
+              if (
+                !prevDoc ||
+                prevDoc.updatedAt !== doc.updatedAt ||
+                prevDoc.content.length !== doc.content.length
+              ) {
+                nextArtifacts[doc.id] = doc;
+                changed = true;
+              }
+            }
+            return changed ? { artifacts: nextArtifacts } : s;
+          });
         });
       }
       void get().refreshSessionAllowRules(targetConvId);
@@ -1651,8 +1740,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       void window.quietAgent
         .getConversationItems(convId)
         .then((items) => {
+          if (!get().conversations.some((c) => c.id === convId)) return;
           touchRecentConv(convId);
           set((s) => {
+            if (!s.conversations.some((c) => c.id === convId)) return s;
             const existingTurns = s.turnsByConv[convId];
             if (
               (s.runningConvId === convId || pendingStartRun?.convId === convId) &&
@@ -1674,6 +1765,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             return {
               turnsByConv: pruned.turnsByConv,
               artifacts: pruned.artifacts,
+              artifactViewModeById: pruned.artifactViewModeById,
+              sessionAllowRulesByConv: pruned.sessionAllowRulesByConv,
               loadingConvId: s.loadingConvId === convId ? null : s.loadingConvId,
             };
           });
@@ -1941,6 +2034,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         return {
           conversations: next,
           activeConvId: nextActive,
+          conversationFindOpen: false,
+          ...(nextActive === null ? { artifactPaneOpen: false } : {}),
           draftsByConv: draftPatch.draftsByConv,
           draft: draftPatch.draft,
           attachments: draftPatch.attachments,
@@ -2023,10 +2118,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       const nextArtifacts: Record<string, ArtifactDoc> = {};
+      const nextViewModes = { ...s.artifactViewModeById };
       const removedArtifactIds = new Set<string>();
       for (const [artId, art] of Object.entries(s.artifacts)) {
         if (art.conversationId && idSet.has(art.conversationId)) {
           removedArtifactIds.add(artId);
+          delete nextViewModes[artId];
         } else {
           nextArtifacts[artId] = art;
         }
@@ -2036,6 +2133,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         s.activeArtifactId && removedArtifactIds.has(s.activeArtifactId)
           ? (nextOpenArtifacts[0] ?? null)
           : s.activeArtifactId;
+      const clearRenameTarget =
+        s.sidebarRenameTarget?.kind === 'conv' && idSet.has(s.sidebarRenameTarget.id);
 
       nextActiveId = activeDeleted
         ? (nextConvs.find((c) => c.projectId === s.activeProjectId && !c.archived)?.id ?? null)
@@ -2053,9 +2152,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         draft: draftPatch.draft,
         attachments: draftPatch.attachments,
         artifacts: nextArtifacts,
+        artifactViewModeById: nextViewModes,
         openArtifactIds: nextOpenArtifacts,
         activeArtifactId: nextActiveArtifactId,
         artifactPaneOpen: nextOpenArtifacts.length > 0 ? s.artifactPaneOpen : false,
+        ...(activeDeleted ? { conversationFindOpen: false } : {}),
+        ...(clearRenameTarget ? { sidebarRenameTarget: null } : {}),
         activeConvId: nextActiveId,
         runningId: clearedRunning ? null : s.runningId,
         runningConvId: clearedRunning ? null : s.runningConvId,
@@ -3003,20 +3105,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (window.quietAgent?.compactContext) {
       const targetConvId = s.activeConvId;
       const res = await window.quietAgent.compactContext(targetConvId);
-      set((prev) => ({
-        contextUsage: {
-          ...res.usage,
-          attachmentsTokens: prev.contextUsage.attachmentsTokens,
-        },
-        ...(res.status === 'ok' && res.items
-          ? {
-              turnsByConv: {
-                ...prev.turnsByConv,
-                [targetConvId]: conversationItemsToTurns(res.items),
-              },
-            }
-          : {}),
-      }));
+      set((prev) => {
+        const exists = prev.conversations.some((c) => c.id === targetConvId);
+        if (!exists) return prev;
+        return {
+          ...(prev.activeConvId === targetConvId
+            ? {
+                contextUsage: {
+                  ...res.usage,
+                  attachmentsTokens: prev.contextUsage.attachmentsTokens,
+                },
+              }
+            : {}),
+          ...(res.status === 'ok' && res.items
+            ? {
+                turnsByConv: {
+                  ...prev.turnsByConv,
+                  [targetConvId]: conversationItemsToTurns(res.items),
+                },
+              }
+            : {}),
+        };
+      });
       return { status: res.status, message: res.message };
     }
 
@@ -3238,7 +3348,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         return;
       }
       if (res.unsupportedPreview && window.quietAgent?.openLocalFile) {
-        await get().openLocalFileWithSystem(res.resolvedPath ?? parsed.filePath);
+        await get().openLocalFileWithSystem(res.resolvedPath ?? parsed.filePath, {
+          revealInFolder: true,
+        });
         return;
       }
       get().showToast(res.error ?? '无法在侧边栏预览该本地文件');
@@ -3294,12 +3406,30 @@ export const useAppStore = create<AppState>((set, get) => ({
       const idx = s.openArtifactIds.indexOf(artifactId);
       if (idx === -1) return s;
       const nextIds = s.openArtifactIds.filter((id) => id !== artifactId);
+      const nextViewModes = { ...s.artifactViewModeById };
+      delete nextViewModes[artifactId];
+      let nextArtifacts = s.artifacts;
+      if (s.artifacts[artifactId]?.conversationId === 'scratch') {
+        nextArtifacts = { ...s.artifacts };
+        delete nextArtifacts[artifactId];
+      }
       if (nextIds.length === 0) {
-        return { openArtifactIds: [], activeArtifactId: null, artifactPaneOpen: false };
+        return {
+          openArtifactIds: [],
+          activeArtifactId: null,
+          artifactPaneOpen: false,
+          artifactViewModeById: nextViewModes,
+          artifacts: nextArtifacts,
+        };
       }
       const nextActive =
         s.activeArtifactId === artifactId ? (nextIds[Math.min(idx, nextIds.length - 1)] ?? null) : s.activeArtifactId;
-      return { openArtifactIds: nextIds, activeArtifactId: nextActive };
+      return {
+        openArtifactIds: nextIds,
+        activeArtifactId: nextActive,
+        artifactViewModeById: nextViewModes,
+        artifacts: nextArtifacts,
+      };
     }),
 
   toggleArtifactPane: (force) =>
@@ -4221,6 +4351,10 @@ export const useAppStore = create<AppState>((set, get) => ({
             });
             setTimeout(() => {
               const cur = useAppStore.getState();
+              const targetConv = cur.conversations.find((c) => c.id === convId);
+              if (!targetConv || targetConv.archived) {
+                return;
+              }
               if (cur.runningId || isStartingRun) {
                 // Restore item if another run started in the tiny gap
                 useAppStore.setState((s) => ({
@@ -4376,7 +4510,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       touchRecentConv(convId!);
       set((prev) => {
-        const shouldSwitchActive = !options?.targetConvId || prev.activeConvId === convId;
+        const userSwitchedDuringCreate =
+          Boolean(newlyCreatedConv) && prev.activeConvId !== s.activeConvId;
+        const shouldSwitchActive =
+          (!options?.targetConvId || prev.activeConvId === convId) && !userSwitchedDuringCreate;
         const nextTurns = {
           ...prev.turnsByConv,
           [convId!]: [...(prev.turnsByConv[convId!] ?? []), newTurn],
@@ -4387,14 +4524,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           turnsByConv: nextTurns,
         });
         const nextDrafts = { ...prev.draftsByConv };
+        const shouldClearActiveDraft = !usingOverride && !userSwitchedDuringCreate;
         if (!usingOverride) {
           delete nextDrafts[prevDraftKey];
           if (convId) delete nextDrafts[convId];
         }
         return {
-          ...(usingOverride
-            ? {}
-            : {
+          ...(shouldClearActiveDraft
+            ? {
                 draft: '',
                 attachments: [],
                 draftsByConv: nextDrafts,
@@ -4402,13 +4539,18 @@ export const useAppStore = create<AppState>((set, get) => ({
                   ...prev.contextUsage,
                   attachmentsTokens: 0,
                 },
-              }),
+              }
+            : usingOverride
+              ? {}
+              : { draftsByConv: nextDrafts }),
           ...(shouldSwitchActive ? { activeConvId: convId, loadingConvId: null } : {}),
           ...(shouldAutoUnarchive && prev.sidebarFilter === 'archived'
             ? { sidebarFilter: 'all' as const }
             : {}),
           turnsByConv: pruned.turnsByConv,
           artifacts: pruned.artifacts,
+          artifactViewModeById: pruned.artifactViewModeById,
+          sessionAllowRulesByConv: pruned.sessionAllowRulesByConv,
           conversations: newlyCreatedConv
             ? [newlyCreatedConv, ...prev.conversations]
             : prev.conversations.map((c) =>
@@ -4530,28 +4672,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  interruptAndSend: async (overridePrompt, overrideAttachments) => {
+  interruptAndSend: async (overridePrompt, overrideAttachments, options) => {
     const s = get();
     const usingOverride = overridePrompt !== undefined || overrideAttachments !== undefined;
-    const capturedConvId = s.activeConvId;
+    const capturedConvId = options?.targetConvId ?? s.activeConvId;
     const capturedText = (overridePrompt ?? s.draft).trim();
     const capturedAttachments = overrideAttachments ? [...overrideAttachments] : [...s.attachments];
     if (!capturedText && capturedAttachments.length === 0) return;
-
-    if (!usingOverride) {
-      const prevDraftKey = getDraftKey(s.activeConvId, s.activeProjectId);
-      set((prev) => {
-        const nextDrafts = { ...prev.draftsByConv };
-        delete nextDrafts[prevDraftKey];
-        if (capturedConvId) delete nextDrafts[capturedConvId];
-        return {
-          draft: '',
-          attachments: [],
-          draftsByConv: nextDrafts,
-          contextUsage: { ...prev.contextUsage, attachmentsTokens: 0 },
-        };
-      });
-    }
 
     if (get().runningId) {
       await get().stopGeneration();
@@ -4568,6 +4695,26 @@ export const useAppStore = create<AppState>((set, get) => ({
           conversationId: stuckConvId,
         });
       }
+    }
+
+    if (isStartingRun) {
+      get().showToast('上一轮请求仍在启动中，消息已保留，请稍后重试');
+      return;
+    }
+
+    if (!usingOverride) {
+      const prevDraftKey = getDraftKey(s.activeConvId, s.activeProjectId);
+      set((prev) => {
+        const nextDrafts = { ...prev.draftsByConv };
+        delete nextDrafts[prevDraftKey];
+        if (capturedConvId) delete nextDrafts[capturedConvId];
+        return {
+          draft: '',
+          attachments: [],
+          draftsByConv: nextDrafts,
+          contextUsage: { ...prev.contextUsage, attachmentsTokens: 0 },
+        };
+      });
     }
 
     await get().sendMessage(capturedText, capturedAttachments, {
@@ -4588,12 +4735,34 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
-    get().removeQueuedMessage(convId, queueId);
     if (s.runningId) {
-      await get().interruptAndSend(item.text, item.attachments);
-    } else {
-      await get().sendMessage(item.text, item.attachments, { targetConvId: convId });
+      await get().stopGeneration();
+      const deadline = Date.now() + 600;
+      while ((get().runningId !== null || isStartingRun) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      if (isStartingRun) {
+        get().showToast('上一轮请求仍在启动中，待发消息已保留，请稍后重试');
+        return;
+      }
+      if (get().runningId !== null) {
+        const stuckRunId = get().runningId!;
+        const stuckConvId = get().runningConvId ?? '';
+        get().handleRunEvent({
+          type: 'run.cancelled',
+          runId: stuckRunId,
+          conversationId: stuckConvId,
+        });
+      }
     }
+
+    if (isStartingRun) {
+      get().showToast('上一轮请求仍在启动中，待发消息已保留，请稍后重试');
+      return;
+    }
+
+    get().removeQueuedMessage(convId, queueId);
+    await get().sendMessage(item.text, item.attachments, { targetConvId: convId });
   },
 
   regenerateTurn: async (convId, targetTurnId, overridePrompt) => {
@@ -4725,6 +4894,13 @@ async function launchTurnRun(
         webSearchEnabled: s.settings.webSearch?.enabled ?? false,
       });
       pendingStartRun = null;
+
+      // Guard against the conversation being deleted while `startRun` IPC was in flight
+      if (!useAppStore.getState().conversations.some((c) => c.id === convId)) {
+        markRunTerminated(res.runId);
+        void window.quietAgent.cancelRun?.(res.runId);
+        return;
+      }
 
       if (terminatedRunIds.has(res.runId)) {
         // Fast `run.error` / `run.completed` / `run.cancelled` already arrived before IPC returned

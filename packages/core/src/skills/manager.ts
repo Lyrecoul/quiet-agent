@@ -15,7 +15,10 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { fetchWithTimeout } from '../shared/http.js';
+import { assertSafePublicHttpUrl, fetchTextWithTimeout } from '../shared/http.js';
+
+const MAX_REMOTE_SKILL_BYTES = 2 * 1024 * 1024;
+const MAX_SKILL_TOOL_FILE_BYTES = 5 * 1024 * 1024;
 import {
   parseGitHubSkillUrl,
   parseSkillMarkdown,
@@ -696,7 +699,7 @@ export class LocalSkillsManager {
     }
 
     const skillMdPath = join(existing.installDir, 'SKILL.md');
-    const tmp = `${skillMdPath}.tmp`;
+    const tmp = `${skillMdPath}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(tmp, rawMarkdown, 'utf-8');
     renameSyncWithRetry(tmp, skillMdPath);
 
@@ -831,33 +834,25 @@ export class LocalSkillsManager {
 
   private async fetchRemoteSkill(rawUrl: string): Promise<RemoteSkillBundle> {
     const trimmed = rawUrl.trim();
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(trimmed);
-    } catch {
-      throw new Error('请输入有效的 http(s) 链接或 GitHub 仓库路径');
-    }
-    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-      throw new Error(`不支持的协议：${parsedUrl.protocol}，仅支持 http / https`);
-    }
+    const parsedUrl = assertSafePublicHttpUrl(trimmed, { allowLocalhost: false });
 
     const gh = parseGitHubSkillUrl(trimmed);
     if (gh) {
       return this.fetchFromGitHub(gh);
     }
 
-    const res = await fetchWithTimeout(
+    const { response: res, text } = await fetchTextWithTimeout(
       this.fetchImpl,
       trimmed,
       {
         headers: { Accept: 'text/plain, text/markdown, */*' },
       },
-      15_000
+      15_000,
+      MAX_REMOTE_SKILL_BYTES
     );
     if (!res.ok) {
       throw new Error(`下载失败（HTTP ${res.status}）`);
     }
-    const text = await res.text();
     if (!text.trim()) {
       throw new Error('远程 SKILL.md 内容为空');
     }
@@ -891,11 +886,16 @@ export class LocalSkillsManager {
     if (gh.isBlob && gh.subpath) {
       const branch = gh.branch ?? 'main';
       const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${branch}/${gh.subpath}`;
-      const res = await fetchWithTimeout(this.fetchImpl, rawUrl, undefined, 15_000);
+      const { response: res, text } = await fetchTextWithTimeout(
+        this.fetchImpl,
+        rawUrl,
+        undefined,
+        15_000,
+        MAX_REMOTE_SKILL_BYTES
+      );
       if (!res.ok) {
         throw new Error(`无法拉取 GitHub 文件（HTTP ${res.status}）`);
       }
-      const text = await res.text();
       const parts = gh.subpath.split('/').filter(Boolean);
       const slugHint = sanitizeSkillSlug(
         parts.length >= 2 && parts[parts.length - 1]!.toLowerCase() === 'skill.md'
@@ -917,7 +917,7 @@ export class LocalSkillsManager {
         ? `https://api.github.com/repos/${gh.owner}/${gh.repo}/contents/${dirSubpath}?ref=${encodeURIComponent(branch)}`
         : `https://api.github.com/repos/${gh.owner}/${gh.repo}/contents?ref=${encodeURIComponent(branch)}`;
       try {
-        const res = await fetchWithTimeout(
+        const { response: res, text: apiText } = await fetchTextWithTimeout(
           this.fetchImpl,
           apiPath,
           {
@@ -926,20 +926,27 @@ export class LocalSkillsManager {
               'User-Agent': 'Quiet-Agent',
             },
           },
-          15_000
+          15_000,
+          MAX_REMOTE_SKILL_BYTES
         );
         if (res.ok) {
-          const payload = (await res.json()) as GitHubContentEntry | GitHubContentEntry[];
+          const payload = JSON.parse(apiText) as GitHubContentEntry | GitHubContentEntry[];
           const entries = Array.isArray(payload) ? payload : [payload];
           const skillEntry = entries.find(
             (e) => e.type === 'file' && e.name.toLowerCase() === 'skill.md' && e.download_url
           );
           if (skillEntry?.download_url) {
-            const mdRes = await fetchWithTimeout(this.fetchImpl, skillEntry.download_url, undefined, 15_000);
+            assertSafePublicHttpUrl(skillEntry.download_url, { allowLocalhost: false });
+            const { response: mdRes, text: rawMarkdown } = await fetchTextWithTimeout(
+              this.fetchImpl,
+              skillEntry.download_url,
+              undefined,
+              15_000,
+              MAX_REMOTE_SKILL_BYTES
+            );
             if (!mdRes.ok) {
               throw new Error(`下载 SKILL.md 失败（HTTP ${mdRes.status}）`);
             }
-            const rawMarkdown = await mdRes.text();
             const companions = new Map<string, string>();
             const companionEntries = entries
               .filter(
@@ -954,9 +961,16 @@ export class LocalSkillsManager {
 
             for (const comp of companionEntries) {
               try {
-                const cRes = await fetchWithTimeout(this.fetchImpl, comp.download_url!, undefined, 15_000);
+                assertSafePublicHttpUrl(comp.download_url!, { allowLocalhost: false });
+                const { response: cRes, text: cText } = await fetchTextWithTimeout(
+                  this.fetchImpl,
+                  comp.download_url!,
+                  undefined,
+                  15_000,
+                  MAX_COMPANION_FILE_BYTES
+                );
                 if (cRes.ok) {
-                  companions.set(comp.name, await cRes.text());
+                  companions.set(comp.name, cText);
                 }
               } catch {
                 // ignore optional companion download failures
@@ -982,9 +996,14 @@ export class LocalSkillsManager {
       const rawCandidate = dirSubpath
         ? `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${branch}/${dirSubpath}/SKILL.md`
         : `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${branch}/SKILL.md`;
-      const rawRes = await fetchWithTimeout(this.fetchImpl, rawCandidate, undefined, 15_000);
+      const { response: rawRes, text: rawMarkdown } = await fetchTextWithTimeout(
+        this.fetchImpl,
+        rawCandidate,
+        undefined,
+        15_000,
+        MAX_REMOTE_SKILL_BYTES
+      );
       if (rawRes.ok) {
-        const rawMarkdown = await rawRes.text();
         const slugHint = sanitizeSkillSlug(
           dirSubpath ? dirSubpath.split('/').pop()! : gh.repo
         );
@@ -1406,11 +1425,19 @@ export class LocalSkillsManager {
     if (rawFile) {
       try {
         const abs = resolveInsideSkillDir(skill.installDir, rawFile);
-        if (!existsSync(abs) || !statSync(abs).isFile()) {
+        const fileStat = existsSync(abs) ? statSync(abs) : null;
+        if (!fileStat || !fileStat.isFile()) {
           return {
             isError: true,
             summaryLabel: `读取 Skill 附件失败`,
             outputText: `Skill "${skill.slug}" 中不存在参考文件 "${rawFile}"。可用文件：${skill.companionFiles.join(', ') || '(无)'}`,
+          };
+        }
+        if (fileStat.size > MAX_SKILL_TOOL_FILE_BYTES) {
+          return {
+            isError: true,
+            summaryLabel: `读取 Skill 附件失败`,
+            outputText: `参考文件 "${rawFile}" 超过 5 MB 大小上限，已拒绝读取。`,
           };
         }
         const content = readFileSync(abs, 'utf-8');

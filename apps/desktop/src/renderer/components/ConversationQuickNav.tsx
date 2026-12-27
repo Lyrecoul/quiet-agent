@@ -69,6 +69,12 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
     turns.length > 0 ? turns[turns.length - 1]!.id : null
   );
   activeTurnIdRef.current = activeTurnId;
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
+  const structuralKey = useMemo(
+    () => turns.map((t) => `${t.id}:${t.status}`).join('|'),
+    [turns]
+  );
 
   useSmoothWheelScroll(listRef, { rebindKey: `${expanded}:${turns.length}` });
 
@@ -233,7 +239,8 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
   // Track which turn currently anchors the reading viewport (respecting jump-lock)
   const syncActiveTurn = useCallback(() => {
     const sc = scrollContainerRef.current;
-    if (!sc || turns.length === 0) return;
+    const curTurns = turnsRef.current;
+    if (!sc || curTurns.length === 0) return;
 
     const lock = jumpLockRef.current;
     if (lock) {
@@ -245,7 +252,7 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
 
     const distanceFromBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
     if (distanceFromBottom <= 32) {
-      const lastId = turns[turns.length - 1]!.id;
+      const lastId = curTurns[curTurns.length - 1]!.id;
       if (lastId !== activeTurnIdRef.current) {
         activeTurnIdRef.current = lastId;
         setActiveTurnId(lastId);
@@ -281,11 +288,11 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
       activeTurnIdRef.current = bestId;
       setActiveTurnId(bestId);
     }
-  }, [scrollContainerRef, turns, rebuildTurnOffsets]);
+  }, [scrollContainerRef, rebuildTurnOffsets]);
 
   useEffect(() => {
     const sc = scrollContainerRef.current;
-    if (!sc || turns.length < 2) return;
+    if (!sc || turnsRef.current.length < 2) return;
     let rafId = 0;
     const schedule = () => {
       if (rafId) return;
@@ -317,7 +324,7 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
       sc.removeEventListener('pointerdown', onUserInteract);
       sc.removeEventListener('touchstart', onUserInteract);
     };
-  }, [scrollContainerRef, syncActiveTurn, rebuildTurnOffsets, turns.length]);
+  }, [scrollContainerRef, syncActiveTurn, rebuildTurnOffsets, structuralKey]);
 
   useEffect(() => {
     return () => {

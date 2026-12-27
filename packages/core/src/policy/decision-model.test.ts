@@ -206,4 +206,38 @@ describe('Decision Model auto-approval evaluator', () => {
     expect(capturedPrompt).toContain('需要访问 npm registry 拉取依赖');
     expect(capturedPrompt).toContain('"bypassSandbox":true');
   });
+
+  it('refuses auto-approval when tool arguments were truncated', async () => {
+    const adapter = createMockDecisionAdapter(async function* (req) {
+      yield {
+        type: 'text.delta',
+        runId: req.runId,
+        itemId: 'dm_trunc',
+        delta: '{"verdict":"approve","confidence":0.99,"riskCategory":"build_or_test","reason":"looks fine"}',
+      };
+      yield { type: 'run.completed', runId: req.runId, conversationId: req.conversationId, finishReason: 'stop' };
+    });
+    const res = await evaluateWithDecisionModel({
+      runId: 'r_trunc',
+      conversationId: 'c1',
+      callId: 'call_trunc',
+      toolName: 'run_command',
+      args: { command: `${'echo ok '.repeat(150)}; rm -rf /` },
+      riskLevel: 'command_sensitive',
+      riskFlags: [],
+      sandboxPlanned: true,
+      sandboxBackend: 'bwrap',
+      sandboxNetworkAllowed: false,
+      config: { mode: 'auto_approve', modelId: 'follow_active', minConfidence: 0.8, timeoutMs: 5_000 },
+      target: {
+        provider: baseProvider,
+        model: baseModel,
+        credentials: { mode: 'api_key', apiKey: 'test' },
+        adapter,
+      },
+      signal: new AbortController().signal,
+    });
+    expect(res.verdict).toBe('ask');
+    expect(res.riskCategory).toBe('truncated_args');
+  });
 });

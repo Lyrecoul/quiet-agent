@@ -95,18 +95,185 @@ export async function fetchWithConnectTimeout(
   init: RequestInit | undefined,
   connectTimeoutMs: number
 ): Promise<Response> {
+  const { response, cleanup } = await fetchWithConnectTimeoutManaged(
+    fetchImpl,
+    input,
+    init,
+    connectTimeoutMs
+  );
+  // Best-effort cleanup when the parent signal fires or the body stream finishes isn't possible
+  // without wrapping the stream; keep backward compatibility by detaching only if no body exists.
+  if (!response.body) {
+    cleanup();
+  }
+  return response;
+}
+
+/**
+ * Managed variant of `fetchWithConnectTimeout` returning an explicit `cleanup()` callback
+ * so callers can detach the parent AbortSignal listener in their `finally` block.
+ */
+export async function fetchWithConnectTimeoutManaged(
+  fetchImpl: typeof fetch,
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit | undefined,
+  connectTimeoutMs: number
+): Promise<{ response: Response; cleanup: () => void; controller: AbortController }> {
   const linked = createLinkedAbortController(init?.signal ?? undefined, connectTimeoutMs);
   try {
-    const res = await fetchImpl(input, {
+    const response = await fetchImpl(input, {
       ...init,
       signal: linked.signal,
     });
     linked.clearTimer();
-    return res;
+    return { response, cleanup: linked.cleanup, controller: linked.controller };
   } catch (err) {
     linked.cleanup();
     throw err;
   }
+}
+
+/**
+ * Reads a Response body as UTF-8 text while enforcing a maximum byte cap.
+ */
+export async function readResponseTextBounded(
+  res: Response,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<string> {
+  const contentLength = res.headers.get('content-length');
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore
+      }
+      throw new Error(`响应体超过上限（${maxBytes} bytes）`);
+    }
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`响应体超过上限（${maxBytes} bytes）`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          throw new Error(`响应体超过上限（${maxBytes} bytes）`);
+        }
+        chunks.push(value);
+      }
+    }
+  } catch (err) {
+    void reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8').decode(merged);
+}
+
+/**
+ * Fetches a URL and reads its full text body under a single timeout and byte limit.
+ */
+export async function fetchTextWithTimeout(
+  fetchImpl: typeof fetch,
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  maxBytes = 8 * 1024 * 1024
+): Promise<{ response: Response; text: string }> {
+  const linked = createLinkedAbortController(init?.signal ?? undefined, timeoutMs);
+  try {
+    const response = await fetchImpl(input, {
+      ...init,
+      signal: linked.signal,
+    });
+    const text = await readResponseTextBounded(response, maxBytes, linked.signal);
+    return { response, text };
+  } finally {
+    linked.cleanup();
+  }
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    return true;
+  }
+
+  // IPv4 literal check
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+
+  // IPv6 literal check (loopback, unspecified, ULA, link-local, IPv4-mapped)
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    if (/^(fc|fd)/i.test(host)) return true;
+    if (/^fe[89ab]/i.test(host)) return true;
+    const mappedV4 = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(host);
+    if (mappedV4) {
+      return isPrivateOrLocalHostname(mappedV4[1]!);
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates that a URL is an http(s) URL pointing to a public host (blocks SSRF targets).
+ * Set `allowLocalhost: true` only for explicitly user-configured local services (e.g. SearXNG).
+ */
+export function assertSafePublicHttpUrl(
+  rawUrl: string,
+  options?: { allowLocalhost?: boolean }
+): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`无效的 URL：${rawUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`不支持的 URL 协议（仅允许 http/https）：${parsed.protocol}`);
+  }
+  if (!options?.allowLocalhost && isPrivateOrLocalHostname(parsed.hostname)) {
+    throw new Error(`出于安全策略限制，禁止访问内网或本地地址：${parsed.hostname}`);
+  }
+  return parsed;
 }
 
 /**

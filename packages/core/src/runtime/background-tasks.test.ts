@@ -176,4 +176,12 @@ describe('BackgroundTaskManager', () => {
     // Once finished and acknowledged by checkTask, ambient section disappears
     expect(manager.buildAmbientStatusSection('conv_amb')).toBeUndefined();
   });
+
+  it('guards compileMatcher against catastrophic ReDoS patterns', async () => {
+    const { compileMatcher } = await import('./background-tasks.js');
+    const matcher = compileMatcher('(a+)+$');
+    const t0 = Date.now();
+    expect(matcher('a'.repeat(40) + '!')).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(100);
+  });
 });

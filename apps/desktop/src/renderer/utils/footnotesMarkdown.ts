@@ -124,9 +124,12 @@ function toPlainPreview(markdown: string): string {
  *   (so streaming citations render cleanly before trailing definitions arrive).
  * - Never rewrites regex character classes like `[^a-z]` unless explicitly defined.
  */
+const EMPTY_FOOTNOTE_ITEMS: FootnoteItem[] = [];
+const EMPTY_FOOTNOTE_BY_ID: Record<string, FootnoteItem> = {};
+
 export function extractMarkdownFootnotes(markdown: string): ExtractedFootnotesResult {
   if (!markdown || !markdown.includes('[^')) {
-    return { body: markdown, items: [], byId: {} };
+    return { body: markdown, items: EMPTY_FOOTNOTE_ITEMS, byId: EMPTY_FOOTNOTE_BY_ID };
   }
 
   // Pass 1: Extract footnote definitions (respecting fenced code & display math blocks)

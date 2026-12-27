@@ -62,14 +62,32 @@ export function ContextMenu() {
     const left = Math.max(8, Math.min(ctx.x, window.innerWidth - rect.width - 8));
     const top = Math.max(8, Math.min(ctx.y, window.innerHeight - rect.height - 8));
     setPos({ left, top });
+    const firstItem = menuRef.current.querySelector<HTMLButtonElement>('button:not([disabled])');
+    firstItem?.focus();
   }, [ctx.open, ctx.x, ctx.y, ctx.convId, ctx.projectId, confirmAction]);
 
   return (
     <div
       ref={menuRef}
+      role="menu"
+      aria-hidden={!ctx.open}
+      inert={!ctx.open || undefined}
       className={`context-menu glass-surface${ctx.open ? ' open' : ''}`}
       style={{ left: pos.left, top: pos.top }}
       onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
+        const items = Array.from(
+          menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? []
+        );
+        if (items.length === 0) return;
+        e.preventDefault();
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        if (e.key === 'Home') items[0]!.focus();
+        else if (e.key === 'End') items[items.length - 1]!.focus();
+        else if (e.key === 'ArrowDown') items[(curIdx + 1) % items.length]!.focus();
+        else items[(curIdx - 1 + items.length) % items.length]!.focus();
+      }}
     >
       {/* Project Folder Menu */}
       {targetProject && (
@@ -227,22 +245,25 @@ export function ContextMenu() {
             <>
               <div className="ctx-sep" />
               <div className="ctx-section-label">移动到工作区</div>
-              {otherProjects.slice(0, 5).map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className="ctx-item"
-                  onClick={() => {
-                    moveConversationToProject(targetConv.id, p.id);
-                    closeContextMenu();
-                  }}
-                >
-                  <span className="ctx-item-left truncate">
-                    <FolderInput size={13.5} strokeWidth={1.5} />
-                    <span className="truncate">{p.name}</span>
-                  </span>
-                </button>
-              ))}
+              <div style={{ maxHeight: 168, overflowY: 'auto' }}>
+                {otherProjects.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="menuitem"
+                    className="ctx-item"
+                    onClick={() => {
+                      moveConversationToProject(targetConv.id, p.id);
+                      closeContextMenu();
+                    }}
+                  >
+                    <span className="ctx-item-left truncate">
+                      <FolderInput size={13.5} strokeWidth={1.5} />
+                      <span className="truncate">{p.name}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
             </>
           )}
 
@@ -300,8 +321,8 @@ export function ContextMenu() {
                     projectName: projName,
                     turns,
                   });
-                  downloadMarkdownFile(conv.title, md);
-                  showToast(`已导出「${conv.title}.md」`);
+                  const fileName = downloadMarkdownFile(conv.title, md);
+                  showToast(`已导出「${fileName}」`);
                 } catch {
                   showToast('导出 Markdown 失败');
                 }

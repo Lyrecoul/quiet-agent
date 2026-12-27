@@ -135,4 +135,13 @@ describe('models.dev catalog integration', () => {
       })
     ).toBe('alibaba');
   });
+
+  it('ignores prototype-pollution keys during catalog parsing', () => {
+    const evil = JSON.parse(
+      '{"__proto__":{"id":"bad","models":{"m":{"id":"m","name":"Bad"}}},"constructor":{"id":"bad","models":{"m":{"id":"m","name":"Bad"}}}}'
+    ) as ModelsDevRawCatalog;
+    const snapshot = parseModelsDevCatalog(evil, '2026-12-05T00:00:00Z');
+    expect(Object.keys(snapshot.providers)).toEqual([]);
+    expect(({} as Record<string, unknown>).id).toBeUndefined();
+  });
 });

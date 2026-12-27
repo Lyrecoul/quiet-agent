@@ -1,6 +1,7 @@
 import {
   memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -1331,6 +1332,38 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       ((node as Element).classList.contains('smooth-selection-layer') ||
         (node as Element).classList.contains('smooth-selection-pill'));
 
+    const isStreamingOverlayNode = (node: Node): boolean => {
+      if (node.nodeType === Node.TEXT_NODE) return true;
+      if (node.nodeType !== Node.ELEMENT_NODE) return false;
+      const el = node as Element;
+      return (
+        el.classList.contains('smooth-selection-layer') ||
+        el.classList.contains('smooth-selection-pill') ||
+        el.classList.contains('stream-chunk')
+      );
+    };
+
+    let streamThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleMeasureThrottled = () => {
+      const streaming = Boolean(sc.querySelector('.is-streaming'));
+      if (!streaming) {
+        if (streamThrottleTimer !== null) {
+          clearTimeout(streamThrottleTimer);
+          streamThrottleTimer = null;
+        }
+        scheduleMeasure(false);
+        return;
+      }
+      if (streamThrottleTimer !== null) return;
+      streamThrottleTimer = setTimeout(() => {
+        streamThrottleTimer = null;
+        if (!disposed) {
+          layoutCache.valid = false;
+          scheduleMeasure(false);
+        }
+      }, 300);
+    };
+
     // Observe `sc` directly so remounting `.reading-container` on conversation switch is always caught
     const mo = new MutationObserver((records) => {
       let relevant = false;
@@ -1343,29 +1376,29 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         const added = rec.addedNodes;
         const removed = rec.removedNodes;
         if (added.length === 0 && removed.length === 0) continue;
-        let onlySelection = true;
+        let onlyIgnored = true;
         for (let j = 0; j < added.length; j++) {
-          if (!isSelectionOverlayNode(added[j]!)) {
-            onlySelection = false;
+          if (!isStreamingOverlayNode(added[j]!)) {
+            onlyIgnored = false;
             break;
           }
         }
-        if (onlySelection) {
+        if (onlyIgnored) {
           for (let j = 0; j < removed.length; j++) {
-            if (!isSelectionOverlayNode(removed[j]!)) {
-              onlySelection = false;
+            if (!isStreamingOverlayNode(removed[j]!)) {
+              onlyIgnored = false;
               break;
             }
           }
         }
-        if (!onlySelection) {
+        if (!onlyIgnored) {
           relevant = true;
           break;
         }
       }
       if (!relevant) return;
       layoutCache.valid = false;
-      scheduleMeasure(false);
+      scheduleMeasureThrottled();
     });
     mo.observe(sc, { childList: true, subtree: true });
 
@@ -1395,6 +1428,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       disposed = true;
       triggerMeasureRef.current = null;
       clearIdleTimer();
+      if (streamThrottleTimer !== null) clearTimeout(streamThrottleTimer);
       if (rafId !== 0) cancelAnimationFrame(rafId);
       if (measureRafId !== 0) cancelAnimationFrame(measureRafId);
       sc.removeEventListener('scroll', onScroll);
@@ -1410,9 +1444,14 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     };
   }, [scrollContainerRef, EFFECT_EPOCH]);
 
+  const turnsStructureKey = useMemo(
+    () => turns.map((t) => `${t.id}:${t.status}`).join('|'),
+    [turns]
+  );
+
   useEffect(() => {
     triggerMeasureRef.current?.();
-  }, [turns]);
+  }, [turnsStructureKey]);
 
   return (
     <div

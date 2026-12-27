@@ -310,16 +310,16 @@
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 600;
-  color: #fff;
+  color: var(--accent-fg);
   flex-shrink: 0;
 }
 .attach-badge.pdf { background: var(--status-pdf); }
 .attach-badge.pptx { background: var(--status-pptx); }
 .attach-badge.docx { background: var(--accent); }
 .attach-badge.xlsx { background: var(--status-success); }
-.attach-badge.md { background: #3f6d82; }
-.attach-badge.css { background: #5a638c; }
-.attach-badge.img { background: #3b7c5c; }
+.attach-badge.md { background: var(--chart-1); }
+.attach-badge.css { background: var(--chart-4); }
+.attach-badge.img { background: var(--chart-2); }
 .attach-doc-meta {
   font-size: var(--text-2xs);
   color: var(--text-muted);

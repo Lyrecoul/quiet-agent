@@ -79,11 +79,26 @@ export class McpServerManager {
         this.toolRouting.delete(key);
       }
     }
+    const shortId = serverId.replace(/[^a-zA-Z0-9_-]/g, '').slice(-6) || 'srv';
     for (const descriptor of tools) {
-      this.toolRouting.set(descriptor.namespacedName, {
+      let routeKey = descriptor.namespacedName;
+      const existing = this.toolRouting.get(routeKey);
+      if (existing && existing.serverId !== serverId) {
+        const suffix = `_${shortId}`;
+        routeKey = `${descriptor.namespacedName.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`;
+        let attempt = 2;
+        while (
+          this.toolRouting.has(routeKey) &&
+          this.toolRouting.get(routeKey)!.serverId !== serverId
+        ) {
+          const numberedSuffix = `_${shortId}_${attempt++}`;
+          routeKey = `${descriptor.namespacedName.slice(0, Math.max(1, 64 - numberedSuffix.length))}${numberedSuffix}`;
+        }
+      }
+      this.toolRouting.set(routeKey, {
         serverId,
         serverName,
-        descriptor,
+        descriptor: routeKey === descriptor.namespacedName ? descriptor : { ...descriptor, namespacedName: routeKey },
       });
     }
   }

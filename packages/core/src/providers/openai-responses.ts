@@ -13,7 +13,7 @@ import {
 } from './adapter.js';
 import { normalizeBaseUrl, parseSseStream } from './sse.js';
 import { buildUserMessageTextWithAttachments, getAttachmentImages } from './attachments.js';
-import { fetchWithConnectTimeout, fetchWithTimeout, formatFriendlyNetworkError } from '../shared/http.js';
+import { fetchWithConnectTimeoutManaged, fetchWithTimeout, formatFriendlyNetworkError } from '../shared/http.js';
 
 const DEFAULT_OPENAI_BASE = 'https://api.openai.com/v1';
 
@@ -310,7 +310,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
       }
     }
 
-    const res = await fetchWithConnectTimeout(
+    const { response: res, cleanup: cleanupConnect } = await fetchWithConnectTimeoutManaged(
       this.fetchImpl,
       `${base}/responses`,
       {
@@ -322,6 +322,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
       45_000
     );
 
+    try {
     if (!res.ok) {
       const errText = await res.text();
       yield {
@@ -581,5 +582,8 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     }
 
     yield { type: 'run.completed', runId, conversationId, finishReason: 'stop' };
+    } finally {
+      cleanupConnect();
+    }
   }
 }

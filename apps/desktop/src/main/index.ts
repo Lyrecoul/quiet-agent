@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { open as openFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { open as openFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain as electronIpcMain, Menu, nativeTheme, screen, session, shell, type IpcMainInvokeEvent } from 'electron';
 import {
   BackgroundTaskManager,
   type BackgroundTaskOutputSnapshot,
@@ -420,15 +420,20 @@ function cropTrailingWhiteMargin(image: Electron.NativeImage, minHeight = 640): 
 const OFFSCREEN_PARTITION = 'offscreen-render';
 let offscreenSessionConfigured = false;
 let offscreenRenderQueue: Promise<unknown> = Promise.resolve();
+const activeOffscreenUrls = new Set<string>();
+const offscreenTmpDir = join(tmpdir(), `quiet-agent-offscreen-${process.pid}`);
 
 function ensureOffscreenSessionHardened(): void {
   if (offscreenSessionConfigured) return;
   offscreenSessionConfigured = true;
+  mkdirSync(offscreenTmpDir, { recursive: true, mode: 0o700 });
   const ses = session.fromPartition(OFFSCREEN_PARTITION);
+  ses.setPermissionRequestHandler((_wc, _perm, callback) => callback(false));
+  ses.setPermissionCheckHandler(() => false);
   ses.webRequest.onBeforeRequest((details, callback) => {
     const url = details.url;
     const allowed =
-      url.startsWith('file://') || url.startsWith('data:') || url.startsWith('about:');
+      activeOffscreenUrls.has(url) || url.startsWith('data:') || url === 'about:blank';
     callback({ cancel: !allowed });
   });
 }
@@ -438,13 +443,15 @@ async function renderHtmlPageOffscreen(
 ): Promise<{ mimeType: string; dataUrl: string } | null> {
   const runTask = async (): Promise<{ mimeType: string; dataUrl: string } | null> => {
     let win: BrowserWindow | null = null;
-    const tmpHtmlPath = join(tmpdir(), `quiet-offscreen-${randomUUID()}.html`);
+    ensureOffscreenSessionHardened();
+    const tmpHtmlPath = join(offscreenTmpDir, `quiet-offscreen-${randomUUID()}.html`);
+    const tmpHtmlUrl = pathToFileURL(tmpHtmlPath).href;
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      ensureOffscreenSessionHardened();
+      activeOffscreenUrls.add(tmpHtmlUrl);
       const captureWidth = 960;
       const captureHeight = estimateOffscreenHtmlHeight(html);
-      await writeFile(tmpHtmlPath, html, 'utf-8');
+      await writeFile(tmpHtmlPath, html, { encoding: 'utf-8', mode: 0o600 });
       win = new BrowserWindow({
         show: false,
         width: captureWidth,
@@ -488,6 +495,7 @@ async function renderHtmlPageOffscreen(
       if (win && !win.isDestroyed()) {
         win.destroy();
       }
+      activeOffscreenUrls.delete(tmpHtmlUrl);
       await unlink(tmpHtmlPath).catch(() => {});
     }
   };
@@ -740,7 +748,7 @@ function createWindow(): BrowserWindow {
     win.webContents.on('before-input-event', (event, input) => {
       if (input.type !== 'keyDown') return;
       const key = input.key.toLowerCase();
-      if (input.key === 'F12' || (input.control && input.shift && key === 'i')) {
+      if (!app.isPackaged && (input.key === 'F12' || (input.control && input.shift && key === 'i'))) {
         event.preventDefault();
         win.webContents.toggleDevTools();
       } else if (input.key === 'F11') {
@@ -830,31 +838,40 @@ function createWindow(): BrowserWindow {
   // Prevent Electron from ever opening untrusted web popups or navigating away from the local app shell
   // (including accidental OS file drops navigating to arbitrary file:// URLs)
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  win.webContents.on('will-navigate', (event, targetUrl) => {
+  win.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
+  const isAllowedAppNavigation = (targetUrl: string): boolean => {
     const devUrl = process.env.ELECTRON_RENDERER_URL;
     if (devUrl) {
       try {
-        if (new URL(targetUrl).origin === new URL(devUrl).origin) return;
+        return new URL(targetUrl).origin === new URL(devUrl).origin;
       } catch {
-        // fall through to deny
-      }
-    } else {
-      try {
-        const parsedTarget = new URL(targetUrl);
-        const parsedApp = new URL(rendererIndexUrl);
-        if (
-          parsedTarget.protocol === 'file:' &&
-          (process.platform === 'win32'
-            ? parsedTarget.pathname.toLowerCase() === parsedApp.pathname.toLowerCase()
-            : parsedTarget.pathname === parsedApp.pathname)
-        ) {
-          return;
-        }
-      } catch {
-        // fall through to deny
+        return false;
       }
     }
-    event.preventDefault();
+    try {
+      const parsedTarget = new URL(targetUrl);
+      const parsedApp = new URL(rendererIndexUrl);
+      return (
+        parsedTarget.protocol === 'file:' &&
+        (process.platform === 'win32'
+          ? parsedTarget.pathname.toLowerCase() === parsedApp.pathname.toLowerCase()
+          : parsedTarget.pathname === parsedApp.pathname)
+      );
+    } catch {
+      return false;
+    }
+  };
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedAppNavigation(targetUrl)) {
+      event.preventDefault();
+    }
+  });
+  win.webContents.on('will-redirect', (event, targetUrl) => {
+    if (!isAllowedAppNavigation(targetUrl)) {
+      event.preventDefault();
+    }
   });
 
   return win;
@@ -1102,7 +1119,97 @@ async function refreshModelsDevInMain(): Promise<ModelsDevRefreshResult> {
   }
 }
 
+function isTrustedIpcEvent(event: IpcMainInvokeEvent): boolean {
+  const senderFrame = event.senderFrame;
+  if (!senderFrame) return false;
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed() || senderFrame !== win.webContents.mainFrame) {
+    return false;
+  }
+  const url = senderFrame.url || '';
+  const devUrl = process.env.ELECTRON_RENDERER_URL;
+  if (devUrl) {
+    try {
+      return new URL(url).origin === new URL(devUrl).origin;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const rendererIndexUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).href;
+    const parsedSender = new URL(url);
+    const parsedApp = new URL(rendererIndexUrl);
+    return (
+      parsedSender.protocol === 'file:' &&
+      (process.platform === 'win32'
+        ? parsedSender.pathname.toLowerCase() === parsedApp.pathname.toLowerCase()
+        : parsedSender.pathname === parsedApp.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function configureDefaultSessionSecurity(): void {
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  ses.setPermissionCheckHandler(() => false);
+
+  const devUrl = process.env.ELECTRON_RENDERER_URL;
+  let devOrigin = '';
+  let devWsOrigin = '';
+  if (devUrl) {
+    try {
+      const parsed = new URL(devUrl);
+      devOrigin = parsed.origin;
+      devWsOrigin = `${parsed.protocol === 'https:' ? 'wss:' : 'ws:'}//${parsed.host}`;
+    } catch {
+      // ignore
+    }
+  }
+
+  const cspHeader = devOrigin
+    ? `default-src 'self' ${devOrigin}; script-src 'self' 'unsafe-inline' ${devOrigin}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com ${devOrigin}; font-src 'self' data: https://fonts.gstatic.com ${devOrigin}; img-src 'self' data: blob: ${devOrigin}; connect-src 'self' ${devOrigin} ${devWsOrigin}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none';`
+    : `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none';`;
+
+  ses.webRequest.onHeadersReceived((details, callback) => {
+    const isMainApp =
+      details.resourceType === 'mainFrame' &&
+      (devOrigin ? details.url.startsWith(devOrigin) : details.url.startsWith('file://'));
+    if (!isMainApp) {
+      callback({ responseHeaders: details.responseHeaders });
+      return;
+    }
+    const headers: Record<string, string | string[]> = { ...(details.responseHeaders ?? {}) };
+    delete headers['content-security-policy'];
+    headers['Content-Security-Policy'] = [cspHeader];
+    callback({ responseHeaders: headers });
+  });
+
+  // Defense-in-depth: block all external http(s)/ws(s) requests from sandboxed subframes
+  // (InteractiveWidgetCard / HtmlLivePreview) and any unapproved main-frame remote fetches.
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    const isSubframe =
+      Boolean(details.frame && details.webContents && details.frame !== details.webContents.mainFrame) ||
+      details.resourceType === 'subFrame';
+    if (isSubframe && /^(https?|wss?):/i.test(details.url)) {
+      callback({ cancel: true });
+      return;
+    }
+    callback({ cancel: false });
+  });
+}
+
 function registerIpcHandlers(): void {
+  const handleIpc: typeof electronIpcMain.handle = (channel, listener) => {
+    electronIpcMain.handle(channel, (event, ...args) => {
+      if (!isTrustedIpcEvent(event)) {
+        throw new Error(`Unauthorized IPC sender for channel: ${channel}`);
+      }
+      return listener(event, ...args);
+    });
+  };
+  const ipcMain = { handle: handleIpc };
   ipcMain.handle('window:getState', (event): WindowStateSnapshot => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) {
@@ -1515,31 +1622,76 @@ function registerIpcHandlers(): void {
     if (!root) return [];
     return listWorkspaceFilesAsync(root, query ?? '', 40);
   });
-  const SYSTEM_OPEN_REVEAL_ONLY_EXTS = new Set([
-    'exe',
-    'msi',
-    'bat',
-    'cmd',
-    'com',
-    'scr',
-    'vbs',
-    'vbe',
-    'jse',
-    'wsf',
-    'wsh',
-    'ps1',
-    'psm1',
-    'app',
-    'command',
-    'dmg',
-    'pkg',
-    'appimage',
-    'desktop',
-    'run',
-    'dll',
-    'so',
-    'dylib',
+  const SAFE_SYSTEM_OPEN_EXTS = new Set([
+    'pdf',
+    'png',
+    'jpg',
+    'jpeg',
+    'webp',
+    'gif',
+    'avif',
+    'bmp',
+    'ico',
+    'svg',
+    'docx',
+    'doc',
+    'xlsx',
+    'xls',
+    'csv',
+    'tsv',
+    'pptx',
+    'ppt',
+    'txt',
+    'md',
+    'markdown',
+    'json',
+    'xml',
+    'yaml',
+    'yml',
+    'mp4',
+    'mov',
+    'webm',
+    'mp3',
+    'wav',
+    'ogg',
+    'flac',
+    'epub',
+    'rtf',
+    'odt',
+    'ods',
+    'odp',
+    'zip',
+    'tar',
+    'gz',
   ]);
+
+  const isInsideDir = (rootDir: string, candidate: string): boolean => {
+    const rel = relative(rootDir, candidate);
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  };
+
+  const canonicalizeBestEffort = (absPath: string): string => {
+    try {
+      return realpathSync(absPath);
+    } catch {
+      let current = absPath;
+      const tail: string[] = [];
+      for (let i = 0; i < 32; i++) {
+        const parent = dirname(current);
+        if (parent === current) break;
+        tail.unshift(basename(current));
+        current = parent;
+        if (existsSync(current)) {
+          try {
+            return join(realpathSync(current), ...tail);
+          } catch {
+            break;
+          }
+        }
+      }
+      return absPath;
+    }
+  };
 
   const resolveLocalFileTarget = (input: {
     projectId?: string;
@@ -1551,29 +1703,37 @@ function registerIpcHandlers(): void {
     if (!rawInput) {
       return { ok: false, error: '文件路径为空' };
     }
+    if (/^(\\\\|\/\/)/.test(rawInput)) {
+      return { ok: false, error: '出于安全策略限制，禁止访问网络共享路径（UNC）' };
+    }
 
     const expanded =
       rawInput.startsWith('~/') || rawInput === '~'
         ? join(homedir(), rawInput.slice(2))
         : rawInput;
+    if (/^(\\\\|\/\/)/.test(expanded)) {
+      return { ok: false, error: '出于安全策略限制，禁止访问网络共享路径（UNC）' };
+    }
 
     const projectRoot = input?.projectId ? storage.getProjectRootById(input.projectId) : undefined;
+    if (!projectRoot) {
+      return { ok: false, error: '当前项目未绑定本地目录，出于安全策略禁止读取工作区外文件' };
+    }
+    const realProjectRoot = canonicalizeBestEffort(resolve(projectRoot));
+
     let targetPath = expanded;
     if (!isAbsolute(expanded)) {
-      if (!projectRoot) {
-        return { ok: false, error: '当前项目未绑定本地目录，无法解析相对路径' };
-      }
-      targetPath = resolve(projectRoot, expanded);
+      targetPath = resolve(realProjectRoot, expanded);
     } else {
       targetPath = resolve(expanded);
-      if (projectRoot && !existsSync(targetPath)) {
+      if (!existsSync(targetPath)) {
         const candidates: string[] = [];
         if (expanded.startsWith('/mnt/data/')) {
-          candidates.push(resolve(projectRoot, expanded.slice('/mnt/data/'.length)));
+          candidates.push(resolve(realProjectRoot, expanded.slice('/mnt/data/'.length)));
         }
-        candidates.push(resolve(projectRoot, expanded.replace(/^\/+/, '')));
+        candidates.push(resolve(realProjectRoot, expanded.replace(/^\/+/, '')));
         for (const candidate of candidates) {
-          if (!relative(projectRoot, candidate).startsWith('..') && existsSync(candidate)) {
+          if (isInsideDir(realProjectRoot, candidate) && existsSync(candidate)) {
             targetPath = candidate;
             break;
           }
@@ -1581,22 +1741,43 @@ function registerIpcHandlers(): void {
       }
     }
 
-    const lowerNorm = targetPath.replace(/\\/g, '/').toLowerCase();
+    const realTarget = canonicalizeBestEffort(targetPath);
+    if (!isInsideDir(realProjectRoot, realTarget)) {
+      return { ok: false, error: '出于安全策略限制，禁止访问工作区目录以外的文件' };
+    }
+
+    const realAppDataDir = canonicalizeBestEffort(storage.getDataDir());
+    if (isInsideDir(realAppDataDir, realTarget)) {
+      return { ok: false, error: '出于安全策略限制，禁止访问应用数据目录' };
+    }
+
+    const lowerNorm = realTarget.replace(/\\/g, '/').toLowerCase();
+    const blockedSubstrings = [
+      '/.ssh/',
+      '/.aws/',
+      '/.gnupg/',
+      '/.kube/',
+      '/.config/gh/',
+      '/etc/shadow',
+      '/etc/gshadow',
+      'secrets.enc.json',
+    ];
+    const blockedSuffixes = [
+      '/.npmrc',
+      '/.netrc',
+      '/.git-credentials',
+      '/providers.json',
+      '/mcp-servers.json',
+    ];
     if (
-      lowerNorm.includes('/.ssh/') ||
-      lowerNorm.endsWith('/etc/shadow') ||
-      lowerNorm.endsWith('/etc/gshadow') ||
-      lowerNorm.endsWith('/secrets.enc.json')
+      blockedSubstrings.some((s) => lowerNorm.includes(s)) ||
+      blockedSuffixes.some((s) => lowerNorm.endsWith(s))
     ) {
       return { ok: false, error: '出于安全策略限制，禁止访问敏感凭据文件' };
     }
 
-    const displayPath =
-      projectRoot && !relative(projectRoot, targetPath).startsWith('..')
-        ? relative(projectRoot, targetPath).replace(/\\/g, '/')
-        : targetPath;
-
-    return { ok: true, targetPath, displayPath };
+    const displayPath = relative(realProjectRoot, realTarget).replace(/\\/g, '/');
+    return { ok: true, targetPath: realTarget, displayPath };
   };
 
   ipcMain.handle(
@@ -1785,17 +1966,22 @@ function registerIpcHandlers(): void {
       const { targetPath } = resolvedTarget;
 
       try {
-        const st = await stat(targetPath);
-        const ext = targetPath.split('.').pop()?.toLowerCase() ?? '';
-        if (input.revealInFolder || (st.isFile() && SYSTEM_OPEN_REVEAL_ONLY_EXTS.has(ext))) {
-          shell.showItemInFolder(targetPath);
-          return { ok: true, action: 'revealed', resolvedPath: targetPath };
+        const realTarget = await realpath(targetPath);
+        const st = await stat(realTarget);
+        const realExt = realTarget.includes('.')
+          ? (realTarget.split('.').pop()?.toLowerCase() ?? '')
+          : '';
+        // Strict allowlist: only non-executable documents/media/archives open via shell.openPath.
+        // Directories, macOS .app/.pkg bundles, executables, scripts, and unknown types reveal in folder.
+        if (input.revealInFolder || !st.isFile() || !SAFE_SYSTEM_OPEN_EXTS.has(realExt)) {
+          shell.showItemInFolder(realTarget);
+          return { ok: true, action: 'revealed', resolvedPath: realTarget };
         }
-        const err = await shell.openPath(targetPath);
+        const err = await shell.openPath(realTarget);
         if (err) {
           return { ok: false, error: `系统打开失败：${err}` };
         }
-        return { ok: true, action: 'opened', resolvedPath: targetPath };
+        return { ok: true, action: 'opened', resolvedPath: realTarget };
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
         if (code === 'ENOENT') {
@@ -2412,7 +2598,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'run:resolveApproval',
     (_e, runId: string, approvalId: string, resolution: ApprovalDecision | ApprovalResolution) => {
-      if (runId && !activeRuns.has(runId)) {
+      if (!runId || !activeRuns.has(runId)) {
         return false;
       }
       return approvalGate.resolve(approvalId, resolution);
@@ -2422,7 +2608,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'run:resolveQuestion',
     (_e, runId: string, questionId: string, resolution: UserQuestionResolution) => {
-      if (runId && !activeRuns.has(runId)) {
+      if (!runId || !activeRuns.has(runId)) {
         return false;
       }
       return questionGate.resolve(questionId, resolution);
@@ -2436,6 +2622,7 @@ app.whenReady()
     if (process.platform !== 'darwin') {
       Menu.setApplicationMenu(null);
     }
+    configureDefaultSessionSecurity();
     storage = new LocalHarnessStorage();
     documentStore = new LocalDocumentStore(
       join(app.getPath('userData'), 'quiet-agent-data', 'documents'),

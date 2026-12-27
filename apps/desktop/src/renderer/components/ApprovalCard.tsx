@@ -466,7 +466,7 @@ const ApprovalHistoryBlock = memo(function ApprovalHistoryBlock({
           <ChevronDown size={13} strokeWidth={1.5} className="approval-history-chevron" />
         </button>
 
-        <div className="approval-history-shell" aria-hidden={!open}>
+        <div className="approval-history-shell" aria-hidden={!open} inert={!open || undefined}>
           <div className="approval-history-inner">
             {renderContent && (
               <div className="approval-history-panel single">
@@ -514,7 +514,7 @@ const ApprovalHistoryBlock = memo(function ApprovalHistoryBlock({
         <ChevronDown size={13} strokeWidth={1.5} className="approval-history-chevron" />
       </button>
 
-      <div className="approval-history-shell" aria-hidden={!open}>
+      <div className="approval-history-shell" aria-hidden={!open} inert={!open || undefined}>
         <div className="approval-history-inner">
           {renderContent && (
             <div className="approval-history-panel">
@@ -1041,7 +1041,7 @@ export const ApprovalCard = memo(function ApprovalCard({
             autoFocus
             onChange={(e) => setRejectNote(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 submitDecision('reject');
               } else if (e.key === 'Escape') {
@@ -1067,6 +1067,7 @@ export const ApprovalCard = memo(function ApprovalCard({
           {approval.canBypassSandbox && (
             <button
               type="button"
+              aria-pressed={bypassSandbox}
               className={`approval-toggle-pill${bypassSandbox ? ' active' : ''}`}
               title="勾选后本次命令将在沙盒外（宿主机）执行，适用于需要外网或宿主机访问的命令"
               onClick={() => setBypassSandbox((v) => !v)}
@@ -1077,6 +1078,7 @@ export const ApprovalCard = memo(function ApprovalCard({
           )}
           <button
             type="button"
+            aria-pressed={showRejectNote}
             className={`approval-toggle-pill${showRejectNote ? ' active-neutral' : ''}`}
             title="拒绝时附带文字说明，指导 Agent 调整方案"
             onClick={() => setShowRejectNote((v) => !v)}

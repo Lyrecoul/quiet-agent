@@ -201,10 +201,17 @@ const STICKY_BODY_CHILD_RE = /<(w:p|w:tbl|w:sdt)\b/y;
  * Converts an Office Math Markup Language (OMML) fragment into readable inline text
  * AND clean MathML so Chromium/Electron can visually render fractions, roots, superscripts, etc.
  */
+const MAX_OMML_DEPTH = 64;
+const XLSX_MAX_PARSED_ROWS = 5_000;
+const XLSX_MAX_PAGES = 100;
+
 export function ommlToTextAndMathMl(ommlXml: string): { text: string; mathml: string } {
   const inner = ommlXml.includes('<m:oMath') ? extractFirstChildInner(ommlXml, 'm:oMath') || ommlXml : ommlXml;
 
-  const convertNode = (frag: string): { text: string; ml: string } => {
+  const convertNode = (frag: string, depth = 0): { text: string; ml: string } => {
+    if (depth > MAX_OMML_DEPTH) {
+      return { text: '', ml: '' };
+    }
     let textOut = '';
     let mlOut = '';
     let idx = 0;
@@ -242,29 +249,29 @@ export function ommlToTextAndMathMl(ommlXml: string): { text: string; mathml: st
           }
         }
       } else if (tag === 'm:f') {
-        const num = convertNode(extractFirstChildInner(rawEl, 'm:num'));
-        const den = convertNode(extractFirstChildInner(rawEl, 'm:den'));
+        const num = convertNode(extractFirstChildInner(rawEl, 'm:num'), depth + 1);
+        const den = convertNode(extractFirstChildInner(rawEl, 'm:den'), depth + 1);
         textOut += `(${num.text})/(${den.text})`;
         mlOut += `<mfrac><mrow>${num.ml}</mrow><mrow>${den.ml}</mrow></mfrac>`;
       } else if (tag === 'm:sSup') {
-        const base = convertNode(extractFirstChildInner(rawEl, 'm:e'));
-        const sup = convertNode(extractFirstChildInner(rawEl, 'm:sup'));
+        const base = convertNode(extractFirstChildInner(rawEl, 'm:e'), depth + 1);
+        const sup = convertNode(extractFirstChildInner(rawEl, 'm:sup'), depth + 1);
         textOut += `${base.text}^(${sup.text})`;
         mlOut += `<msup><mrow>${base.ml}</mrow><mrow>${sup.ml}</mrow></msup>`;
       } else if (tag === 'm:sSub') {
-        const base = convertNode(extractFirstChildInner(rawEl, 'm:e'));
-        const sub = convertNode(extractFirstChildInner(rawEl, 'm:sub'));
+        const base = convertNode(extractFirstChildInner(rawEl, 'm:e'), depth + 1);
+        const sub = convertNode(extractFirstChildInner(rawEl, 'm:sub'), depth + 1);
         textOut += `${base.text}_(${sub.text})`;
         mlOut += `<msub><mrow>${base.ml}</mrow><mrow>${sub.ml}</mrow></msub>`;
       } else if (tag === 'm:sSubSup') {
-        const base = convertNode(extractFirstChildInner(rawEl, 'm:e'));
-        const sub = convertNode(extractFirstChildInner(rawEl, 'm:sub'));
-        const sup = convertNode(extractFirstChildInner(rawEl, 'm:sup'));
+        const base = convertNode(extractFirstChildInner(rawEl, 'm:e'), depth + 1);
+        const sub = convertNode(extractFirstChildInner(rawEl, 'm:sub'), depth + 1);
+        const sup = convertNode(extractFirstChildInner(rawEl, 'm:sup'), depth + 1);
         textOut += `${base.text}_(${sub.text})^(${sup.text})`;
         mlOut += `<msubsup><mrow>${base.ml}</mrow><mrow>${sub.ml}</mrow><mrow>${sup.ml}</mrow></msubsup>`;
       } else if (tag === 'm:rad') {
-        const deg = convertNode(extractFirstChildInner(rawEl, 'm:deg'));
-        const base = convertNode(extractFirstChildInner(rawEl, 'm:e'));
+        const deg = convertNode(extractFirstChildInner(rawEl, 'm:deg'), depth + 1);
+        const base = convertNode(extractFirstChildInner(rawEl, 'm:e'), depth + 1);
         textOut += deg.text ? `root(${deg.text}, ${base.text})` : `√(${base.text})`;
         mlOut += deg.ml
           ? `<mroot><mrow>${base.ml}</mrow><mrow>${deg.ml}</mrow></mroot>`
@@ -272,16 +279,16 @@ export function ommlToTextAndMathMl(ommlXml: string): { text: string; mathml: st
       } else if (tag === 'm:nary') {
         const chrMatch = /<m:chr\s+[^>]*m:val="([^"]+)"/.exec(rawEl);
         const sym = decodeXmlEntities(chrMatch?.[1] ?? '∫');
-        const sub = convertNode(extractFirstChildInner(rawEl, 'm:sub'));
-        const sup = convertNode(extractFirstChildInner(rawEl, 'm:sup'));
-        const body = convertNode(extractFirstChildInner(rawEl, 'm:e'));
+        const sub = convertNode(extractFirstChildInner(rawEl, 'm:sub'), depth + 1);
+        const sup = convertNode(extractFirstChildInner(rawEl, 'm:sup'), depth + 1);
+        const body = convertNode(extractFirstChildInner(rawEl, 'm:e'), depth + 1);
         textOut += `${sym}${sub.text ? `_(${sub.text})` : ''}${sup.text ? `^(${sup.text})` : ''} ${body.text}`;
         mlOut += `<munderover><mo>${escapeHtml(sym)}</mo><mrow>${sub.ml}</mrow><mrow>${sup.ml}</mrow></munderover><mrow>${body.ml}</mrow>`;
       } else if (tag === 'm:d') {
         const beg = decodeXmlEntities(/<m:begChr\s+[^>]*m:val="([^"]+)"/.exec(rawEl)?.[1] ?? '(');
         const end = decodeXmlEntities(/<m:endChr\s+[^>]*m:val="([^"]+)"/.exec(rawEl)?.[1] ?? ')');
         const innerEs = extractBalancedElements(getInnerXml(rawEl, 'm:d'), 'm:e');
-        const parts = innerEs.map((e) => convertNode(getInnerXml(e, 'm:e')));
+        const parts = innerEs.map((e) => convertNode(getInnerXml(e, 'm:e'), depth + 1));
         textOut += `${beg}${parts.map((p) => p.text).join(', ')}${end}`;
         mlOut += `<mrow><mo>${escapeHtml(beg)}</mo>${parts.map((p) => `<mrow>${p.ml}</mrow>`).join('<mo>,</mo>')}<mo>${escapeHtml(end)}</mo></mrow>`;
       } else if (tag === 'm:m') {
@@ -290,14 +297,14 @@ export function ommlToTextAndMathMl(ommlXml: string): { text: string; mathml: st
         const rowMls: string[] = [];
         for (const r of rows) {
           const cells = extractBalancedElements(getInnerXml(r, 'm:mr'), 'm:e');
-          const conv = cells.map((c) => convertNode(getInnerXml(c, 'm:e')));
+          const conv = cells.map((c) => convertNode(getInnerXml(c, 'm:e'), depth + 1));
           rowTexts.push(conv.map((c) => c.text).join(', '));
           rowMls.push(`<mtr>${conv.map((c) => `<mtd>${c.ml}</mtd>`).join('')}</mtr>`);
         }
         textOut += `[${rowTexts.join('; ')}]`;
         mlOut += `<mtable>${rowMls.join('')}</mtable>`;
       } else if (tag === 'm:oMath' || tag === 'm:e' || tag === 'm:box' || tag === 'm:acc' || tag === 'm:bar') {
-        const nested = convertNode(getInnerXml(rawEl, tag));
+        const nested = convertNode(getInnerXml(rawEl, tag), depth + 1);
         textOut += nested.text;
         mlOut += nested.ml;
       } else {
@@ -993,6 +1000,7 @@ export function parseXlsxArchive(archive: ZipArchive, fileName: string): ParsedD
     let maxCols = 0;
 
     for (const rowEl of extractBalancedElements(sheetXml, 'row')) {
+      if (parsedRows.length >= XLSX_MAX_PARSED_ROWS) break;
       const cells = extractBalancedElements(getInnerXml(rowEl, 'row'), 'c');
       const rowValues: string[] = [];
 
@@ -1030,6 +1038,7 @@ export function parseXlsxArchive(archive: ZipArchive, fileName: string): ParsedD
 
     const totalChunks = Math.max(1, Math.ceil(parsedRows.length / XLSX_ROWS_PER_PAGE));
     for (let c = 0; c < totalChunks; c++) {
+      if (pages.length >= XLSX_MAX_PAGES) break;
       const startRow = c * XLSX_ROWS_PER_PAGE;
       const chunk = parsedRows.slice(startRow, startRow + XLSX_ROWS_PER_PAGE);
       const pageNumber = pages.length + 1;
@@ -1065,10 +1074,6 @@ export function parseXlsxArchive(archive: ZipArchive, fileName: string): ParsedD
         hasComplexLayout: reasonsArr.length > 0,
         complexityReasons: reasonsArr,
         preview: makePagePreview(`${chunkTitle} · ${chunk.length} 行`),
-        renderHtml: wrapStaticPageHtml(
-          `${fileName} · ${chunkTitle}`,
-          `<h3>${escapeHtml(chunkTitle)}</h3><pre>${escapeHtml(md)}</pre>`
-        ),
       });
     }
   }

@@ -344,16 +344,17 @@ describe('AgentRuntimeLoop with 4-tier permissions, Decision Model & persistent 
   it('persists allow_always rule and automatically allows matching follow-up calls in the same run', async () => {
     const approvalGate = new PendingApprovalRegistry();
     const addedRules: ApprovalRule[] = [];
+    writeFileSync(join(root, 'echo.cjs'), 'console.log(process.argv[2] || "");\n', 'utf-8');
     const adapter = new ConfigurableToolAdapter([
       {
         callId: 'call_echo_1',
         toolName: 'run_command',
-        argsJson: '{"command":"node -e \\"console.log(1)\\""}',
+        argsJson: '{"command":"node echo.cjs 1"}',
       },
       {
         callId: 'call_echo_2',
         toolName: 'run_command',
-        argsJson: '{"command":"node -e \\"console.log(2)\\""}',
+        argsJson: '{"command":"node echo.cjs 2"}',
       },
     ]);
     const model = DEFAULT_MODEL_CATALOG[0]!;

@@ -4,7 +4,13 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { ToolResultImage } from '../protocol/items.js';
 import { parseSseStream } from '../providers/sse.js';
-import { createLinkedAbortController, fetchWithTimeout } from '../shared/http.js';
+import {
+  createLinkedAbortController,
+  fetchWithConnectTimeoutManaged,
+  fetchWithTimeout,
+  readResponseTextBounded,
+} from '../shared/http.js';
+import { buildSanitizedEnv } from '../sandbox/sandbox.js';
 import {
   buildMcpNamespacedToolName,
   DEFAULT_MCP_TIMEOUT_MS,
@@ -20,24 +26,29 @@ import type {
 
 export type McpFetchImpl = typeof fetch;
 
+const MAX_MCP_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_MCP_IMAGE_BYTES = 4 * 1024 * 1024;
+
 /**
  * Safely quotes a single argument for Windows cmd.exe batch execution (/d /s /c "...").
- * Neutralizes quotes, spaces, newlines, percent expansion, and cmd metacharacters.
+ * Rejects control characters, quotes, and delayed-expansion tokens that cmd.exe cannot safely escape.
  */
 function quoteWinCmdArg(arg: string): string {
-  // Strip or replace carriage returns and newlines to prevent newline command injection
-  const clean = String(arg ?? '').replace(/[\r\n]+/g, ' ');
+  const clean = String(arg ?? '');
+  if (/[\r\n\0"!]/.test(clean)) {
+    throw new Error(
+      'Windows .cmd/.bat 启动参数包含不安全字符（引号、感叹号或控制字符），请改用可执行文件或直接通过 node 启动脚本'
+    );
+  }
   if (clean === '') {
     return '""';
   }
-  if (!/[\s\t"&|<>^()%!]/.test(clean)) {
+  if (!/[\s\t&|<>^();,=]/.test(clean)) {
     return clean;
   }
-  // Escape backslashes before double quotes and double quotes themselves (Win32 CRT rules),
-  // wrap in quotes to neutralize `& | < > ^ ( )` and spaces, then split `%` outside quotes as `"^%"`
+  // Wrap in quotes to neutralize `& | < > ^ ( ) ; , =` and spaces, then split `%` outside quotes as `"^%"`
   // so cmd.exe passes literal `%` without expanding `%VAR%`.
-  const escaped = clean.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
-  return `"${escaped}"`.replace(/%/g, '"^%"');
+  return `"${clean}"`.replace(/%/g, '"^%"');
 }
 
 /**
@@ -198,10 +209,16 @@ function formatMcpContentResult(rawResult: unknown): McpToolCallOutput {
         const dataUrl = block.data.startsWith('data:')
           ? block.data
           : `data:${mimeType};base64,${block.data}`;
-        if (images.length < 4) {
-          images.push({ mimeType, dataUrl });
+        const rawB64 = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : block.data;
+        const approxBytes = Math.floor((rawB64.length * 3) / 4);
+        if (approxBytes > MAX_MCP_IMAGE_BYTES) {
+          textParts.push(`[image omitted: ${mimeType} exceeds 4MB limit]`);
+        } else {
+          if (images.length < 4) {
+            images.push({ mimeType, dataUrl });
+          }
+          textParts.push(`[image: ${mimeType}]`);
         }
-        textParts.push(`[image: ${mimeType}]`);
       } else if (type === 'resource' && block.resource && typeof block.resource === 'object') {
         const res = block.resource as { uri?: string; text?: string; mimeType?: string };
         if (typeof res.text === 'string') {
@@ -330,7 +347,7 @@ export class McpClientSession {
     }
     const args = this.config.args ?? [];
     const mergedEnv: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...buildSanitizedEnv(process.env, true),
       ...(this.config.env ?? {}),
       ...this.resolvedSecretEnv,
     };
@@ -416,7 +433,7 @@ export class McpClientSession {
     const controller = new AbortController();
     this.sseAbort = controller;
 
-    const res = await fetchWithTimeout(
+    const { response: res, cleanup: cleanupConnect } = await fetchWithConnectTimeoutManaged(
       this.fetchImpl,
       baseUrl.toString(),
       {
@@ -428,6 +445,7 @@ export class McpClientSession {
     );
 
     if (!res.ok || !res.body) {
+      cleanupConnect();
       throw new Error(`SSE 连接失败（HTTP ${res.status}）`);
     }
 
@@ -440,6 +458,7 @@ export class McpClientSession {
           rejectEndpoint(new Error('等待 SSE endpoint 事件超时'));
         }
       }, this.getTimeoutMs());
+      endpointTimer.unref?.();
 
       const pump = async () => {
         try {
@@ -447,8 +466,16 @@ export class McpClientSession {
             if (this.closed) break;
             const eventName = ev.event || 'message';
             if (eventName === 'endpoint') {
-              const resolved = new URL(ev.data.trim(), baseUrl).toString();
-              this.ssePostUrl = resolved;
+              const resolvedUrl = new URL(ev.data.trim(), baseUrl);
+              if (
+                (resolvedUrl.protocol !== 'http:' && resolvedUrl.protocol !== 'https:') ||
+                resolvedUrl.origin !== baseUrl.origin
+              ) {
+                throw new Error(
+                  `拒绝跨源或非 HTTP(S) 的 SSE endpoint 重定向：${resolvedUrl.origin}`
+                );
+              }
+              this.ssePostUrl = resolvedUrl.toString();
               if (!endpointResolved) {
                 endpointResolved = true;
                 clearTimeout(endpointTimer);
@@ -481,6 +508,9 @@ export class McpClientSession {
             this.rejectAllPending(msg);
             this.onUnexpectedClose?.(msg);
           }
+        } finally {
+          clearTimeout(endpointTimer);
+          cleanupConnect();
         }
       };
 
@@ -559,11 +589,10 @@ export class McpClientSession {
       }
       const postUrl = this.ssePostUrl;
       return new Promise<unknown>((resolvePromise, rejectPromise) => {
-        const linked = createLinkedAbortController(signal, this.getTimeoutMs());
+        const linked = createLinkedAbortController(signal);
 
         const cleanupEntry = () => {
           linked.cleanup();
-          signal?.removeEventListener('abort', onAbort);
         };
 
         const timer = setTimeout(() => {
@@ -573,6 +602,7 @@ export class McpClientSession {
             rejectPromise(new Error(`MCP SSE 请求 ${method} 超时`));
           }
         }, this.getTimeoutMs());
+        timer.unref?.();
 
         const onAbort = () => {
           if (this.pending.delete(id)) {
@@ -586,10 +616,12 @@ export class McpClientSession {
         this.pending.set(id, {
           resolve: (val) => {
             cleanupEntry();
+            signal?.removeEventListener('abort', onAbort);
             resolvePromise(val);
           },
           reject: (err) => {
             cleanupEntry();
+            signal?.removeEventListener('abort', onAbort);
             rejectPromise(err);
           },
           timer,
@@ -603,10 +635,11 @@ export class McpClientSession {
         })
           .then(async (res) => {
             if (!res.ok) {
-              const errText = await res.text().catch(() => '');
+              const errText = await readResponseTextBounded(res, 64 * 1024, linked.signal).catch(() => '');
               if (this.pending.delete(id)) {
                 clearTimeout(timer);
                 cleanupEntry();
+                signal?.removeEventListener('abort', onAbort);
                 rejectPromise(
                   new Error(`MCP SSE POST 失败（HTTP ${res.status}）${errText ? `: ${errText.slice(0, 160)}` : ''}`)
                 );
@@ -615,7 +648,7 @@ export class McpClientSession {
             }
             const ct = res.headers.get('content-type') ?? '';
             if (ct.includes('application/json')) {
-              const bodyText = await res.text();
+              const bodyText = await readResponseTextBounded(res, MAX_MCP_RESPONSE_BYTES, linked.signal);
               if (bodyText.trim()) {
                 this.handleIncomingJsonRpc(bodyText);
               }
@@ -625,6 +658,7 @@ export class McpClientSession {
             if (this.pending.delete(id)) {
               clearTimeout(timer);
               cleanupEntry();
+              signal?.removeEventListener('abort', onAbort);
               rejectPromise(
                 new Error(
                   formatMcpErrorMessage(err, {
@@ -663,7 +697,7 @@ export class McpClientSession {
       }
 
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
+        const errBody = await readResponseTextBounded(res, 64 * 1024, linked.signal).catch(() => '');
         throw new Error(
           `MCP HTTP 错误（${res.status}）${errBody ? `: ${errBody.slice(0, 200)}` : ''}`
         );
@@ -688,7 +722,7 @@ export class McpClientSession {
         throw new Error(`MCP Streamable HTTP 响应中未找到请求 #${id} 的结果`);
       }
 
-      const rawText = await res.text();
+      const rawText = await readResponseTextBounded(res, MAX_MCP_RESPONSE_BYTES, linked.signal);
       let parsed: JsonRpcResponse;
       try {
         parsed = JSON.parse(rawText) as JsonRpcResponse;
@@ -903,11 +937,30 @@ export class McpClientSession {
         sendSignal('SIGTERM');
       }
 
-      setTimeout(() => {
-        if (proc.exitCode === null && proc.signalCode === null) {
-          sendSignal('SIGKILL');
-        }
-      }, 1_500).unref?.();
+      if (proc.exitCode === null && proc.signalCode === null) {
+        await new Promise<void>((resolveExit) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(killTimer);
+            clearTimeout(settleTimer);
+            proc.removeListener('close', finish);
+            proc.removeListener('exit', finish);
+            resolveExit();
+          };
+          proc.once('close', finish);
+          proc.once('exit', finish);
+          const killTimer = setTimeout(() => {
+            if (proc.exitCode === null && proc.signalCode === null) {
+              sendSignal('SIGKILL');
+            }
+          }, 1_500);
+          killTimer.unref?.();
+          const settleTimer = setTimeout(finish, 2_000);
+          settleTimer.unref?.();
+        });
+      }
     }
   }
 }

@@ -128,16 +128,23 @@ function normalizeRawModel(
  * Parses raw `https://models.dev/api.json` payload into a compact, sorted snapshot
  * suitable for local disk caching.
  */
+import { createLinkedAbortController, readResponseTextBounded } from '../shared/http.js';
+
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_MODELS_DEV_BYTES = 16 * 1024 * 1024;
+
 export function parseModelsDevCatalog(
   raw: ModelsDevRawCatalog,
   fetchedAt = new Date().toISOString()
 ): ModelsDevSnapshot {
-  const providers: Record<string, ModelsDevNormalizedProvider> = {};
+  const providers: Record<string, ModelsDevNormalizedProvider> = Object.create(null);
 
   for (const [providerKey, pVal] of Object.entries(raw)) {
+    if (UNSAFE_OBJECT_KEYS.has(providerKey)) continue;
     if (!pVal || typeof pVal !== 'object' || !pVal.models) continue;
     const normalizedModels: ModelsDevNormalizedModel[] = [];
     for (const [mKey, mVal] of Object.entries(pVal.models)) {
+      if (UNSAFE_OBJECT_KEYS.has(mKey)) continue;
       if (!mVal || typeof mVal !== 'object') continue;
       const item = normalizeRawModel(mKey, mVal);
       if (item) normalizedModels.push(item);
@@ -167,23 +174,24 @@ export function parseModelsDevCatalog(
  */
 export async function fetchModelsDevCatalog(
   fetchImpl: FetchLike = fetch,
-  timeoutMs = 8000
+  timeoutMs = 8000,
+  externalSignal?: AbortSignal
 ): Promise<ModelsDevSnapshot> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const linked = createLinkedAbortController(externalSignal, timeoutMs);
   try {
     const res = await fetchImpl(MODELS_DEV_API_URL, {
       method: 'GET',
       headers: { Accept: 'application/json' },
-      signal: controller.signal,
+      signal: linked.signal,
     });
     if (!res.ok) {
       throw new Error(`models.dev 请求失败 (HTTP ${res.status})`);
     }
-    const json = (await res.json()) as ModelsDevRawCatalog;
+    const text = await readResponseTextBounded(res, MAX_MODELS_DEV_BYTES, linked.signal);
+    const json = JSON.parse(text) as ModelsDevRawCatalog;
     return parseModelsDevCatalog(json);
   } finally {
-    clearTimeout(timer);
+    linked.cleanup();
   }
 }
 

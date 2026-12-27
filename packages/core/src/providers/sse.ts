@@ -31,13 +31,32 @@ export async function* parseSseStream(
   let dataLines: string[] = [];
   let dataBytes = 0;
   let reachedDone = false;
+  let cancelCalled = false;
+
+  const cancelReaderOnce = (bounded: boolean): Promise<void> | void => {
+    if (cancelCalled) return;
+    cancelCalled = true;
+    const cancelPromise = reader.cancel().catch(() => {});
+    if (!bounded) {
+      void cancelPromise;
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 1_000);
+      timer.unref?.();
+    });
+    return Promise.race([cancelPromise, timeoutPromise]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
+  };
 
   const onAbort = () => {
-    void reader.cancel().catch(() => {});
+    cancelReaderOnce(false);
   };
   if (signal) {
     if (signal.aborted) {
-      void reader.cancel().catch(() => {});
+      cancelReaderOnce(false);
       try {
         reader.releaseLock();
       } catch {
@@ -97,7 +116,7 @@ export async function* parseSseStream(
         reader.read(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            void reader.cancel().catch(() => {});
+            cancelReaderOnce(false);
             reject(new DOMException(`SSE stream idle timeout after ${idleTimeoutMs}ms`, 'TimeoutError'));
           }, idleTimeoutMs);
         }),
@@ -170,11 +189,7 @@ export async function* parseSseStream(
       signal.removeEventListener('abort', onAbort);
     }
     if (!reachedDone) {
-      try {
-        await reader.cancel();
-      } catch {
-        // ignore
-      }
+      await cancelReaderOnce(true);
     }
     try {
       reader.releaseLock();

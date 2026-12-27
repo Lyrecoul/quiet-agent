@@ -138,22 +138,28 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
 
   useOfficeCaret(textareaRef, caretStageRef, caretRef, draft);
 
-  // Exact Expo-Out height sync for `.composer-attachments-shell` (fixes chips overflowing upward!)
+  // Exact Expo-Out height sync for `.composer-attachments-shell` (single persistent observer)
+  const attachLenRef = useRef(attachments.length);
+  attachLenRef.current = attachments.length;
   useLayoutEffect(() => {
     const shell = attachShellRef.current;
     const inner = attachInnerRef.current;
     if (!shell || !inner) return;
-
     const syncHeight = () => {
-      const targetH = attachments.length === 0 ? 0 : inner.scrollHeight;
+      const targetH = attachLenRef.current === 0 ? 0 : inner.scrollHeight;
       shell.style.height = `${targetH}px`;
     };
     syncHeight();
-
     const ro = new ResizeObserver(syncHeight);
     ro.observe(inner);
     return () => ro.disconnect();
-  }, [attachments]);
+  }, []);
+  useLayoutEffect(() => {
+    const shell = attachShellRef.current;
+    const inner = attachInnerRef.current;
+    if (!shell || !inner) return;
+    shell.style.height = `${attachments.length === 0 ? 0 : inner.scrollHeight}px`;
+  }, [attachments.length]);
 
   const openCtxCard = () => {
     if (ctxCloseTimerRef.current) clearTimeout(ctxCloseTimerRef.current);
@@ -169,10 +175,17 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
     }, 180);
   };
 
+  const pendingExternalLink = useAppStore((s) => Boolean(s.pendingExternalLink));
+  const contextMenuOpen = useAppStore((s) => s.contextMenu.open);
   useEffect(() => {
     if (
       ctxCardOpen &&
-      (activePopover !== null || settingsOpen || commandPaletteOpen || conversationFindOpen)
+      (activePopover !== null ||
+        settingsOpen ||
+        commandPaletteOpen ||
+        conversationFindOpen ||
+        pendingExternalLink ||
+        contextMenuOpen)
     ) {
       if (ctxCloseTimerRef.current) {
         clearTimeout(ctxCloseTimerRef.current);
@@ -180,7 +193,15 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       }
       setCtxCardOpen(false);
     }
-  }, [ctxCardOpen, activePopover, settingsOpen, commandPaletteOpen, conversationFindOpen]);
+  }, [
+    ctxCardOpen,
+    activePopover,
+    settingsOpen,
+    commandPaletteOpen,
+    conversationFindOpen,
+    pendingExternalLink,
+    contextMenuOpen,
+  ]);
 
   useEffect(() => {
     if (!ctxCardOpen) return;
@@ -391,13 +412,16 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
   }, []);
 
   // IME-safe external draft sync: never overwrite textarea.value while CJK IME is composing
+  const prevDraftLenRef = useRef(draft.length);
   useLayoutEffect(() => {
     const ta = textareaRef.current;
     if (!ta || isComposingRef.current) return;
     if (ta.value !== draft) {
       ta.value = draft;
     }
-    syncTextareaHeight(false);
+    const grew = draft.length > prevDraftLenRef.current;
+    prevDraftLenRef.current = draft.length;
+    syncTextareaHeight(grew);
   }, [draft, syncTextareaHeight]);
 
   // Respectful focus helper: restores composer focus without stealing from modals, inputs, or text selection
@@ -581,6 +605,10 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
       return;
     }
     if (attachments.length === 0 && trimmed === '/compact') {
+      if (runningId) {
+        showToast('模型正在输出中，请等待本轮结束后再压缩');
+        return;
+      }
       triggerDraftExitGhost(rawText);
       setDraft('');
       showToast('正在压缩较早上下文…');
@@ -796,9 +824,17 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
                     ease: [0.22, 1, 0.36, 1],
                   }}
                   className={`attach-chip${isPreviewable ? ' is-previewable' : ''}`}
+                  role={isPreviewable ? 'button' : undefined}
+                  tabIndex={isPreviewable ? 0 : undefined}
                   title={isPreviewable ? `${baseTitle}（点击预览）` : baseTitle}
                   onClick={() => {
                     if (isPreviewable) setPreviewAttachment(att);
+                  }}
+                  onKeyDown={(e) => {
+                    if (isPreviewable && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault();
+                      setPreviewAttachment(att);
+                    }
                   }}
                 >
                   {att.imageDataUrl ? (
@@ -1031,7 +1067,11 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
         </div>
 
         {/* Optional Collapsible Workspace/Branch Footer Strip */}
-        <div className={`composer-env-shell${showEnvBar ? '' : ' hidden'}`}>
+        <div
+          className={`composer-env-shell${showEnvBar ? '' : ' hidden'}`}
+          aria-hidden={!showEnvBar}
+          inert={!showEnvBar || undefined}
+        >
           <div className="composer-env-inner">
             <div className="composer-env-bar">
               <div className="env-items">

@@ -131,12 +131,21 @@ function clampNumber(value: unknown, fallback: number, min: number, max: number)
   return Math.max(min, Math.min(max, n));
 }
 
-function compileMatcher(pattern: string): (text: string) => boolean {
+const MAX_MATCH_PATTERN_CHARS = 256;
+const MAX_GLOBAL_RETAINED_TASKS = 64;
+const UNSAFE_NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*?{]|\{[0-9]+,?\}\s*\)?\s*[+*?{]/;
+
+export function compileMatcher(pattern: string): (text: string) => boolean {
+  const safePattern = pattern.slice(0, MAX_MATCH_PATTERN_CHARS);
+  if (UNSAFE_NESTED_QUANTIFIER_RE.test(safePattern)) {
+    const lower = safePattern.toLowerCase();
+    return (text: string) => text.toLowerCase().includes(lower);
+  }
   try {
-    const re = new RegExp(pattern, 'i');
+    const re = new RegExp(safePattern, 'i');
     return (text: string) => re.test(text);
   } catch {
-    const lower = pattern.toLowerCase();
+    const lower = safePattern.toLowerCase();
     return (text: string) => text.toLowerCase().includes(lower);
   }
 }
@@ -151,12 +160,16 @@ function splitOutputLines(text: string): string[] {
 }
 
 function buildTailPreview(buffer: string, maxChars = 180): string {
-  const lines = splitOutputLines(buffer);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const trimmed = lines[i]!.trim();
+  let end = buffer.length;
+  while (end > 0) {
+    const nl = buffer.lastIndexOf('\n', end - 1);
+    const lineStart = nl === -1 ? 0 : nl + 1;
+    const rawLine = buffer.slice(lineStart, end);
+    const trimmed = rawLine.trim();
     if (trimmed) {
       return trimmed.length > maxChars ? `…${trimmed.slice(-maxChars)}` : trimmed;
     }
+    end = nl === -1 ? 0 : nl;
   }
   return '';
 }
@@ -274,17 +287,29 @@ export class BackgroundTaskManager {
     const convTasks = Array.from(this.tasks.values()).filter(
       (t) => t.conversationId === conversationId
     );
-    if (convTasks.length <= this.maxRetainedPerConversation) return;
+    if (convTasks.length > this.maxRetainedPerConversation) {
+      const finishedOldestFirst = convTasks
+        .filter((t) => t.status !== 'running')
+        .sort((a, b) => (a.endedAtMs ?? a.startedAtMs) - (b.endedAtMs ?? b.startedAtMs));
 
-    const finishedOldestFirst = convTasks
-      .filter((t) => t.status !== 'running')
-      .sort((a, b) => (a.endedAtMs ?? a.startedAtMs) - (b.endedAtMs ?? b.startedAtMs));
+      let excess = convTasks.length - this.maxRetainedPerConversation;
+      for (const victim of finishedOldestFirst) {
+        if (excess <= 0) break;
+        this.tasks.delete(victim.taskId);
+        excess--;
+      }
+    }
 
-    let excess = convTasks.length - this.maxRetainedPerConversation;
-    for (const victim of finishedOldestFirst) {
-      if (excess <= 0) break;
-      this.tasks.delete(victim.taskId);
-      excess--;
+    if (this.tasks.size > MAX_GLOBAL_RETAINED_TASKS) {
+      const globalFinished = Array.from(this.tasks.values())
+        .filter((t) => t.status !== 'running')
+        .sort((a, b) => (a.endedAtMs ?? a.startedAtMs) - (b.endedAtMs ?? b.startedAtMs));
+      let globalExcess = this.tasks.size - MAX_GLOBAL_RETAINED_TASKS;
+      for (const victim of globalFinished) {
+        if (globalExcess <= 0) break;
+        this.tasks.delete(victim.taskId);
+        globalExcess--;
+      }
     }
   }
 
@@ -532,13 +557,18 @@ export class BackgroundTaskManager {
     const waitMsLimit = Math.round(waitSeconds * 1000);
     const patternStr = input.waitForPattern?.trim() || undefined;
     const patternMatcher = patternStr ? compileMatcher(patternStr) : undefined;
-    const scanStartOffset = Math.max(task.baseOffset, task.agentReadOffset);
+    let scanCursor = Math.max(task.baseOffset, task.agentReadOffset);
     const waitStartMs = Date.now();
 
     const hasPatternMatch = () => {
       if (!patternMatcher) return false;
-      const rel = Math.max(0, scanStartOffset - task.baseOffset);
-      return patternMatcher(task.buffer.slice(rel));
+      const overlap = 512;
+      const effectiveStart = Math.max(task.baseOffset, scanCursor - overlap);
+      const rel = Math.max(0, effectiveStart - task.baseOffset);
+      if (rel >= task.buffer.length) return false;
+      const hit = patternMatcher(task.buffer.slice(rel));
+      scanCursor = task.baseOffset + task.buffer.length;
+      return hit;
     };
 
     let matchedPattern = hasPatternMatch();
@@ -654,6 +684,12 @@ export class BackgroundTaskManager {
         task.status = 'stopped';
         task.endedAtMs = endMs;
         task.endedAt = new Date(endMs).toISOString();
+        try {
+          task.child.stdout?.destroy();
+          task.child.stderr?.destroy();
+        } catch {
+          // ignore stream destroy errors
+        }
       }
     }
 

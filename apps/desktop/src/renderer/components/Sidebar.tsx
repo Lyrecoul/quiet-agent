@@ -163,24 +163,54 @@ export function Sidebar() {
   }, []);
 
   // Sync the sliding vertical highlight pill (`.conv-active-pill`) inside each workspace group
+  // Batch all DOM reads before writes to avoid read/write layout thrashing across groups.
   useLayoutEffect(() => {
     const list = projectListRef.current;
     if (!list) return;
     const groups = list.querySelectorAll<HTMLElement>('.project-group');
+    const updates: Array<{ pill: HTMLElement; top: number; height: number; show: boolean }> = [];
     groups.forEach((group) => {
       const inner = group.querySelector<HTMLElement>('.project-items-inner');
       const pill = inner?.querySelector<HTMLElement>('.conv-active-pill');
-      const activeItem = inner?.querySelector<HTMLElement>('.conv-item.active');
       if (!pill) return;
-      if (activeItem && !sidebarCollapsed) {
-        pill.style.transform = `translate3d(0, ${activeItem.offsetTop}px, 0)`;
-        pill.style.height = `${activeItem.offsetHeight}px`;
-        pill.classList.add('visible');
+      const activeItem = !sidebarCollapsed
+        ? inner?.querySelector<HTMLElement>('.conv-item.active')
+        : null;
+      if (activeItem) {
+        updates.push({
+          pill,
+          top: activeItem.offsetTop,
+          height: activeItem.offsetHeight,
+          show: true,
+        });
       } else {
-        pill.classList.remove('visible');
+        updates.push({ pill, top: 0, height: 0, show: false });
       }
     });
+    for (const u of updates) {
+      if (u.show) {
+        u.pill.style.transform = `translate3d(0, ${u.top}px, 0)`;
+        u.pill.style.height = `${u.height}px`;
+        u.pill.classList.add('visible');
+      } else {
+        u.pill.classList.remove('visible');
+      }
+    }
   }, [activeConvId, activeProjectId, conversations, collapsedProjects, sidebarCollapsed, filterMode]);
+
+  const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
+  const contextMenuOpen = useAppStore((s) => s.contextMenu.open);
+  const hasPendingExternalLink = useAppStore((s) => Boolean(s.pendingExternalLink));
+  useEffect(() => {
+    if (settingsOpen || commandPaletteOpen || contextMenuOpen || activePopover !== null || hasPendingExternalLink) {
+      if (hoverTimerRef.current) {
+        clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+      setHoverCard(null);
+    }
+  }, [settingsOpen, commandPaletteOpen, contextMenuOpen, activePopover, hasPendingExternalLink]);
 
   const clearHoverCard = () => {
     if (hoverTimerRef.current) {
@@ -286,6 +316,7 @@ export function Sidebar() {
 
   const archivedCount = filterCounts.archived;
 
+  const workingFilterConvId = filterMode === 'working' ? runningConvId : null;
   const groupedVisibleConversations = useMemo(() => {
     return projects.map((proj) => {
       const projConvs =
@@ -297,7 +328,7 @@ export function Sidebar() {
               .filter((c) => c.projectId === proj.id && !c.archived)
               .filter((c) => {
                 if (filterMode === 'pinned') return c.pinned;
-                if (filterMode === 'working') return c.id === runningConvId;
+                if (filterMode === 'working') return c.id === workingFilterConvId;
                 return true;
               })
               .sort((a, b) => {
@@ -307,16 +338,17 @@ export function Sidebar() {
               });
       return { proj, projConvs };
     });
-  }, [projects, conversations, filterMode, runningConvId]);
+  }, [projects, conversations, filterMode, workingFilterConvId]);
 
   // Ordered visible conversation IDs across expanded folders (for Shift+Click range selection & Select All)
   const visibleOrderedConvIds = useMemo(() => {
     const ids: string[] = [];
-    for (const { projConvs } of groupedVisibleConversations) {
+    for (const { proj, projConvs } of groupedVisibleConversations) {
+      if (collapsedProjects[proj.id]) continue;
       for (const c of projConvs) ids.push(c.id);
     }
     return ids;
-  }, [groupedVisibleConversations]);
+  }, [groupedVisibleConversations, collapsedProjects]);
 
   const selectedSet = useMemo(() => new Set(selectedConvIds), [selectedConvIds]);
 
@@ -412,6 +444,7 @@ export function Sidebar() {
         state.commandPaletteOpen ||
         state.contextMenu.open ||
         state.activePopover !== null ||
+        state.conversationFindOpen ||
         state.settingsOpen
       ) {
         return;
@@ -449,9 +482,18 @@ export function Sidebar() {
         <div className="brand-mark">
           <div
             className="brand-logo"
+            role={sidebarCollapsed ? 'button' : undefined}
+            tabIndex={sidebarCollapsed ? 0 : undefined}
+            aria-label={sidebarCollapsed ? '展开侧边栏' : undefined}
             title="Quiet Agent（收起时点击可展开侧边栏）"
             onClick={() => {
               if (sidebarCollapsed) toggleSidebar();
+            }}
+            onKeyDown={(e) => {
+              if (sidebarCollapsed && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                toggleSidebar();
+              }
             }}
           >
             <BrandStarIcon />
@@ -634,8 +676,17 @@ export function Sidebar() {
             >
               <div
                 className="project-header"
+                role="button"
+                tabIndex={0}
+                aria-expanded={!isCollapsed}
                 onClick={() => {
                   if (!isRenamingProject) toggleProjectCollapse(proj.id);
+                }}
+                onKeyDown={(e) => {
+                  if (!isRenamingProject && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault();
+                    toggleProjectCollapse(proj.id);
+                  }
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -765,7 +816,22 @@ export function Sidebar() {
                             }${conv.pinned ? ' is-pinned' : ''}${
                               conv.archived ? ' is-archived' : ''
                             }`}
+                            role="button"
+                            tabIndex={0}
+                            aria-current={conv.id === activeConvId ? 'page' : undefined}
                             data-conv={conv.id}
+                            onKeyDown={(e) => {
+                              if (isRenamingConv || e.target !== e.currentTarget) return;
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                if (selectMode) {
+                                  toggleConvSelection(conv.id, e.shiftKey);
+                                } else {
+                                  clearHoverCard();
+                                  selectConversation(conv.id);
+                                }
+                              }
+                            }}
                             onClick={(e) => {
                               if (isRenamingConv) return;
                               if (selectMode) {

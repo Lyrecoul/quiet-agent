@@ -71,7 +71,28 @@ function collectTurnSearchableText(turn: ChatTurn): string {
         }
       }
     }
-  } else {
+  }
+  if (turn.questions?.length) {
+    for (const q of turn.questions) {
+      if (q.spec.title) parts.push(q.spec.title);
+      if (q.spec.description) parts.push(q.spec.description);
+      if (q.resolution?.answers?.length) {
+        for (const a of q.resolution.answers) {
+          if (a.question) parts.push(a.question);
+          if (a.selectedOptions.length > 0) parts.push(a.selectedOptions.join(' '));
+          if (a.customText) parts.push(a.customText);
+        }
+      }
+      if (q.resolution?.note) parts.push(q.resolution.note);
+    }
+  }
+  if (turn.todoList?.items?.length) {
+    for (const item of turn.todoList.items) {
+      if (item.title) parts.push(item.title);
+      if (item.note) parts.push(item.note);
+    }
+  }
+  if (!turn.blocks) {
     if (turn.proseParagraphs?.length) parts.push(turn.proseParagraphs.join('\n'));
     if (turn.proseHeading) parts.push(turn.proseHeading);
     if (turn.proseBullets?.length) {
@@ -221,7 +242,10 @@ export const ConversationFindBar = memo(function ConversationFindBar({
     return map;
   }, [open, debouncedQuery, turns]);
 
-  // Build match list combining live DOM Ranges with JS counts for deferred/collapsed turns
+  const isAnyStreaming = useMemo(() => turns.some((t) => t.status === 'streaming'), [turns]);
+
+  // Build match list combining live DOM Ranges with JS counts for deferred/collapsed turns.
+  // Throttle re-scans to 200ms while streaming so live token updates never thrash the DOM walker.
   useEffect(() => {
     const needle = debouncedQuery.trim().toLowerCase();
     if (!open || !needle) {
@@ -231,32 +255,43 @@ export const ConversationFindBar = memo(function ConversationFindBar({
       return;
     }
 
-    const sc = stageScrollRef.current;
-    const streamRoot = sc?.querySelector<HTMLElement>('#chatStream') ?? sc;
-    const domByTurn = streamRoot ? collectDomRangesByTurn(streamRoot, needle) : new Map<string, Range[]>();
+    const runScan = () => {
+      const sc = stageScrollRef.current;
+      const streamRoot = sc?.querySelector<HTMLElement>('#chatStream') ?? sc;
+      const domByTurn = streamRoot
+        ? collectDomRangesByTurn(streamRoot, needle)
+        : new Map<string, Range[]>();
 
-    const nextMatches: FindMatchEntry[] = [];
-    for (let i = 0; i < turns.length; i++) {
-      const turn = turns[i]!;
-      const domRanges = domByTurn.get(turn.id);
-      if (domRanges && domRanges.length > 0) {
-        for (const range of domRanges) {
-          nextMatches.push({ turnId: turn.id, turnIdx: i, range });
-        }
-      } else {
-        const jsCount = turnTextCounts.get(turn.id) ?? 0;
-        for (let k = 0; k < jsCount; k++) {
-          nextMatches.push({ turnId: turn.id, turnIdx: i, range: null });
+      const nextMatches: FindMatchEntry[] = [];
+      for (let i = 0; i < turns.length; i++) {
+        const turn = turns[i]!;
+        const domRanges = domByTurn.get(turn.id);
+        if (domRanges && domRanges.length > 0) {
+          for (const range of domRanges) {
+            nextMatches.push({ turnId: turn.id, turnIdx: i, range });
+          }
+        } else {
+          const jsCount = turnTextCounts.get(turn.id) ?? 0;
+          for (let k = 0; k < jsCount; k++) {
+            nextMatches.push({ turnId: turn.id, turnIdx: i, range: null });
+          }
         }
       }
-    }
 
-    setMatches(nextMatches);
-    setActiveIdx((cur) => {
-      if (nextMatches.length === 0) return 0;
-      return Math.min(cur, nextMatches.length - 1);
-    });
-  }, [open, debouncedQuery, turns, turnTextCounts, stageScrollRef, scanTick]);
+      setMatches(nextMatches);
+      setActiveIdx((cur) => {
+        if (nextMatches.length === 0) return 0;
+        return Math.min(cur, nextMatches.length - 1);
+      });
+    };
+
+    if (!isAnyStreaming) {
+      runScan();
+      return;
+    }
+    const timer = window.setTimeout(runScan, 200);
+    return () => window.clearTimeout(timer);
+  }, [open, debouncedQuery, turns, turnTextCounts, stageScrollRef, scanTick, isAnyStreaming]);
 
   // Reset active match to 0 and scroll to it when the user changes the query or re-opens
   useEffect(() => {

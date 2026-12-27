@@ -112,6 +112,15 @@ export function useSmoothWheelScroll(
       }, delayMs);
     };
 
+    let fadeRafId = 0;
+    const scheduleSidebarFade = () => {
+      if (fadeRafId) return;
+      fadeRafId = requestAnimationFrame(() => {
+        fadeRafId = 0;
+        updateSidebarFade();
+      });
+    };
+
     const onScrollClass = () => {
       lastScrollAt = performance.now();
       if (!isScrollingClass) {
@@ -121,20 +130,13 @@ export function useSmoothWheelScroll(
       if (hideTimer === null) {
         scheduleHideScrollingClass(650);
       }
-      updateSidebarFade();
+      if (options?.isSidebarFade) {
+        scheduleSidebarFade();
+      }
     };
 
     el.addEventListener('scroll', onScrollClass, { passive: true });
     updateSidebarFade();
-
-    let fadeRafId = 0;
-    const scheduleSidebarFade = () => {
-      if (fadeRafId) return;
-      fadeRafId = requestAnimationFrame(() => {
-        fadeRafId = 0;
-        updateSidebarFade();
-      });
-    };
 
     let ro: ResizeObserver | null = null;
     if (options?.isSidebarFade) {
@@ -220,12 +222,6 @@ export function useSmoothWheelScroll(
 
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
-      if (e.deltaY !== 0 && hasScrollableDescendantForDelta(e.target, el, e.deltaY)) {
-        cancel();
-        return;
-      }
-      const maxScroll = el.scrollHeight - el.clientHeight;
-      if (maxScroll <= 0) return;
 
       const now = performance.now();
       const absY = Math.abs(e.deltaY);
@@ -242,6 +238,12 @@ export function useSmoothWheelScroll(
         cancel();
         return;
       }
+      if (e.deltaY !== 0 && hasScrollableDescendantForDelta(e.target, el, e.deltaY)) {
+        cancel();
+        return;
+      }
+      const maxScroll = el.scrollHeight - el.clientHeight;
+      if (maxScroll <= 0) return;
 
       e.preventDefault();
       e.stopPropagation();
