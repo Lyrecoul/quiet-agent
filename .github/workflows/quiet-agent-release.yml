@@ -79,7 +79,9 @@ jobs:
 
       - name: Package Quiet Agent
         env:
-          # Optional code signing / notarization secrets (unsigned builds succeed when omitted)
+          # Optional code signing / notarization secrets (unset secrets expand to empty strings
+          # and are stripped by apps/desktop/scripts/run-electron-builder.mjs so unsigned macOS
+          # builds do not crash in MacPackager)
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
