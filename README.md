@@ -4,6 +4,20 @@
 
 Quiet Agent 是一个基于 **Electron + Vite + React 19 + TypeScript** 构建的纯本地、零账号登录、自带 API Key（BYOK）的桌面端 AI Agent 工作台与 Harness。它将多协议大模型统一接入、本地工作区工具执行、跨平台 OS 级安全沙箱、MCP / Skills 扩展生态与克制的纸感编辑排版体验结合在一起。
 
+## 界面预览
+
+![Quiet Agent 主工作台与产物分屏](docs/screenshots/workspace-split.png)
+
+*主工作台（默认纸感主题）：侧边栏工作区、可折叠思考与沙箱工具时间轴、Markdown / KaTeX 排版与右侧代码产物分屏*
+
+![Quiet Agent 墨石深色主题与架构文档预览](docs/screenshots/workspace-dark.png)
+
+*墨石深色主题：右侧 Markdown 与 Mermaid 流程图实时预览*
+
+| 多厂商模型选择器与六档思考强度面板 | 多协议模型提供方与密钥管理页 |
+| :---: | :---: |
+| ![多厂商模型选择器与六档思考强度面板](docs/screenshots/model-selector.png) | ![多协议模型提供方与密钥管理页](docs/screenshots/settings-providers.png) |
+
 ## 核心功能
 
 ### 多协议模型统一接入与思考强度控制
