@@ -15,6 +15,10 @@ electronLanguages:
 npmRebuild: false
 afterPack: ./scripts/after-pack-linux.mjs
 
+toolsets:
+  # Use modern static FUSE3 AppImage runtime (supports zstd and removes libfuse2 dependency)
+  appimage: "1.0.3"
+
 # All runtime code (core + main + preload + renderer) is bundled by electron-vite into out/.
 # Excluding node_modules keeps the bundle lean and avoids pnpm workspace symlink issues.
 files:
@@ -99,3 +103,7 @@ linux:
       arch:
         - x64
         - arm64
+
+appImage:
+  # Keep fast random-access decompression for live-mounted SquashFS instead of xz 1 MiB blocks
+  compression: zstd
