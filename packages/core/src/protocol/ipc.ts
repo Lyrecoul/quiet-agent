@@ -6,6 +6,7 @@ import type {
   ContextUsageSnapshot,
   Conversation,
   ConversationTitleSource,
+  QuotedReplyRef,
   UserSettings,
   WorkspaceProject,
 } from './domain.js';
@@ -61,6 +62,8 @@ export interface StartRunInput {
   webSearchEnabled?: boolean;
   /** Optional explicitly activated skill slugs for this turn (in addition to `/<slug>` in prompt). */
   activeSkillSlugs?: string[];
+  /** Optional Telegram-style quoted reply reference attached to the user turn. */
+  quotedReply?: QuotedReplyRef;
 }
 
 export interface StartRunResult {
@@ -323,6 +326,8 @@ export interface QuietAgentBridge {
   listSessionAllowRules(conversationId: string): Promise<string[]>;
   clearSessionAllowRules(conversationId: string): Promise<void>;
   openExternalUrl(url: string): Promise<{ ok: boolean; error?: string }>;
+  writeClipboardText?(text: string): Promise<{ ok: boolean; error?: string }>;
+  performEditAction?(action: 'cut' | 'copy' | 'paste' | 'selectAll'): Promise<{ ok: boolean }>;
 
   // Managed Background Tasks
   listBackgroundTasks?(conversationId?: string): Promise<BackgroundTaskSnapshot[]>;

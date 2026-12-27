@@ -157,7 +157,7 @@ export function WindowFileDropOverlay() {
 
       if (files.length > 0) {
         void store.ingestAttachmentFiles(files).then((addedCount) => {
-          if (addedCount > 0) {
+          if (addedCount > 0 && !useAppStore.getState().activeEditingTurn) {
             focusComposerAfterDrop();
           }
         });

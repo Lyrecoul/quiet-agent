@@ -283,11 +283,14 @@ function shouldCullElement(
   return false;
 }
 
+const PILL_PAD_X = 2;
+const PILL_PAD_Y = 0.5;
+
 function applyPillGeometry(el: HTMLDivElement, rect: SelectionRect): void {
-  const left = Math.round(rect.left * 100) / 100;
-  const top = Math.round(rect.top * 100) / 100;
-  const right = Math.round(rect.right * 100) / 100;
-  const bottom = Math.round(rect.bottom * 100) / 100;
+  const left = Math.round((rect.left - PILL_PAD_X) * 100) / 100;
+  const top = Math.round((rect.top - PILL_PAD_Y) * 100) / 100;
+  const right = Math.round((rect.right + PILL_PAD_X) * 100) / 100;
+  const bottom = Math.round((rect.bottom + PILL_PAD_Y) * 100) / 100;
   el.style.left = `${left}px`;
   el.style.right = `${-right}px`;
   el.style.top = `${top}px`;

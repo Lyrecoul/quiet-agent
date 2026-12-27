@@ -23,6 +23,7 @@ import {
 import type { ThemeId } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
 import { formatModShortcut } from '../utils/platform';
+import { writeTextToClipboard } from '../utils/clipboard';
 import {
   downloadMarkdownFile,
   formatConversationAsMarkdown,
@@ -197,7 +198,7 @@ function CommandPaletteInner() {
                       projectName: projName,
                       turns,
                     });
-                    await navigator.clipboard.writeText(md);
+                    await writeTextToClipboard(md);
                     showToast('已复制会话 Markdown');
                   } catch {
                     showToast('复制 Markdown 失败');

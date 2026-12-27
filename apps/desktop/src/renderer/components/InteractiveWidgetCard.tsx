@@ -7,6 +7,7 @@ import { useTransientFlag } from '../hooks/useTransientFlag';
 import { CopyIconMorph } from './CopyIconMorph';
 import { HighlightedCode } from './HighlightedCode';
 import { buildSandboxedHtmlDocument } from '../utils/sandboxHtml';
+import { writeTextToClipboard } from '../utils/clipboard';
 
 const THEME_VAR_KEYS = [
   '--bg-canvas',
@@ -229,7 +230,7 @@ export const InteractiveWidgetCard = memo(function InteractiveWidgetCard({
 
   const handleCopyHtml = async () => {
     try {
-      await navigator.clipboard.writeText(spec.html);
+      await writeTextToClipboard(spec.html);
       triggerCopiedHtml();
     } catch {
       showToast('复制 HTML 失败');

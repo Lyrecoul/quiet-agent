@@ -23,6 +23,7 @@ import { useAppStore } from '../store/useAppStore';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { CopyIconMorph } from './CopyIconMorph';
 import { HighlightedCode } from './HighlightedCode';
+import { writeTextToClipboard } from '../utils/clipboard';
 import {
   closeUnclosedStreamingMath,
   DISPLAY_MATH_LANG,
@@ -434,10 +435,10 @@ const MermaidCard = memo(function MermaidCard({
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(source.trim());
+      await writeTextToClipboard(source.trim());
       triggerCopied();
     } catch {
-      // ignore
+      useAppStore.getState().showToast('复制失败，请检查剪贴板权限');
     }
   };
 
@@ -491,6 +492,7 @@ const MermaidCard = memo(function MermaidCard({
             title: 'Mermaid 图表.mmd',
             kind: 'markdown',
             updatedAt: new Date().toISOString(),
+            ephemeral: true,
             content: `\`\`\`mermaid\n${trimmed}\n\`\`\``,
           },
         },
@@ -510,15 +512,14 @@ const MermaidCard = memo(function MermaidCard({
           {!drafting && (
             <button
               type="button"
-              className="btn-ghost"
+              className={`btn-ghost${copied ? ' is-copied' : ''}`}
+              title={copied ? '已复制' : '复制 Mermaid 源码'}
               style={{
                 height: 22,
                 fontSize: 11.5,
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 4,
-                color: copied ? 'var(--status-success)' : undefined,
-                transition: 'color 200ms var(--ease-decel)',
               }}
               onClick={() => void handleCopy()}
             >
@@ -678,10 +679,10 @@ const MathBlock = memo(function MathBlock({ tex, drafting }: { tex: string; draf
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(formatMathForCopy(tex, 'block'));
+      await writeTextToClipboard(formatMathForCopy(tex, 'block'));
       triggerCopied();
     } catch {
-      // ignore
+      useAppStore.getState().showToast('复制失败，请检查剪贴板权限');
     }
   };
 
@@ -741,10 +742,10 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(code);
+      await writeTextToClipboard(code);
       triggerCopied();
     } catch {
-      // ignore
+      useAppStore.getState().showToast('复制失败，请检查剪贴板权限');
     }
   };
 
@@ -773,6 +774,7 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
           language: resolvedLang,
           content: code,
           updatedAt: new Date().toISOString(),
+          ephemeral: true,
         },
       },
     }));
@@ -818,15 +820,14 @@ function CodeCard({ language, code, streaming }: { language: string; code: strin
             )}
             <button
               type="button"
-              className="btn-ghost"
+              className={`btn-ghost${copied ? ' is-copied' : ''}`}
+              title={copied ? '已复制' : '复制代码'}
               style={{
                 height: 22,
                 fontSize: 11.5,
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 5,
-                color: copied ? 'var(--status-success)' : undefined,
-                transition: 'color 200ms var(--ease-decel)',
               }}
               onClick={() => void handleCopy()}
             >

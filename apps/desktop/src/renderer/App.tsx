@@ -13,9 +13,10 @@ import { WindowFileDropOverlay } from './components/WindowFileDropOverlay';
 import { WindowControls } from './components/WindowControls';
 import { PaperBackgroundLayer } from './components/PaperBackgroundLayer';
 import { QuietToast } from './components/QuietToast';
-import { installMathSelectionHandlers } from './utils/mathSelection';
+import { installMathSelectionHandlers, getSelectedTextForCopy } from './utils/mathSelection';
 import { installSmoothSelectionBackdrop } from './utils/smoothSelection';
 import { installPanguDomAutoSpacing } from './utils/panguDom';
+import { setCapturedContextTarget } from './utils/contextMenuTarget';
 
 const ArtifactPane = lazy(() =>
   import('./components/ArtifactPane').then((m) => ({ default: m.ArtifactPane }))
@@ -284,6 +285,171 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [closeAllOverlays, closeSettings, dismissExternalLink, setCommandPaletteOpen, toggleZenMode]);
+
+  // Global custom Glisse context menu (eliminates native OS/GTK context menus everywhere)
+  useEffect(() => {
+    const NON_TEXT_INPUT_TYPES = new Set([
+      'checkbox',
+      'radio',
+      'range',
+      'color',
+      'file',
+      'button',
+      'submit',
+      'reset',
+      'hidden',
+    ]);
+
+    const getCodeBlockText = (el: HTMLElement | null): string => {
+      const pre = el?.closest<HTMLElement>('.code-card')?.querySelector<HTMLElement>('pre');
+      if (!pre) return '';
+      const lineSpans = Array.from(pre.children);
+      if (lineSpans.length > 0 && lineSpans.every((c) => c.tagName === 'SPAN')) {
+        return lineSpans
+          .map((s) => (s.textContent === '\u00a0' ? '' : (s.textContent ?? '')))
+          .join('\n');
+      }
+      return pre.textContent ?? '';
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+
+      const state = useAppStore.getState();
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (!target) {
+        state.closeContextMenu();
+        return;
+      }
+
+      // Case 1: Editable input / textarea
+      const editableEl = target.closest<HTMLInputElement | HTMLTextAreaElement>('textarea, input');
+      if (
+        editableEl &&
+        !(
+          editableEl.tagName === 'INPUT' &&
+          NON_TEXT_INPUT_TYPES.has((editableEl as HTMLInputElement).type.toLowerCase())
+        )
+      ) {
+        const isDisabled = editableEl.disabled;
+        const isReadOnly = editableEl.readOnly;
+        let selStart = 0;
+        let selEnd = 0;
+        let selectedText = '';
+        try {
+          selStart = editableEl.selectionStart ?? 0;
+          selEnd = editableEl.selectionEnd ?? 0;
+          if (selEnd > selStart) {
+            selectedText = editableEl.value.slice(selStart, selEnd);
+          }
+        } catch {
+          const fallbackSel = window.getSelection()?.toString() ?? '';
+          selectedText = fallbackSel;
+        }
+        const hasSelection = selectedText.length > 0;
+        setCapturedContextTarget({
+          editableEl,
+          selStart,
+          selEnd,
+          selectAllContainer: null,
+        });
+        state.openAppContextMenu({
+          kind: 'editable',
+          x: e.clientX,
+          y: e.clientY,
+          selectedText,
+          canCut: hasSelection && !isDisabled && !isReadOnly,
+          canCopy: hasSelection,
+          canPaste: !isDisabled && !isReadOnly,
+          canSelectAll: editableEl.value.length > 0 && !isDisabled,
+        });
+        return;
+      }
+
+      const selectedText = getSelectedTextForCopy();
+      const linkEl = target.closest<HTMLAnchorElement>('a[href]');
+      const rawHref = linkEl?.getAttribute('href')?.trim() ?? '';
+      const linkHref = rawHref && !rawHref.startsWith('#') ? rawHref : '';
+      const linkLabel = linkEl?.textContent?.trim() ?? '';
+      const codePre = target.closest<HTMLElement>('.code-card')?.querySelector<HTMLElement>('pre') ?? null;
+      const codeText = codePre ? getCodeBlockText(target) : '';
+
+      // Case 2: Inside a conversation turn (assistant reply or user message)
+      const turnEl = target.closest<HTMLElement>('.turn[data-turn-id]');
+      if (turnEl) {
+        const turnId = turnEl.getAttribute('data-turn-id');
+        const isUserRow = Boolean(target.closest('.user-row'));
+        const selectAllContainer =
+          codePre ??
+          target.closest<HTMLElement>('.agent-prose, .user-bubble, .trace-timeline') ??
+          turnEl;
+        setCapturedContextTarget({
+          editableEl: null,
+          selStart: 0,
+          selEnd: 0,
+          selectAllContainer,
+        });
+        state.openAppContextMenu({
+          kind: isUserRow ? 'user_message' : 'assistant',
+          x: e.clientX,
+          y: e.clientY,
+          turnId,
+          selectedText,
+          codeText,
+          linkHref,
+          linkLabel,
+        });
+        return;
+      }
+
+      // Case 3: Elsewhere with selected text, link, code block, or readable artifact document
+      const readableContainer =
+        codePre ?? target.closest<HTMLElement>('.artifact-doc, .mermaid-source, .ext-link-url-box');
+      if (selectedText.trim().length > 0 || linkHref || codeText || readableContainer) {
+        setCapturedContextTarget({
+          editableEl: null,
+          selStart: 0,
+          selEnd: 0,
+          selectAllContainer: readableContainer,
+        });
+        state.openAppContextMenu({
+          kind: 'selection',
+          x: e.clientX,
+          y: e.clientY,
+          selectedText,
+          codeText,
+          linkHref,
+          linkLabel,
+        });
+        return;
+      }
+
+      // Case 4: Empty chrome — close any open context menu, show nothing
+      state.closeContextMenu();
+    };
+
+    const onBlur = () => {
+      useAppStore.getState().closeContextMenu();
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      const state = useAppStore.getState();
+      if (!state.contextMenu.open) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (target?.closest('.context-menu')) return;
+      state.closeContextMenu();
+    };
+
+    window.addEventListener('contextmenu', onContextMenu);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('wheel', onWheel, { passive: true });
+    return () => {
+      window.removeEventListener('contextmenu', onContextMenu);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('wheel', onWheel);
+    };
+  }, []);
 
   const canvasBg = canvasBackground ?? DEFAULT_CANVAS_BACKGROUND_SETTINGS;
   const hasPaperBg = Boolean(canvasBg.enabled && canvasBackgroundObjectUrl);

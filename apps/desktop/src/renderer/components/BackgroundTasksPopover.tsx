@@ -5,6 +5,7 @@ import { useAppStore } from '../store/useAppStore';
 import { formatCompactDuration } from '../data/seedData';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { CopyIconMorph } from './CopyIconMorph';
+import { writeTextToClipboard } from '../utils/clipboard';
 
 const STATUS_LABELS: Record<string, string> = {
   running: '运行中',
@@ -42,11 +43,11 @@ export function BackgroundTasksPopover() {
 
   const handleCopyTaskOutput = async (taskId: string, text: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeTextToClipboard(text);
       setCopiedTaskId(taskId);
       triggerCopiedFlag();
     } catch {
-      // ignore clipboard errors
+      useAppStore.getState().showToast('复制失败，请检查剪贴板权限');
     }
   };
 

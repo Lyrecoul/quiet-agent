@@ -41,6 +41,9 @@ export function estimateItemTokens(item: ConversationItem): number {
   switch (item.type) {
     case 'user_message': {
       let total = estimateTextTokens(item.text) + 6;
+      if (item.quotedReply?.excerpt) {
+        total += estimateTextTokens(item.quotedReply.excerpt) + 12;
+      }
       if (item.attachments && item.attachments.length > 0) {
         for (const att of item.attachments) {
           if (att.textContent) {
@@ -307,7 +310,10 @@ export function formatItemsForCompactionPrompt(
                 )
                 .join('; ')}]`
             : '';
-        lines.push(`### 用户\n${clipText(item.text, 3000)}${attNotes}`);
+        const quoteNote = item.quotedReply?.excerpt
+          ? `[引用回复: ${clipText(item.quotedReply.excerpt, 400)}]\n`
+          : '';
+        lines.push(`### 用户\n${quoteNote}${clipText(item.text, 3000)}${attNotes}`);
         break;
       }
       case 'assistant_message':

@@ -6,6 +6,7 @@ import { useAppStore } from '../store/useAppStore';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { CopyIconMorph } from './CopyIconMorph';
 import { GlisseSegmented } from './GlisseSegmented';
+import { writeTextToClipboard } from '../utils/clipboard';
 
 const CHART_EASE = [0.16, 1, 0.3, 1] as const;
 
@@ -241,7 +242,7 @@ export const InteractiveChartCard = memo(function InteractiveChartCard({
 
   const handleCopyCsv = async () => {
     try {
-      await navigator.clipboard.writeText(buildCsv(spec));
+      await writeTextToClipboard(buildCsv(spec));
       triggerCopiedCsv();
     } catch {
       showToast('复制 CSV 失败');

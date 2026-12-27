@@ -122,6 +122,36 @@ function selectionIntersectsMath(sel: Selection): boolean {
   });
 }
 
+export function getSelectedTextForCopy(sel?: Selection | null): string {
+  const activeSel = sel ?? (typeof window !== 'undefined' ? window.getSelection() : null);
+  if (!activeSel || activeSel.isCollapsed || activeSel.rangeCount === 0) {
+    return '';
+  }
+
+  const range = activeSel.getRangeAt(0);
+  const startMath = closestMathEl(range.startContainer);
+  const endMath = closestMathEl(range.endContainer);
+
+  if (startMath && startMath === endMath) {
+    const tex = startMath.getAttribute('data-math-tex') ?? '';
+    const display = startMath.getAttribute('data-math-display') === 'block' ? 'block' : 'inline';
+    return formatMathForCopy(tex, display);
+  }
+
+  if (selectionIntersectsMath(activeSel)) {
+    const expanded = range.cloneRange();
+    if (startMath) expanded.setStartBefore(startMath);
+    if (endMath) expanded.setEndAfter(endMath);
+
+    const container = document.createElement('div');
+    container.appendChild(expanded.cloneContents());
+    const serialized = serializeFragmentToMarkdownText(container);
+    if (serialized) return serialized;
+  }
+
+  return activeSel.toString();
+}
+
 export function installMathSelectionHandlers(): () => void {
   let highlightedEls: HTMLElement[] = [];
   let selectionRafId = 0;

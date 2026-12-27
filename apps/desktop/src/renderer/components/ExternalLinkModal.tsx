@@ -11,6 +11,7 @@ import { useAppStore } from '../store/useAppStore';
 import { CopyIconMorph } from './CopyIconMorph';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { writeTextToClipboard } from '../utils/clipboard';
 
 export interface AnalyzedExternalLink {
   rawUrl: string;
@@ -159,10 +160,10 @@ export function ExternalLinkModal() {
   const handleCopy = async () => {
     if (!activeData) return;
     try {
-      await navigator.clipboard.writeText(activeData.url);
+      await writeTextToClipboard(activeData.url);
       triggerCopied();
     } catch {
-      // ignore
+      useAppStore.getState().showToast('复制失败，请检查剪贴板权限');
     }
   };
 

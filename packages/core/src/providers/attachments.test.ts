@@ -169,4 +169,40 @@ describe('multimodal attachment serialization', () => {
     const compatNoVision = buildChatCompatMessages('sys', history, false);
     expect(compatNoVision[compatNoVision.length - 1]?.role).toBe('tool');
   });
+
+  it('prepends quotedReply context block with and without attachments', () => {
+    const partialQuoteItem: UserMessageItem = {
+      ...USER_ITEM,
+      text: '这段为什么这样推导？',
+      attachments: [],
+      attachmentIds: [],
+      quotedReply: {
+        turnId: 't_prev',
+        role: 'assistant',
+        excerpt: '使用分部积分可得结果',
+        isPartialSelection: true,
+      },
+    };
+    const partialText = buildUserMessageTextWithAttachments(partialQuoteItem, true);
+    expect(partialText).toBe(
+      '<quoted_reply source="assistant_reply" scope="selection">\n使用分部积分可得结果\n</quoted_reply>\n\n这段为什么这样推导？'
+    );
+
+    const fullQuoteWithAtt: UserMessageItem = {
+      ...USER_ITEM,
+      text: '结合代码继续优化',
+      attachments: [TEXT_ATT],
+      attachmentIds: ['att_1'],
+      quotedReply: {
+        turnId: 't_prev_2',
+        role: 'assistant',
+        excerpt: '建议先抽取公共函数再缓存结果。',
+        isPartialSelection: false,
+      },
+    };
+    const combinedText = buildUserMessageTextWithAttachments(fullQuoteWithAtt, true);
+    expect(combinedText.startsWith('<quoted_reply source="assistant_reply" scope="full_reply">\n建议先抽取公共函数再缓存结果。\n</quoted_reply>')).toBe(true);
+    expect(combinedText).toContain('结合代码继续优化');
+    expect(combinedText).toContain('export const answer = 42;');
+  });
 });

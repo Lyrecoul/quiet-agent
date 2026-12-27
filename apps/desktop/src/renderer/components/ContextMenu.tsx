@@ -2,23 +2,43 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  ClipboardPaste,
+  Code2,
   Copy,
   Download,
+  ExternalLink,
   FolderInput,
   FolderOpen,
+  Link2,
   Pencil,
   Pin,
   Plus,
+  Reply,
+  Scissors,
   Sparkles,
   StopCircle,
+  TextSelect,
   Trash2,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import {
+  buildQuoteExcerpt,
+  formatTurnProseForCopy,
+  type ChatTurn,
+} from '../data/seedData';
 import {
   downloadMarkdownFile,
   formatConversationAsMarkdown,
   loadConversationTurnsForExport,
 } from '../utils/exportMarkdown';
+import { writeTextToClipboard } from '../utils/clipboard';
+import { formatModShortcut } from '../utils/platform';
+import { parseLocalFileHref } from '../utils/localLinks';
+import {
+  getCapturedContextTarget,
+  restoreEditableFocusAndSelection,
+  selectContentsOf,
+} from '../utils/contextMenuTarget';
 
 export function ContextMenu() {
   const ctx = useAppStore((s) => s.contextMenu);
@@ -39,11 +59,26 @@ export function ContextMenu() {
   const deleteProject = useAppStore((s) => s.deleteProject);
   const stopGeneration = useAppStore((s) => s.stopGeneration);
   const setSidebarRenameTarget = useAppStore((s) => s.setSidebarRenameTarget);
+  const setQuotedReply = useAppStore((s) => s.setQuotedReply);
+  const requestEditTurn = useAppStore((s) => s.requestEditTurn);
+  const activeConvId = useAppStore((s) => s.activeConvId);
+  const turnsByConv = useAppStore((s) => s.turnsByConv);
+  const runningId = useAppStore((s) => s.runningId);
+  const openLocalFilePreview = useAppStore((s) => s.openLocalFilePreview);
+  const requestOpenExternalLink = useAppStore((s) => s.requestOpenExternalLink);
   const showToast = useAppStore((s) => s.showToast);
 
-  const targetConv = ctx.convId ? conversations.find((c) => c.id === ctx.convId) ?? null : null;
+  const isSidebarMenu = ctx.kind === 'sidebar';
+  const targetConv =
+    isSidebarMenu && ctx.convId ? conversations.find((c) => c.id === ctx.convId) ?? null : null;
   const targetProject =
-    !ctx.convId && ctx.projectId ? projects.find((p) => p.id === ctx.projectId) ?? null : null;
+    isSidebarMenu && !ctx.convId && ctx.projectId
+      ? projects.find((p) => p.id === ctx.projectId) ?? null
+      : null;
+  const targetTurn: ChatTurn | null =
+    (ctx.kind === 'assistant' || ctx.kind === 'user_message') && ctx.turnId && activeConvId
+      ? (turnsByConv[activeConvId] ?? []).find((t) => t.id === ctx.turnId) ?? null
+      : null;
   const isConvRunning = Boolean(targetConv && runningConvId === targetConv.id);
   const isConvGeneratingTitle = Boolean(targetConv && generatingTitleConvIds[targetConv.id]);
   const otherProjects = targetConv ? projects.filter((p) => p.id !== targetConv.projectId) : [];
@@ -54,7 +89,7 @@ export function ContextMenu() {
 
   useEffect(() => {
     setConfirmAction(null);
-  }, [ctx.open, ctx.convId, ctx.projectId]);
+  }, [ctx.open, ctx.kind, ctx.convId, ctx.projectId, ctx.turnId]);
 
   useLayoutEffect(() => {
     if (!ctx.open || !menuRef.current) return;
@@ -62,9 +97,35 @@ export function ContextMenu() {
     const left = Math.max(8, Math.min(ctx.x, window.innerWidth - rect.width - 8));
     const top = Math.max(8, Math.min(ctx.y, window.innerHeight - rect.height - 8));
     setPos({ left, top });
-    const firstItem = menuRef.current.querySelector<HTMLButtonElement>('button:not([disabled])');
-    firstItem?.focus();
-  }, [ctx.open, ctx.x, ctx.y, ctx.convId, ctx.projectId, confirmAction]);
+    // Keep active text selections highlighted inside prose/inputs while menu is open
+    if (ctx.kind === 'sidebar') {
+      const firstItem = menuRef.current.querySelector<HTMLButtonElement>('button:not([disabled])');
+      firstItem?.focus();
+    }
+  }, [ctx.open, ctx.kind, ctx.x, ctx.y, ctx.convId, ctx.projectId, ctx.turnId, confirmAction]);
+
+  const handleCopySafe = async (text: string, errorLabel = '复制失败，请检查剪贴板权限') => {
+    try {
+      await writeTextToClipboard(text);
+    } catch {
+      showToast(errorLabel);
+    }
+  };
+
+  const handleOpenLink = (href: string, label?: string) => {
+    if (parseLocalFileHref(href)) {
+      void openLocalFilePreview(href, label);
+    } else {
+      requestOpenExternalLink(href, label);
+    }
+  };
+
+  const hasSelection = Boolean(ctx.selectedText && ctx.selectedText.trim().length > 0);
+  const assistantProse = targetTurn ? formatTurnProseForCopy(targetTurn) : '';
+  const canQuoteFullAssistant = Boolean(
+    targetTurn && targetTurn.status !== 'streaming' && assistantProse.trim().length > 0
+  );
+  const hasSelectAllContainer = Boolean(getCapturedContextTarget()?.selectAllContainer);
 
   return (
     <div
@@ -72,9 +133,11 @@ export function ContextMenu() {
       role="menu"
       aria-hidden={!ctx.open}
       inert={!ctx.open || undefined}
-      className={`context-menu glass-surface${ctx.open ? ' open' : ''}`}
+      className={`context-menu glass-surface${ctx.kind !== 'sidebar' ? ' compact' : ''}${ctx.open ? ' open' : ''}`}
       style={{ left: pos.left, top: pos.top }}
+      onMouseDown={(e) => e.preventDefault()}
       onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.preventDefault()}
       onKeyDown={(e) => {
         if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
         const items = Array.from(
@@ -288,7 +351,7 @@ export function ContextMenu() {
                     projectName: projName,
                     turns,
                   });
-                  await navigator.clipboard.writeText(md);
+                  await writeTextToClipboard(md);
                   showToast('已复制会话 Markdown');
                 } catch {
                   showToast('复制 Markdown 失败');
@@ -387,6 +450,431 @@ export function ContextMenu() {
               {confirmAction === 'delete-conv' ? '再次点击永久删除' : '删除会话'}
             </span>
           </button>
+        </>
+      )}
+
+      {/* Editable Input / Textarea Menu */}
+      {ctx.kind === 'editable' && (
+        <>
+          <button
+            type="button"
+            className={`ctx-item${!ctx.canCut ? ' disabled' : ''}`}
+            disabled={!ctx.canCut}
+            onClick={() => {
+              const el = restoreEditableFocusAndSelection();
+              closeContextMenu();
+              if (!el) return;
+              if (window.quietAgent?.performEditAction) {
+                void window.quietAgent.performEditAction('cut');
+              } else {
+                try {
+                  document.execCommand('cut');
+                } catch {
+                  // ignore
+                }
+              }
+            }}
+          >
+            <span className="ctx-item-left">
+              <Scissors size={14} strokeWidth={1.5} />
+              剪切
+            </span>
+            <span className="ctx-kbd">{formatModShortcut('X')}</span>
+          </button>
+          <button
+            type="button"
+            className={`ctx-item${!ctx.canCopy ? ' disabled' : ''}`}
+            disabled={!ctx.canCopy}
+            onClick={() => {
+              const text = ctx.selectedText ?? '';
+              closeContextMenu();
+              if (text) void handleCopySafe(text);
+            }}
+          >
+            <span className="ctx-item-left">
+              <Copy size={14} strokeWidth={1.5} />
+              复制
+            </span>
+            <span className="ctx-kbd">{formatModShortcut('C')}</span>
+          </button>
+          <button
+            type="button"
+            className={`ctx-item${!ctx.canPaste ? ' disabled' : ''}`}
+            disabled={!ctx.canPaste}
+            onClick={() => {
+              const el = restoreEditableFocusAndSelection();
+              closeContextMenu();
+              if (!el) return;
+              if (window.quietAgent?.performEditAction) {
+                void window.quietAgent.performEditAction('paste');
+              } else if (navigator.clipboard?.readText) {
+                void navigator.clipboard
+                  .readText()
+                  .then((clip) => {
+                    if (clip) document.execCommand('insertText', false, clip);
+                  })
+                  .catch(() => {
+                    showToast('粘贴失败，请检查剪贴板权限');
+                  });
+              }
+            }}
+          >
+            <span className="ctx-item-left">
+              <ClipboardPaste size={14} strokeWidth={1.5} />
+              粘贴
+            </span>
+            <span className="ctx-kbd">{formatModShortcut('V')}</span>
+          </button>
+          <div className="ctx-sep" />
+          <button
+            type="button"
+            className={`ctx-item${!ctx.canSelectAll ? ' disabled' : ''}`}
+            disabled={!ctx.canSelectAll}
+            onClick={() => {
+              const el = getCapturedContextTarget()?.editableEl ?? null;
+              closeContextMenu();
+              if (el && el.isConnected) {
+                el.focus({ preventScroll: true });
+                el.select();
+              }
+            }}
+          >
+            <span className="ctx-item-left">
+              <TextSelect size={14} strokeWidth={1.5} />
+              全选
+            </span>
+            <span className="ctx-kbd">{formatModShortcut('A')}</span>
+          </button>
+        </>
+      )}
+
+      {/* Assistant Reply Menu (Telegram-style Quote Reply + Copy + Links + Select All) */}
+      {ctx.kind === 'assistant' && (
+        <>
+          {hasSelection ? (
+            <>
+              <button
+                type="button"
+                className="ctx-item is-accent"
+                disabled={!ctx.turnId}
+                onClick={() => {
+                  const raw = ctx.selectedText ?? '';
+                  const turnId = ctx.turnId;
+                  closeContextMenu();
+                  if (!turnId || !raw.trim()) return;
+                  setQuotedReply({
+                    turnId,
+                    role: 'assistant',
+                    excerpt: buildQuoteExcerpt(raw, 1200),
+                    isPartialSelection: true,
+                  });
+                  window.getSelection()?.removeAllRanges();
+                }}
+              >
+                <span className="ctx-item-left">
+                  <Reply size={14} strokeWidth={1.6} />
+                  引用回复选中内容
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  const text = ctx.selectedText ?? '';
+                  closeContextMenu();
+                  if (text) void handleCopySafe(text);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <Copy size={14} strokeWidth={1.5} />
+                  复制
+                </span>
+                <span className="ctx-kbd">{formatModShortcut('C')}</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={`ctx-item is-accent${!canQuoteFullAssistant ? ' disabled' : ''}`}
+                disabled={!canQuoteFullAssistant}
+                onClick={() => {
+                  const turnId = targetTurn?.id;
+                  const excerpt = buildQuoteExcerpt(assistantProse, 600);
+                  closeContextMenu();
+                  if (!turnId || !excerpt) return;
+                  setQuotedReply({
+                    turnId,
+                    role: 'assistant',
+                    excerpt,
+                    isPartialSelection: false,
+                  });
+                }}
+              >
+                <span className="ctx-item-left">
+                  <Reply size={14} strokeWidth={1.6} />
+                  引用回复此条回答
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`ctx-item${!assistantProse.trim() ? ' disabled' : ''}`}
+                disabled={!assistantProse.trim()}
+                onClick={() => {
+                  const text = assistantProse;
+                  closeContextMenu();
+                  if (text) void handleCopySafe(text);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <Copy size={14} strokeWidth={1.5} />
+                  复制此条回答
+                </span>
+              </button>
+              {ctx.codeText && (
+                <button
+                  type="button"
+                  className="ctx-item"
+                  onClick={() => {
+                    const code = ctx.codeText ?? '';
+                    closeContextMenu();
+                    if (code) void handleCopySafe(code);
+                  }}
+                >
+                  <span className="ctx-item-left">
+                    <Code2 size={14} strokeWidth={1.5} />
+                    复制代码块
+                  </span>
+                </button>
+              )}
+            </>
+          )}
+
+          {ctx.linkHref && (
+            <>
+              <div className="ctx-sep" />
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  const href = ctx.linkHref ?? '';
+                  const label = ctx.linkLabel;
+                  closeContextMenu();
+                  if (href) handleOpenLink(href, label);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <ExternalLink size={14} strokeWidth={1.5} />
+                  打开链接
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  const href = ctx.linkHref ?? '';
+                  closeContextMenu();
+                  if (href) void handleCopySafe(href);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <Link2 size={14} strokeWidth={1.5} />
+                  复制链接
+                </span>
+              </button>
+            </>
+          )}
+
+          {hasSelectAllContainer && (
+            <>
+              <div className="ctx-sep" />
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  const container = getCapturedContextTarget()?.selectAllContainer ?? null;
+                  closeContextMenu();
+                  selectContentsOf(container);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <TextSelect size={14} strokeWidth={1.5} />
+                  全选
+                </span>
+                <span className="ctx-kbd">{formatModShortcut('A')}</span>
+              </button>
+            </>
+          )}
+        </>
+      )}
+
+      {/* User Message Menu */}
+      {ctx.kind === 'user_message' && (
+        <>
+          {hasSelection ? (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                const text = ctx.selectedText ?? '';
+                closeContextMenu();
+                if (text) void handleCopySafe(text);
+              }}
+            >
+              <span className="ctx-item-left">
+                <Copy size={14} strokeWidth={1.5} />
+                复制
+              </span>
+              <span className="ctx-kbd">{formatModShortcut('C')}</span>
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={`ctx-item${!targetTurn?.userText ? ' disabled' : ''}`}
+                disabled={!targetTurn?.userText}
+                onClick={() => {
+                  const text = targetTurn?.userText ?? '';
+                  closeContextMenu();
+                  if (text) void handleCopySafe(text);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <Copy size={14} strokeWidth={1.5} />
+                  复制消息
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`ctx-item${Boolean(runningId) || !targetTurn ? ' disabled' : ''}`}
+                disabled={Boolean(runningId) || !targetTurn}
+                onClick={() => {
+                  const turnId = targetTurn?.id ?? null;
+                  closeContextMenu();
+                  if (turnId) requestEditTurn(turnId);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <Pencil size={14} strokeWidth={1.5} />
+                  编辑并重新发送
+                </span>
+              </button>
+            </>
+          )}
+
+          {hasSelectAllContainer && (
+            <>
+              <div className="ctx-sep" />
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  const container = getCapturedContextTarget()?.selectAllContainer ?? null;
+                  closeContextMenu();
+                  selectContentsOf(container);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <TextSelect size={14} strokeWidth={1.5} />
+                  全选
+                </span>
+                <span className="ctx-kbd">{formatModShortcut('A')}</span>
+              </button>
+            </>
+          )}
+        </>
+      )}
+
+      {/* General Text Selection / Link / Code / Artifact Menu */}
+      {ctx.kind === 'selection' && (
+        <>
+          {hasSelection && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                const text = ctx.selectedText ?? '';
+                closeContextMenu();
+                if (text) void handleCopySafe(text);
+              }}
+            >
+              <span className="ctx-item-left">
+                <Copy size={14} strokeWidth={1.5} />
+                复制
+              </span>
+              <span className="ctx-kbd">{formatModShortcut('C')}</span>
+            </button>
+          )}
+          {!hasSelection && ctx.codeText && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                const code = ctx.codeText ?? '';
+                closeContextMenu();
+                if (code) void handleCopySafe(code);
+              }}
+            >
+              <span className="ctx-item-left">
+                <Code2 size={14} strokeWidth={1.5} />
+                复制代码块
+              </span>
+            </button>
+          )}
+          {ctx.linkHref && (
+            <>
+              {(hasSelection || ctx.codeText) && <div className="ctx-sep" />}
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  const href = ctx.linkHref ?? '';
+                  const label = ctx.linkLabel;
+                  closeContextMenu();
+                  if (href) handleOpenLink(href, label);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <ExternalLink size={14} strokeWidth={1.5} />
+                  打开链接
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  const href = ctx.linkHref ?? '';
+                  closeContextMenu();
+                  if (href) void handleCopySafe(href);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <Link2 size={14} strokeWidth={1.5} />
+                  复制链接
+                </span>
+              </button>
+            </>
+          )}
+          {hasSelectAllContainer && (
+            <>
+              {(hasSelection || ctx.codeText || ctx.linkHref) && <div className="ctx-sep" />}
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  const container = getCapturedContextTarget()?.selectAllContainer ?? null;
+                  closeContextMenu();
+                  selectContentsOf(container);
+                }}
+              >
+                <span className="ctx-item-left">
+                  <TextSelect size={14} strokeWidth={1.5} />
+                  全选
+                </span>
+                <span className="ctx-kbd">{formatModShortcut('A')}</span>
+              </button>
+            </>
+          )}
         </>
       )}
     </div>

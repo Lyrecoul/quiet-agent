@@ -52,6 +52,7 @@ import {
   type ProviderConfig,
   type ProviderId,
   type QueueBehavior,
+  type QuotedReplyRef,
   type ReadingMeasureId,
   type RunEvent,
   type SandboxCapabilities,
@@ -111,6 +112,7 @@ import {
 import { analyzeExternalLink } from '../components/ExternalLinkModal';
 import { DocumentAttachmentError, readFileAsAttachment } from '../utils/attachments';
 import { parseLocalFileHref } from '../utils/localLinks';
+import { clearCapturedContextTarget } from '../utils/contextMenuTarget';
 
 export type ActivePopover =
   | null
@@ -127,13 +129,25 @@ export type SettingsTab = 'appearance' | 'general' | 'providers' | 'search' | 'p
 
 export type SidebarFilter = 'all' | 'pinned' | 'working' | 'archived';
 
+export type ContextMenuKind = 'sidebar' | 'editable' | 'assistant' | 'user_message' | 'selection';
+
 export interface ContextMenuState {
   open: boolean;
+  kind: ContextMenuKind;
   x: number;
   y: number;
   convId: string | null;
   projectId: string | null;
   label: string;
+  selectedText?: string;
+  turnId?: string | null;
+  codeText?: string;
+  linkHref?: string;
+  linkLabel?: string;
+  canCut?: boolean;
+  canCopy?: boolean;
+  canPaste?: boolean;
+  canSelectAll?: boolean;
 }
 
 export interface SidebarRenameTarget {
@@ -255,12 +269,14 @@ export interface QueuedMessage {
   id: string;
   text: string;
   attachments: AttachmentItem[];
+  quotedReply?: QuotedReplyRef | null;
   createdAt: number;
 }
 
 export interface ConversationDraftSnapshot {
   text: string;
   attachments: AttachmentItem[];
+  quotedReply?: QuotedReplyRef | null;
 }
 
 function getDraftKey(convId: string | null, projectId: string): string {
@@ -268,7 +284,7 @@ function getDraftKey(convId: string | null, projectId: string): string {
 }
 
 function swapDraftState(
-  s: Pick<AppState, 'activeConvId' | 'activeProjectId' | 'draft' | 'attachments' | 'draftsByConv' | 'contextUsage'>,
+  s: Pick<AppState, 'activeConvId' | 'activeProjectId' | 'draft' | 'attachments' | 'quotedReply' | 'draftsByConv' | 'contextUsage'>,
   nextConvId: string | null,
   nextProjectId: string,
   dropKeys?: string[]
@@ -276,14 +292,19 @@ function swapDraftState(
   draftsByConv: Record<string, ConversationDraftSnapshot>;
   draft: string;
   attachments: AttachmentItem[];
+  quotedReply: QuotedReplyRef | null;
   contextUsage: ContextUsageSnapshot;
 } {
   const prevKey = getDraftKey(s.activeConvId, s.activeProjectId);
   const nextKey = getDraftKey(nextConvId, nextProjectId);
   const nextDrafts: Record<string, ConversationDraftSnapshot> = { ...s.draftsByConv };
 
-  if (s.draft.length > 0 || s.attachments.length > 0) {
-    nextDrafts[prevKey] = { text: s.draft, attachments: s.attachments };
+  if (s.draft.length > 0 || s.attachments.length > 0 || s.quotedReply !== null) {
+    nextDrafts[prevKey] = {
+      text: s.draft,
+      attachments: s.attachments,
+      quotedReply: s.quotedReply,
+    };
   } else {
     delete nextDrafts[prevKey];
   }
@@ -301,20 +322,83 @@ function swapDraftState(
       draftsByConv: nextDrafts,
       draft: s.draft,
       attachments: s.attachments,
+      quotedReply: s.quotedReply,
       contextUsage: s.contextUsage,
     };
   }
 
-  const restored = nextDrafts[nextKey] ?? { text: '', attachments: [] };
+  const restored = nextDrafts[nextKey] ?? { text: '', attachments: [], quotedReply: null };
   const attachmentsTokens = restored.attachments.reduce((sum, a) => sum + a.estimatedTokens, 0);
   return {
     draftsByConv: nextDrafts,
     draft: restored.text,
     attachments: restored.attachments,
+    quotedReply: restored.quotedReply ?? null,
     contextUsage: {
       ...s.contextUsage,
       attachmentsTokens,
     },
+  };
+}
+
+function isEphemeralArtifact(artifactId: string, doc: ArtifactDoc | undefined): boolean {
+  if (!doc) return false;
+  return Boolean(
+    doc.ephemeral ||
+      doc.conversationId === 'scratch' ||
+      /^(?:code|mmd|local)_/.test(artifactId)
+  );
+}
+
+function scopeOpenArtifactsForConversation(
+  state: Pick<
+    AppState,
+    'artifacts' | 'openArtifactIds' | 'activeArtifactId' | 'artifactPaneOpen' | 'artifactViewModeById'
+  >,
+  targetConvId: string | null
+): Pick<
+  AppState,
+  'artifacts' | 'openArtifactIds' | 'activeArtifactId' | 'artifactPaneOpen' | 'artifactViewModeById'
+> {
+  const nextOpenIds = targetConvId
+    ? state.openArtifactIds.filter((id) => state.artifacts[id]?.conversationId === targetConvId)
+    : [];
+  const keptOpenSet = new Set(nextOpenIds);
+  let artifactsChanged = false;
+  let viewModesChanged = false;
+  let nextArtifacts = state.artifacts;
+  let nextViewModes = state.artifactViewModeById;
+
+  for (const id of state.openArtifactIds) {
+    if (keptOpenSet.has(id)) continue;
+    const doc = state.artifacts[id];
+    if (isEphemeralArtifact(id, doc)) {
+      if (!artifactsChanged) {
+        nextArtifacts = { ...state.artifacts };
+        artifactsChanged = true;
+      }
+      delete nextArtifacts[id];
+      if (id in nextViewModes) {
+        if (!viewModesChanged) {
+          nextViewModes = { ...state.artifactViewModeById };
+          viewModesChanged = true;
+        }
+        delete nextViewModes[id];
+      }
+    }
+  }
+
+  const nextActiveId =
+    state.activeArtifactId && keptOpenSet.has(state.activeArtifactId)
+      ? state.activeArtifactId
+      : (nextOpenIds[0] ?? null);
+
+  return {
+    artifacts: nextArtifacts,
+    artifactViewModeById: nextViewModes,
+    openArtifactIds: nextOpenIds,
+    activeArtifactId: nextActiveId,
+    artifactPaneOpen: nextOpenIds.length > 0 ? state.artifactPaneOpen : false,
   };
 }
 
@@ -404,8 +488,8 @@ function pruneRendererConversationCache(
   const nextArtifacts: Record<string, ArtifactDoc> = {};
   for (const [artId, art] of Object.entries(state.artifacts)) {
     const isEvictedConv = Boolean(art.conversationId && evictedConvIds.has(art.conversationId));
-    const isClosedScratch = art.conversationId === 'scratch' && !openArtSet.has(artId);
-    if ((isEvictedConv || isClosedScratch) && !openArtSet.has(artId)) {
+    const isClosedEphemeral = isEphemeralArtifact(artId, art) && !openArtSet.has(artId);
+    if ((isEvictedConv || isClosedEphemeral) && !openArtSet.has(artId)) {
       artifactsChanged = true;
       removedArtIds.add(artId);
       continue;
@@ -663,6 +747,13 @@ interface AppState {
 
   // Composer & Running state
   draft: string;
+  quotedReply: QuotedReplyRef | null;
+  composerFocusNonce: number;
+  pendingEditTurnId: string | null;
+  activeEditingTurn: { convId: string; turnId: string } | null;
+  editingAttachments: AttachmentItem[];
+  editingQuotedReply: QuotedReplyRef | null;
+  editingFocusNonce: number;
   draftsByConv: Record<string, ConversationDraftSnapshot>;
   queuedMessagesByConv: Record<string, QueuedMessage[]>;
   runningId: string | null;
@@ -817,6 +908,11 @@ interface AppState {
   addAttachment: (att: AttachmentItem) => void;
   ingestAttachmentFiles: (files: FileList | File[] | null) => Promise<number>;
   removeAttachment: (id: string) => void;
+  beginEditingTurn: (convId: string, turn: ChatTurn) => void;
+  cancelEditingTurn: () => void;
+  setEditingQuotedReply: (quote: QuotedReplyRef | null) => void;
+  removeEditAttachment: (id: string) => void;
+  ingestEditAttachmentFiles: (files: FileList | File[] | null) => Promise<number>;
   refreshContextUsage: (convId?: string | null, modelId?: string) => Promise<void>;
   compactContext: () => Promise<{ status: 'ok' | 'limit' | 'error'; message?: string }>;
 
@@ -853,15 +949,19 @@ interface AppState {
   setConversationFindOpen: (open: boolean) => void;
   openConversationFind: () => void;
   openContextMenu: (x: number, y: number, convId: string | null, label: string, projectId?: string | null) => void;
+  openAppContextMenu: (payload: Omit<ContextMenuState, 'open' | 'convId' | 'projectId' | 'label'>) => void;
   closeContextMenu: () => void;
   closeAllOverlays: () => void;
   showToast: (msg: string) => void;
   dismissToast: () => void;
 
+  setQuotedReply: (quote: QuotedReplyRef | null, options?: { focusComposer?: boolean }) => void;
+  clearQuotedReply: () => void;
+  requestEditTurn: (turnId: string | null) => void;
   sendMessage: (
     overridePrompt?: string,
     overrideAttachments?: AttachmentItem[],
-    options?: { targetConvId?: string }
+    options?: { targetConvId?: string; quotedReply?: QuotedReplyRef | null }
   ) => Promise<void>;
   enqueueMessage: (convId: string) => void;
   removeQueuedMessage: (convId: string, queueId: string) => void;
@@ -869,11 +969,21 @@ interface AppState {
   interruptAndSend: (
     overridePrompt?: string,
     overrideAttachments?: AttachmentItem[],
-    options?: { targetConvId?: string }
+    options?: { targetConvId?: string; quotedReply?: QuotedReplyRef | null }
   ) => Promise<void>;
   sendQueuedMessageNow: (convId: string, queueId: string) => Promise<void>;
-  regenerateTurn: (convId: string, turnId: string, overridePrompt?: string) => Promise<void>;
-  editTurnPrompt: (convId: string, turnId: string, nextPrompt: string) => Promise<void>;
+  regenerateTurn: (
+    convId: string,
+    turnId: string,
+    overridePrompt?: string,
+    options?: { attachments?: AttachmentItem[]; quotedReply?: QuotedReplyRef | null }
+  ) => Promise<void>;
+  editTurnPrompt: (
+    convId: string,
+    turnId: string,
+    nextPrompt: string,
+    options?: { attachments?: AttachmentItem[]; quotedReply?: QuotedReplyRef | null }
+  ) => Promise<void>;
   stopGeneration: () => Promise<void>;
   handleRunEvent: (ev: RunEvent) => void;
 }
@@ -932,13 +1042,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     })),
   conversationFindOpen: false,
   conversationFindFocusTick: 0,
-  contextMenu: { open: false, x: 0, y: 0, convId: null, projectId: null, label: '' },
+  contextMenu: { open: false, kind: 'sidebar', x: 0, y: 0, convId: null, projectId: null, label: '' },
   sidebarRenameTarget: null,
   pendingExternalLink: null,
   toastMessage: null,
   toastId: 0,
 
   draft: '',
+  quotedReply: null,
+  composerFocusNonce: 0,
+  pendingEditTurnId: null,
+  activeEditingTurn: null,
+  editingAttachments: [],
+  editingQuotedReply: null,
+  editingFocusNonce: 0,
   draftsByConv: {},
   queuedMessagesByConv: {},
   runningId: null,
@@ -1566,6 +1683,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         draftsByConv: draftPatch.draftsByConv,
         draft: draftPatch.draft,
         attachments: draftPatch.attachments,
+        quotedReply: draftPatch.quotedReply,
         contextUsage: {
           ...draftPatch.contextUsage,
           systemAndToolsTokens: 0,
@@ -1591,6 +1709,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             draftsByConv: draftPatch.draftsByConv,
             draft: draftPatch.draft,
             attachments: draftPatch.attachments,
+            quotedReply: draftPatch.quotedReply,
             contextUsage: draftPatch.contextUsage,
           };
         });
@@ -1618,6 +1737,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         draftsByConv: draftPatch.draftsByConv,
         draft: draftPatch.draft,
         attachments: draftPatch.attachments,
+        quotedReply: draftPatch.quotedReply,
         contextUsage: draftPatch.contextUsage,
       };
     });
@@ -1678,6 +1798,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       window.quietAgent?.getConversationItems && get().turnsByConv[convId] === undefined
     );
     set((s) => {
+      const scopedArtifacts = scopeOpenArtifactsForConversation(s, conv.id);
       const nextState = {
         ...s,
         activeConvId: conv.id,
@@ -1685,6 +1806,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         loadingConvId: needsLoad ? conv.id : null,
         activePopover: null,
         collapsedProjects: { ...s.collapsedProjects, [conv.projectId]: false },
+        artifacts: scopedArtifacts.artifacts,
+        openArtifactIds: scopedArtifacts.openArtifactIds,
+        artifactViewModeById: scopedArtifacts.artifactViewModeById,
       };
       const pruned = pruneRendererConversationCache(nextState);
       const draftPatch = swapDraftState(s, conv.id, conv.projectId);
@@ -1694,14 +1818,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         loadingConvId: needsLoad ? conv.id : null,
         activePopover: null,
         conversationFindOpen: false,
+        activeEditingTurn: null,
+        editingAttachments: [],
+        editingQuotedReply: null,
         collapsedProjects: nextState.collapsedProjects,
         turnsByConv: pruned.turnsByConv,
         artifacts: pruned.artifacts,
         artifactViewModeById: pruned.artifactViewModeById,
+        openArtifactIds: scopedArtifacts.openArtifactIds,
+        activeArtifactId: scopedArtifacts.activeArtifactId,
+        artifactPaneOpen: scopedArtifacts.artifactPaneOpen,
         sessionAllowRulesByConv: pruned.sessionAllowRulesByConv,
         draftsByConv: draftPatch.draftsByConv,
         draft: draftPatch.draft,
         attachments: draftPatch.attachments,
+        quotedReply: draftPatch.quotedReply,
         contextUsage: draftPatch.contextUsage,
       };
     });
@@ -1791,15 +1922,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     cancelPendingSelectConvSecondary();
     set((s) => {
       const draftPatch = swapDraftState(s, null, s.activeProjectId);
+      const scopedArtifacts = scopeOpenArtifactsForConversation(s, null);
       return {
         activeConvId: null,
         activePopover: null,
         conversationFindOpen: false,
-        artifactPaneOpen: false,
+        activeEditingTurn: null,
+        editingAttachments: [],
+        editingQuotedReply: null,
+        ...scopedArtifacts,
         ...(s.sidebarFilter === 'archived' ? { sidebarFilter: 'all' as const } : {}),
         draftsByConv: draftPatch.draftsByConv,
         draft: draftPatch.draft,
         attachments: draftPatch.attachments,
+        quotedReply: draftPatch.quotedReply,
         contextUsage: {
           ...draftPatch.contextUsage,
           systemAndToolsTokens: 0,
@@ -1814,17 +1950,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     cancelPendingSelectConvSecondary();
     set((s) => {
       const draftPatch = swapDraftState(s, null, projectId);
+      const scopedArtifacts = scopeOpenArtifactsForConversation(s, null);
       return {
         activeProjectId: projectId,
         activeConvId: null,
         activePopover: null,
         conversationFindOpen: false,
-        artifactPaneOpen: false,
+        activeEditingTurn: null,
+        editingAttachments: [],
+        editingQuotedReply: null,
+        ...scopedArtifacts,
         ...(s.sidebarFilter === 'archived' ? { sidebarFilter: 'all' as const } : {}),
         collapsedProjects: { ...s.collapsedProjects, [projectId]: false },
         draftsByConv: draftPatch.draftsByConv,
         draft: draftPatch.draft,
         attachments: draftPatch.attachments,
+        quotedReply: draftPatch.quotedReply,
         contextUsage: {
           ...draftPatch.contextUsage,
           systemAndToolsTokens: 0,
@@ -2035,10 +2176,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           conversations: next,
           activeConvId: nextActive,
           conversationFindOpen: false,
-          ...(nextActive === null ? { artifactPaneOpen: false } : {}),
+          activeEditingTurn: null,
+          editingAttachments: [],
+          editingQuotedReply: null,
+          ...(nextActive === null ? scopeOpenArtifactsForConversation(s, null) : {}),
           draftsByConv: draftPatch.draftsByConv,
           draft: draftPatch.draft,
           attachments: draftPatch.attachments,
+          quotedReply: draftPatch.quotedReply,
           contextUsage: draftPatch.contextUsage,
         };
       }
@@ -2151,12 +2296,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         draftsByConv: draftPatch.draftsByConv,
         draft: draftPatch.draft,
         attachments: draftPatch.attachments,
+        quotedReply: draftPatch.quotedReply,
         artifacts: nextArtifacts,
         artifactViewModeById: nextViewModes,
         openArtifactIds: nextOpenArtifacts,
         activeArtifactId: nextActiveArtifactId,
         artifactPaneOpen: nextOpenArtifacts.length > 0 ? s.artifactPaneOpen : false,
-        ...(activeDeleted ? { conversationFindOpen: false } : {}),
+        ...(activeDeleted
+          ? {
+              conversationFindOpen: false,
+              activeEditingTurn: null,
+              editingAttachments: [],
+              editingQuotedReply: null,
+            }
+          : {}),
         ...(clearRenameTarget ? { sidebarRenameTarget: null } : {}),
         activeConvId: nextActiveId,
         runningId: clearedRunning ? null : s.runningId,
@@ -3015,9 +3168,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   ingestAttachmentFiles: async (files) => {
     if (!files || files.length === 0) return 0;
+    const cur = get();
+    if (cur.activeEditingTurn && cur.activeEditingTurn.convId === cur.activeConvId) {
+      return cur.ingestEditAttachmentFiles(files);
+    }
     const list = Array.from(files);
-    const state = get();
-    const activeModel = state.models.find((m) => m.id === state.settings.activeModelId);
+    const activeModel = cur.models.find((m) => m.id === cur.settings.activeModelId);
     const preferVision = Boolean(activeModel?.capabilities.vision);
     let warnedNoVision = false;
     let warnedBinary = false;
@@ -3060,6 +3216,82 @@ export const useAppStore = create<AppState>((set, get) => ({
         contextUsage: { ...s.contextUsage, attachmentsTokens },
       };
     }),
+
+  beginEditingTurn: (convId, turn) =>
+    set({
+      activeEditingTurn: { convId, turnId: turn.id },
+      editingAttachments: [...(turn.attachments ?? [])],
+      editingQuotedReply: turn.quotedReply ?? null,
+    }),
+
+  cancelEditingTurn: () =>
+    set({
+      activeEditingTurn: null,
+      editingAttachments: [],
+      editingQuotedReply: null,
+    }),
+
+  setEditingQuotedReply: (editingQuotedReply) =>
+    set((s) => ({
+      editingQuotedReply,
+      ...(editingQuotedReply ? { editingFocusNonce: s.editingFocusNonce + 1 } : {}),
+    })),
+
+  removeEditAttachment: (id) =>
+    set((s) => ({
+      editingAttachments: s.editingAttachments.filter((a) => a.id !== id),
+    })),
+
+  ingestEditAttachmentFiles: async (files) => {
+    if (!files || files.length === 0) return 0;
+    const list = Array.from(files);
+    const state = get();
+    const editingTarget = state.activeEditingTurn;
+    if (!editingTarget) return 0;
+
+    const activeModel = state.models.find((m) => m.id === state.settings.activeModelId);
+    const preferVision = Boolean(activeModel?.capabilities.vision);
+    let warnedNoVision = false;
+    let warnedBinary = false;
+    let warnedDocNote = false;
+    let addedCount = 0;
+
+    for (const file of list) {
+      try {
+        const { attachment: att, warning } = await readFileAsAttachment(file, { preferVision });
+        if (
+          !get().activeEditingTurn ||
+          get().activeEditingTurn?.turnId !== editingTarget.turnId ||
+          get().activeEditingTurn?.convId !== editingTarget.convId
+        ) {
+          break;
+        }
+        set((s) => ({
+          editingAttachments: [...s.editingAttachments, att],
+          editingFocusNonce: s.editingFocusNonce + 1,
+        }));
+        addedCount += 1;
+        if (warning && !warnedDocNote) {
+          warnedDocNote = true;
+          get().showToast(warning);
+        } else if (att.kind === 'image' && activeModel && !activeModel.capabilities.vision && !warnedNoVision) {
+          warnedNoVision = true;
+          get().showToast(`当前模型「${activeModel.displayName}」未标注视觉能力，建议切换支持视觉的模型`);
+        } else if (att.kind === 'binary' && !warnedBinary) {
+          warnedBinary = true;
+          get().showToast(`「${att.name}」为二进制文件，暂不支持直接提取正文`);
+        }
+      } catch (err) {
+        if (err instanceof DocumentAttachmentError) {
+          get().showToast(err.message);
+        } else {
+          get().showToast(`读取附件「${file.name || '未知文件'}」失败`);
+        }
+      }
+    }
+
+    return addedCount;
+  },
 
   refreshContextUsage: async (convId, modelId) => {
     const s = get();
@@ -3334,6 +3566,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...(existingArtifact?.changeType ? { changeType: existingArtifact.changeType } : {}),
           ...(existingArtifact?.addedLines !== undefined ? { addedLines: existingArtifact.addedLines } : {}),
           ...(existingArtifact?.removedLines !== undefined ? { removedLines: existingArtifact.removedLines } : {}),
+          ...(existingArtifact ? {} : { ephemeral: true }),
           updatedAt: new Date().toISOString(),
         };
         set((s) => ({
@@ -3409,7 +3642,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const nextViewModes = { ...s.artifactViewModeById };
       delete nextViewModes[artifactId];
       let nextArtifacts = s.artifacts;
-      if (s.artifacts[artifactId]?.conversationId === 'scratch') {
+      if (isEphemeralArtifact(artifactId, s.artifacts[artifactId])) {
         nextArtifacts = { ...s.artifacts };
         delete nextArtifacts[artifactId];
       }
@@ -3433,23 +3666,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     }),
 
   toggleArtifactPane: (force) =>
-    set((s) => {
-      const nextOpen = force !== undefined ? force : !s.artifactPaneOpen;
-      if (nextOpen && s.openArtifactIds.length === 0) {
-        const candidates = s.activeConvId
-          ? Object.values(s.artifacts)
-              .filter((a) => a.conversationId === s.activeConvId)
-              .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
-          : [];
-        const firstId = candidates[0]?.id ?? null;
-        return {
-          artifactPaneOpen: true,
-          openArtifactIds: firstId ? [firstId] : [],
-          activeArtifactId: firstId,
-        };
-      }
-      return { artifactPaneOpen: nextOpen };
-    }),
+    set((s) => ({
+      artifactPaneOpen: force !== undefined ? force : !s.artifactPaneOpen,
+    })),
 
   setArtifactPaneWidth: (artifactPaneWidthPx) => set({ artifactPaneWidthPx }),
 
@@ -3473,22 +3692,53 @@ export const useAppStore = create<AppState>((set, get) => ({
     })),
 
   openContextMenu: (x, y, convId, label, projectId = null) => {
+    clearCapturedContextTarget();
     const clampedX = Math.min(x, window.innerWidth - 236);
     const clampedY = Math.min(y, window.innerHeight - 310);
     set({
       activePopover: null,
-      contextMenu: { open: true, x: Math.max(8, clampedX), y: Math.max(8, clampedY), convId, projectId, label },
+      contextMenu: {
+        open: true,
+        kind: 'sidebar',
+        x: Math.max(8, clampedX),
+        y: Math.max(8, clampedY),
+        convId,
+        projectId,
+        label,
+      },
     });
   },
 
-  closeContextMenu: () => set((s) => ({ contextMenu: { ...s.contextMenu, open: false } })),
+  openAppContextMenu: (payload) => {
+    const clampedX = Math.min(payload.x, window.innerWidth - 220);
+    const clampedY = Math.min(payload.y, window.innerHeight - 280);
+    set({
+      activePopover: null,
+      contextMenu: {
+        ...payload,
+        open: true,
+        x: Math.max(8, clampedX),
+        y: Math.max(8, clampedY),
+        convId: null,
+        projectId: null,
+        label: '',
+      },
+    });
+  },
 
-  closeAllOverlays: () =>
+  closeContextMenu: () => {
+    clearCapturedContextTarget();
+    set((s) => (s.contextMenu.open ? { contextMenu: { ...s.contextMenu, open: false } } : s));
+  },
+
+  closeAllOverlays: () => {
+    clearCapturedContextTarget();
     set((s) => ({
       activePopover: null,
       modelSideDrilledId: null,
       contextMenu: { ...s.contextMenu, open: false },
-    })),
+    }));
+  },
 
   showToast: (msg) => {
     if (toastTimer) clearTimeout(toastTimer);
@@ -4365,7 +4615,10 @@ export const useAppStore = create<AppState>((set, get) => ({
                 }));
                 return;
               }
-              void cur.sendMessage(nextItem!.text, nextItem!.attachments, { targetConvId: convId });
+              void cur.sendMessage(nextItem!.text, nextItem!.attachments, {
+                targetConvId: convId,
+                quotedReply: nextItem!.quotedReply ?? null,
+              });
             }, 40);
           }
         }
@@ -4425,10 +4678,44 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  setQuotedReply: (quotedReply, options) => {
+    const s = get();
+    if (quotedReply && s.activeEditingTurn && s.activeEditingTurn.convId === s.activeConvId) {
+      const turns = s.activeConvId ? (s.turnsByConv[s.activeConvId] ?? []) : [];
+      const editIdx = turns.findIndex((t) => t.id === s.activeEditingTurn!.turnId);
+      const quoteIdx = turns.findIndex((t) => t.id === quotedReply.turnId);
+      if (editIdx !== -1 && quoteIdx !== -1 && quoteIdx < editIdx) {
+        set((prev) => ({
+          editingQuotedReply: quotedReply,
+          editingFocusNonce: prev.editingFocusNonce + 1,
+        }));
+        return;
+      }
+      s.showToast('编辑消息时只能引用该条消息之前的回答');
+      return;
+    }
+    set((prev) => ({
+      quotedReply,
+      ...(quotedReply && options?.focusComposer !== false
+        ? { composerFocusNonce: prev.composerFocusNonce + 1 }
+        : {}),
+    }));
+  },
+
+  clearQuotedReply: () => set({ quotedReply: null }),
+
+  requestEditTurn: (pendingEditTurnId) => set({ pendingEditTurnId }),
+
   sendMessage: async (overridePrompt, overrideAttachments, options) => {
     const s = get();
     const usingOverride = overridePrompt !== undefined || overrideAttachments !== undefined;
     const pendingAttachments = overrideAttachments ? [...overrideAttachments] : [...s.attachments];
+    const pendingQuotedReply =
+      options?.quotedReply !== undefined
+        ? options.quotedReply
+        : usingOverride
+          ? null
+          : s.quotedReply;
     const rawPrompt = (overridePrompt ?? s.draft).trim();
     if ((!rawPrompt && pendingAttachments.length === 0) || s.runningId || isStartingRun) return;
     isStartingRun = true;
@@ -4488,6 +4775,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         justSentAt: Date.now(),
         userText: prompt,
         attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
+        quotedReply: pendingQuotedReply ?? undefined,
         timestamp: '刚刚',
         traceRunning: true,
         traceOpen: false,
@@ -4534,6 +4822,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             ? {
                 draft: '',
                 attachments: [],
+                quotedReply: null,
                 draftsByConv: nextDrafts,
                 contextUsage: {
                   ...prev.contextUsage,
@@ -4565,7 +4854,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         };
       });
 
-      await launchTurnRun(convId, tempTurnId, prompt, pendingAttachments, true);
+      await launchTurnRun(
+        convId,
+        tempTurnId,
+        prompt,
+        pendingAttachments,
+        true,
+        pendingQuotedReply ?? undefined
+      );
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : '发送消息失败');
     } finally {
@@ -4578,11 +4874,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     const s = get();
     const text = s.draft.trim();
     const attachments = [...s.attachments];
+    const quotedReply = s.quotedReply;
     if (!text && attachments.length === 0) return;
     const item: QueuedMessage = {
       id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       text,
       attachments,
+      quotedReply,
       createdAt: Date.now(),
     };
     const prevDraftKey = getDraftKey(s.activeConvId, s.activeProjectId);
@@ -4593,6 +4891,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         draft: '',
         attachments: [],
+        quotedReply: null,
         draftsByConv: nextDrafts,
         contextUsage: { ...prev.contextUsage, attachmentsTokens: 0 },
         queuedMessagesByConv: {
@@ -4648,10 +4947,11 @@ export const useAppStore = create<AppState>((set, get) => ({
           queuedMessagesByConv: nextMap,
           draft: mergedText,
           attachments: mergedAttachments,
+          quotedReply: target.quotedReply ?? prev.quotedReply,
           contextUsage: { ...prev.contextUsage, attachmentsTokens },
         };
       }
-      const prevSnap = prev.draftsByConv[convId] ?? { text: '', attachments: [] };
+      const prevSnap = prev.draftsByConv[convId] ?? { text: '', attachments: [], quotedReply: null };
       const mergedText = prevSnap.text.trim()
         ? target.text
           ? `${target.text}\n${prevSnap.text}`
@@ -4666,7 +4966,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         queuedMessagesByConv: nextMap,
         draftsByConv: {
           ...prev.draftsByConv,
-          [convId]: { text: mergedText, attachments: mergedAttachments },
+          [convId]: {
+            text: mergedText,
+            attachments: mergedAttachments,
+            quotedReply: target.quotedReply ?? prevSnap.quotedReply ?? null,
+          },
         },
       };
     });
@@ -4678,6 +4982,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     const capturedConvId = options?.targetConvId ?? s.activeConvId;
     const capturedText = (overridePrompt ?? s.draft).trim();
     const capturedAttachments = overrideAttachments ? [...overrideAttachments] : [...s.attachments];
+    const capturedQuotedReply =
+      options?.quotedReply !== undefined
+        ? options.quotedReply
+        : usingOverride
+          ? null
+          : s.quotedReply;
     if (!capturedText && capturedAttachments.length === 0) return;
 
     if (get().runningId) {
@@ -4711,6 +5021,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         return {
           draft: '',
           attachments: [],
+          quotedReply: null,
           draftsByConv: nextDrafts,
           contextUsage: { ...prev.contextUsage, attachmentsTokens: 0 },
         };
@@ -4719,6 +5030,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     await get().sendMessage(capturedText, capturedAttachments, {
       targetConvId: capturedConvId ?? undefined,
+      quotedReply: capturedQuotedReply,
     });
   },
 
@@ -4762,19 +5074,29 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     get().removeQueuedMessage(convId, queueId);
-    await get().sendMessage(item.text, item.attachments, { targetConvId: convId });
+    await get().sendMessage(item.text, item.attachments, {
+      targetConvId: convId,
+      quotedReply: item.quotedReply ?? null,
+    });
   },
 
-  regenerateTurn: async (convId, targetTurnId, overridePrompt) => {
+  regenerateTurn: async (convId, targetTurnId, overridePrompt, options) => {
     const s = get();
     if (s.runningId || isStartingRun) return;
     const convTurns = s.turnsByConv[convId] ?? [];
     const targetIdx = convTurns.findIndex((t) => t.id === targetTurnId);
     if (targetIdx === -1) return;
     const targetTurn = convTurns[targetIdx]!;
-    const preservedAttachments = targetTurn.attachments ?? [];
+    const nextAttachments =
+      options?.attachments !== undefined
+        ? options.attachments
+        : (targetTurn.attachments ?? []);
+    const nextQuotedReply =
+      options?.quotedReply !== undefined
+        ? (options.quotedReply ?? undefined)
+        : targetTurn.quotedReply;
     const nextPrompt = (overridePrompt ?? targetTurn.userText).trim();
-    if (!nextPrompt && preservedAttachments.length === 0) return;
+    if (!nextPrompt && nextAttachments.length === 0) return;
 
     isStartingRun = true;
     try {
@@ -4791,7 +5113,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         clientKey: freshLocalId,
         justSentAt: Date.now(),
         userText: nextPrompt,
-        attachments: preservedAttachments.length > 0 ? preservedAttachments : undefined,
+        attachments: nextAttachments.length > 0 ? nextAttachments : undefined,
+        quotedReply: nextQuotedReply,
         timestamp: '刚刚',
         traceRunning: true,
         traceOpen: false,
@@ -4814,6 +5137,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       // Keep turns before targetIdx, replace targetIdx in-place, drop turns after targetIdx
       set((prev) => ({
+        activeEditingTurn: null,
+        editingAttachments: [],
+        editingQuotedReply: null,
         turnsByConv: {
           ...prev.turnsByConv,
           [convId]: [...convTurns.slice(0, targetIdx), resetTurn],
@@ -4823,7 +5149,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         ),
       }));
 
-      await launchTurnRun(convId, freshLocalId, nextPrompt, preservedAttachments, false);
+      await launchTurnRun(
+        convId,
+        freshLocalId,
+        nextPrompt,
+        nextAttachments,
+        false,
+        nextQuotedReply
+      );
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : '重新生成失败');
     } finally {
@@ -4832,8 +5165,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  editTurnPrompt: async (convId, targetTurnId, nextPrompt) => {
-    await get().regenerateTurn(convId, targetTurnId, nextPrompt);
+  editTurnPrompt: async (convId, targetTurnId, nextPrompt, options) => {
+    await get().regenerateTurn(convId, targetTurnId, nextPrompt, options);
   },
 
   stopGeneration: async () => {
@@ -4874,7 +5207,8 @@ async function launchTurnRun(
   tempTurnId: string,
   prompt: string,
   attachments: AttachmentItem[],
-  allowAutoTitle: boolean
+  allowAutoTitle: boolean,
+  quotedReply?: QuotedReplyRef
 ): Promise<void> {
   const s = useAppStore.getState();
   const launchMode = s.settings.activeAgentMode;
@@ -4887,6 +5221,7 @@ async function launchTurnRun(
         prompt,
         attachmentIds: attachments.map((a) => a.id),
         attachments: attachments.length > 0 ? attachments : undefined,
+        quotedReply,
         modelId: s.settings.activeModelId,
         thinkingEffort: s.settings.activeThinkingEffort,
         permissionPreset: s.settings.permissionPreset,

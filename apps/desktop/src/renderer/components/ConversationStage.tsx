@@ -11,13 +11,16 @@ import {
 } from 'react';
 import {
   Activity,
+  AtSign,
   BarChart3,
   BookOpen,
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Compass,
   ExternalLink,
+  FileCode2,
   FilePenLine,
   FilePlus2,
   FileText,
@@ -30,6 +33,7 @@ import {
   Minimize2,
   Paperclip,
   Pencil,
+  Reply,
   RotateCcw,
   Search,
   Shield,
@@ -37,6 +41,7 @@ import {
   Sparkles,
   Square,
   Terminal,
+  X,
 } from 'lucide-react';
 import {
   panguSpacing,
@@ -44,6 +49,7 @@ import {
   type ApprovalResolution,
   type ArtifactDoc,
   type AttachmentItem,
+  type QuotedReplyRef,
   type UserQuestionResolution,
 } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
@@ -63,6 +69,12 @@ import { InteractiveChartCard } from './InteractiveChartCard';
 import { InteractiveWidgetCard } from './InteractiveWidgetCard';
 import { HighlightedCode } from './HighlightedCode';
 import { formatModShortcut } from '../utils/platform';
+import { writeTextToClipboard } from '../utils/clipboard';
+import {
+  findQuoteHighlightRectsInTurn,
+  showQuoteHighlightOverlay,
+} from '../utils/quoteHighlight';
+import type { SelectionRect } from '../utils/smoothSelection';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import { ErrorBoundary } from './ErrorBoundary';
 import { TodoChecklistCard } from './TodoChecklistCard';
@@ -71,8 +83,10 @@ import { ConversationQuickNav } from './ConversationQuickNav';
 import { TurnReplyScrollIndex } from './TurnReplyScrollIndex';
 import { ConversationFindBar } from './ConversationFindBar';
 import {
+  buildQuoteExcerpt,
   countRealTraceSteps,
   deriveSmartWorkDirection,
+  formatTurnProseForCopy,
   summarizeTraceSteps,
   type ChatTurn,
   type CompactionBannerState,
@@ -936,7 +950,7 @@ interface ConversationTurnListProps {
   turnHeightCacheRef: MutableRefObject<Map<string, number>>;
   recordMeasuredTurnHeights: (container: HTMLElement) => void;
   streamActionsRef: MutableRefObject<StreamActionsHandle | null>;
-  navHighlightTurnId: string | null;
+  navHighlight: { turnId: string; scope: 'turn' | 'assistant' } | null;
   editingTurnId: string | null;
   isRunning: boolean;
   copiedCodeId: string | null;
@@ -966,6 +980,8 @@ interface ConversationTurnListProps {
     resolution: UserQuestionResolution
   ) => void;
   onRegenerate: (turnId: string) => void;
+  onQuoteReply: (turn: ChatTurn) => void;
+  onJumpToQuote: (quote: QuotedReplyRef) => void;
   onOpenProviderSettings: () => void;
 }
 
@@ -978,7 +994,7 @@ const ConversationTurnList = memo(function ConversationTurnList({
   turnHeightCacheRef,
   recordMeasuredTurnHeights,
   streamActionsRef,
-  navHighlightTurnId,
+  navHighlight,
   editingTurnId,
   isRunning,
   copiedCodeId,
@@ -1001,6 +1017,8 @@ const ConversationTurnList = memo(function ConversationTurnList({
   onResolveApproval,
   onResolveQuestion,
   onRegenerate,
+  onQuoteReply,
+  onJumpToQuote,
   onOpenProviderSettings,
 }: ConversationTurnListProps) {
   const initialWindowRef = useRef<{ deferredIds: Set<string>; endIdx: number } | null>(null);
@@ -1267,8 +1285,10 @@ const ConversationTurnList = memo(function ConversationTurnList({
               turn.todoList && turn.todoList.items.length > 0 && lastTodoTurnIndex > idx
             )}
             lateHydrated={lateHydratedIdsRef.current.has(turn.id)}
-            isNavTarget={navHighlightTurnId === turn.id}
+            isNavTarget={navHighlight?.turnId === turn.id && navHighlight.scope === 'turn'}
+            isAssistantNavTarget={navHighlight?.turnId === turn.id && navHighlight.scope === 'assistant'}
             isEditing={editingTurnId === turn.id}
+            priorTurns={editingTurnId === turn.id ? turns.slice(0, idx) : EMPTY_PRIOR_TURNS}
             isRunning={isRunning}
             copiedCode={copiedCodeId === turn.id}
             copiedTurn={copiedTurnId === turn.id}
@@ -1290,6 +1310,8 @@ const ConversationTurnList = memo(function ConversationTurnList({
             onResolveApproval={onResolveApproval}
             onResolveQuestion={onResolveQuestion}
             onRegenerate={onRegenerate}
+            onQuoteReply={onQuoteReply}
+            onJumpToQuote={onJumpToQuote}
             onOpenProviderSettings={onOpenProviderSettings}
           />
         );
@@ -1315,6 +1337,11 @@ export function ConversationStage() {
   const toggleTurnTrace = useAppStore((s) => s.toggleTurnTrace);
   const regenerateTurn = useAppStore((s) => s.regenerateTurn);
   const editTurnPrompt = useAppStore((s) => s.editTurnPrompt);
+  const beginEditingTurn = useAppStore((s) => s.beginEditingTurn);
+  const cancelEditingTurn = useAppStore((s) => s.cancelEditingTurn);
+  const setQuotedReply = useAppStore((s) => s.setQuotedReply);
+  const pendingEditTurnId = useAppStore((s) => s.pendingEditTurnId);
+  const requestEditTurn = useAppStore((s) => s.requestEditTurn);
   const requestOpenExternalLink = useAppStore((s) => s.requestOpenExternalLink);
   const conversationFindOpen = useAppStore((s) => s.conversationFindOpen);
   const conversationFindFocusTick = useAppStore((s) => s.conversationFindFocusTick);
@@ -1352,6 +1379,7 @@ export function ConversationStage() {
   const userPausedTraceFollowRef = useRef(false);
   const proseAnchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const navHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quoteHighlightCleanupRef = useRef<(() => void) | null>(null);
   const cancelProgrammaticScrollRef = useRef<(() => void) | null>(null);
   const copyTimerRefs = useRef<{
     code: ReturnType<typeof setTimeout> | null;
@@ -1359,7 +1387,7 @@ export function ConversationStage() {
     user: ReturnType<typeof setTimeout> | null;
   }>({ code: null, turn: null, user: null });
   const [showScrollDown, setShowScrollDown] = useState(false);
-  const [navHighlightTurnId, setNavHighlightTurnId] = useState<string | null>(null);
+  const [navHighlight, setNavHighlight] = useState<{ turnId: string; scope: 'turn' | 'assistant' } | null>(null);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [copiedUserId, setCopiedUserId] = useState<string | null>(null);
@@ -1669,6 +1697,8 @@ export function ConversationStage() {
   useEffect(() => {
     return () => {
       cancelProgrammaticScrollRef.current?.();
+      quoteHighlightCleanupRef.current?.();
+      quoteHighlightCleanupRef.current = null;
       if (proseAnchorTimerRef.current) clearTimeout(proseAnchorTimerRef.current);
       if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
       if (copyTimerRefs.current.code) clearTimeout(copyTimerRefs.current.code);
@@ -1896,7 +1926,18 @@ export function ConversationStage() {
   }, []);
 
   const startProgrammaticScroll = useCallback(
-    (job: { kind: 'bottom' } | { kind: 'turn'; turnId: string }) => {
+    (
+      job:
+        | { kind: 'bottom' }
+        | { kind: 'turn'; turnId: string }
+        | {
+            kind: 'quote';
+            turnId: string;
+            excerpt: string;
+            onMatched: (rects: SelectionRect[]) => void;
+            onFallback: () => void;
+          }
+    ) => {
       cancelProgrammaticScroll();
       const el = stageScrollRef.current;
       if (!el) return;
@@ -1905,6 +1946,8 @@ export function ConversationStage() {
       let lastTime = 0;
       let prePositioned = false;
       let settledFrames = 0;
+      let quoteResolved = false;
+      let quoteAnchorOffsetFromTurnTop: number | null = null;
       const startedAt = performance.now();
       const prefersReduced =
         window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
@@ -1933,7 +1976,7 @@ export function ConversationStage() {
 
       const tick = (now: number) => {
         const targetEl =
-          job.kind === 'turn'
+          job.kind === 'turn' || job.kind === 'quote'
             ? el.querySelector<HTMLElement>(`.turn[data-turn-id="${CSS.escape(job.turnId)}"]`)
             : el.querySelector<HTMLElement>('.turn:last-child');
         if (!targetEl) {
@@ -1948,7 +1991,37 @@ export function ConversationStage() {
 
         const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
         let desiredTop = maxScroll;
-        if (job.kind === 'turn') {
+        if (job.kind === 'quote') {
+          const scRect = el.getBoundingClientRect();
+          const targetRect = targetEl.getBoundingClientRect();
+          const turnScrollTop = el.scrollTop + (targetRect.top - scRect.top);
+          if (!quoteResolved) {
+            quoteResolved = true;
+            const matchedRects = findQuoteHighlightRectsInTurn(targetEl, el, job.excerpt);
+            if (matchedRects && matchedRects.length > 0) {
+              quoteAnchorOffsetFromTurnTop = Math.max(0, matchedRects[0]!.top - turnScrollTop);
+              job.onMatched(matchedRects);
+            } else {
+              job.onFallback();
+            }
+          }
+          const topbarH =
+            parseInt(
+              getComputedStyle(document.documentElement).getPropertyValue('--topbar-height'),
+              10
+            ) || 44;
+          const isSticky = document.body.classList.contains('sticky-prompt-mode');
+          if (quoteAnchorOffsetFromTurnTop !== null) {
+            const comfortOffset = Math.max(topbarH + 36, Math.round(el.clientHeight * 0.32));
+            desiredTop = Math.max(
+              0,
+              Math.min(maxScroll, turnScrollTop + quoteAnchorOffsetFromTurnTop - comfortOffset)
+            );
+          } else {
+            const topOffset = isSticky ? topbarH + 4 : topbarH + 28;
+            desiredTop = Math.max(0, Math.min(maxScroll, turnScrollTop - topOffset));
+          }
+        } else if (job.kind === 'turn') {
           const topbarH =
             parseInt(
               getComputedStyle(document.documentElement).getPropertyValue('--topbar-height'),
@@ -2051,24 +2124,72 @@ export function ConversationStage() {
     setConversationFindOpen(false);
   }, [setConversationFindOpen]);
 
+  const flashNavHighlight = useCallback((turnId: string, scope: 'turn' | 'assistant') => {
+    if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
+    setNavHighlight({ turnId, scope });
+    navHighlightTimerRef.current = setTimeout(() => {
+      navHighlightTimerRef.current = null;
+      setNavHighlight((cur) => (cur?.turnId === turnId && cur.scope === scope ? null : cur));
+    }, scope === 'assistant' ? 1100 : 900);
+  }, []);
+
   const handleJumpToTurn = useCallback(
     (turnId: string) => {
       const el = stageScrollRef.current;
       if (!el) return;
-      userPausedTraceFollowRef.current = true;
       const targetIdx = turnsRefForJump.current.findIndex((t) => t.id === turnId);
-      if (targetIdx >= 0) {
-        streamActionsRef.current?.hydrateAroundIndex(targetIdx, 3, 4);
+      if (targetIdx === -1) {
+        showToast('原消息已不在当前对话中');
+        return;
       }
+      quoteHighlightCleanupRef.current?.();
+      quoteHighlightCleanupRef.current = null;
+      userPausedTraceFollowRef.current = true;
+      streamActionsRef.current?.hydrateAroundIndex(targetIdx, 3, 4);
       startProgrammaticScroll({ kind: 'turn', turnId });
-      if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
-      setNavHighlightTurnId(turnId);
-      navHighlightTimerRef.current = setTimeout(() => {
-        navHighlightTimerRef.current = null;
-        setNavHighlightTurnId((cur) => (cur === turnId ? null : cur));
-      }, 900);
+      flashNavHighlight(turnId, 'turn');
     },
-    [startProgrammaticScroll]
+    [startProgrammaticScroll, flashNavHighlight, showToast]
+  );
+
+  const handleJumpToQuote = useCallback(
+    (quote: QuotedReplyRef) => {
+      const el = stageScrollRef.current;
+      if (!el) return;
+      const targetIdx = turnsRefForJump.current.findIndex((t) => t.id === quote.turnId);
+      if (targetIdx === -1) {
+        showToast('原消息已不在当前对话中');
+        return;
+      }
+      quoteHighlightCleanupRef.current?.();
+      quoteHighlightCleanupRef.current = null;
+      if (navHighlightTimerRef.current) {
+        clearTimeout(navHighlightTimerRef.current);
+        navHighlightTimerRef.current = null;
+      }
+      setNavHighlight(null);
+      userPausedTraceFollowRef.current = true;
+      streamActionsRef.current?.hydrateAroundIndex(targetIdx, 3, 4);
+
+      if (quote.isPartialSelection && quote.excerpt.trim()) {
+        startProgrammaticScroll({
+          kind: 'quote',
+          turnId: quote.turnId,
+          excerpt: quote.excerpt,
+          onMatched: (rects) => {
+            quoteHighlightCleanupRef.current?.();
+            quoteHighlightCleanupRef.current = showQuoteHighlightOverlay(el, rects);
+          },
+          onFallback: () => {
+            flashNavHighlight(quote.turnId, 'assistant');
+          },
+        });
+      } else {
+        startProgrammaticScroll({ kind: 'turn', turnId: quote.turnId });
+        flashNavHighlight(quote.turnId, 'assistant');
+      }
+    },
+    [startProgrammaticScroll, flashNavHighlight, showToast]
   );
 
   const copyText = useCallback(async (
@@ -2076,7 +2197,7 @@ export function ConversationStage() {
     mode: { kind: 'code'; id: string } | { kind: 'turn'; id: string } | { kind: 'user'; id: string }
   ) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeTextToClipboard(text);
       if (mode.kind === 'code') {
         if (copyTimerRefs.current.code) clearTimeout(copyTimerRefs.current.code);
         setCopiedCodeId(mode.id);
@@ -2117,45 +2238,48 @@ export function ConversationStage() {
     ta.style.height = `${Math.min(240, Math.max(44, ta.scrollHeight))}px`;
   }, []);
 
-  const startEditTurn = useCallback((turn: ChatTurn) => {
-    if (runningId) return;
-    editComposingRef.current = false;
-    setEditingInitialText(turn.userText);
-    setEditingHasText(Boolean(turn.userText.trim()));
-    setEditingTurnId(turn.id);
-  }, [runningId]);
+  const startEditTurn = useCallback(
+    (turn: ChatTurn) => {
+      if (runningId || !activeConvId) return;
+      editComposingRef.current = false;
+      beginEditingTurn(activeConvId, turn);
+      setEditingInitialText(turn.userText);
+      setEditingHasText(Boolean(turn.userText.trim()));
+      setEditingTurnId(turn.id);
+    },
+    [runningId, activeConvId, beginEditingTurn]
+  );
 
   const cancelEditTurn = useCallback(() => {
     editComposingRef.current = false;
+    cancelEditingTurn();
     setEditingTurnId(null);
-  }, []);
+  }, [cancelEditingTurn]);
 
   const handleEnsureTurnHydrated = useCallback(
     (turnIdx: number) => streamActionsRef.current?.hydrateAroundIndex(turnIdx, 1, 2) ?? false,
     []
   );
 
-  const handleFindHighlightTurn = useCallback((turnId: string) => {
-    if (navHighlightTimerRef.current) clearTimeout(navHighlightTimerRef.current);
-    setNavHighlightTurnId(turnId);
-    navHighlightTimerRef.current = setTimeout(() => {
-      navHighlightTimerRef.current = null;
-      setNavHighlightTurnId((cur) => (cur === turnId ? null : cur));
-    }, 900);
-  }, []);
+  const handleFindHighlightTurn = useCallback(
+    (turnId: string) => {
+      flashNavHighlight(turnId, 'turn');
+    },
+    [flashNavHighlight]
+  );
 
   const submitEditTurn = useCallback(async () => {
     if (!activeConvId || !editingTurnId || runningId) return;
     const nextText = (editTextareaRef.current?.value ?? editingInitialText).trim();
-    const targetTurn = (useAppStore.getState().turnsByConv[activeConvId] ?? []).find(
-      (t) => t.id === editingTurnId
-    );
-    const hasTargetAttachments = Boolean(targetTurn?.attachments && targetTurn.attachments.length > 0);
-    if (!nextText && !hasTargetAttachments) return;
+    const { editingAttachments, editingQuotedReply } = useAppStore.getState();
+    if (!nextText && editingAttachments.length === 0) return;
     const targetId = editingTurnId;
     editComposingRef.current = false;
     setEditingTurnId(null);
-    await editTurnPrompt(activeConvId, targetId, nextText);
+    await editTurnPrompt(activeConvId, targetId, nextText, {
+      attachments: editingAttachments,
+      quotedReply: editingQuotedReply,
+    });
   }, [activeConvId, editingTurnId, editingInitialText, editTurnPrompt, runningId]);
 
   const handleClosePreview = useCallback(() => {
@@ -2200,6 +2324,33 @@ export function ConversationStage() {
     [activeConvId, regenerateTurn]
   );
 
+  const handleQuoteReply = useCallback(
+    (turn: ChatTurn) => {
+      const prose = formatTurnProseForCopy(turn);
+      const excerpt = buildQuoteExcerpt(prose, 600);
+      if (!excerpt) {
+        showToast('该条回答暂无可引用的文本内容');
+        return;
+      }
+      setQuotedReply({
+        turnId: turn.id,
+        role: 'assistant',
+        excerpt,
+        isPartialSelection: false,
+      });
+    },
+    [setQuotedReply, showToast]
+  );
+
+  useEffect(() => {
+    if (!pendingEditTurnId) return;
+    const target = turnsRefForJump.current.find((t) => t.id === pendingEditTurnId);
+    requestEditTurn(null);
+    if (target) {
+      startEditTurn(target);
+    }
+  }, [pendingEditTurnId, requestEditTurn, startEditTurn]);
+
   const handleOpenProviderSettings = useCallback(() => {
     openSettings('providers');
   }, [openSettings]);
@@ -2211,6 +2362,9 @@ export function ConversationStage() {
   useEffect(() => {
     setEditingTurnId(null);
     setPreviewAttachment(null);
+    quoteHighlightCleanupRef.current?.();
+    quoteHighlightCleanupRef.current = null;
+    setNavHighlight(null);
   }, [activeConvId]);
 
   useEffect(() => {
@@ -2294,7 +2448,7 @@ export function ConversationStage() {
             turnHeightCacheRef={turnHeightCacheRef}
             recordMeasuredTurnHeights={recordMeasuredTurnHeights}
             streamActionsRef={streamActionsRef}
-            navHighlightTurnId={navHighlightTurnId}
+            navHighlight={navHighlight}
             editingTurnId={editingTurnId}
             isRunning={Boolean(runningId)}
             copiedCodeId={copiedCodeId}
@@ -2317,6 +2471,8 @@ export function ConversationStage() {
             onResolveApproval={handleResolveApproval}
             onResolveQuestion={handleResolveQuestion}
             onRegenerate={handleRegenerateTurn}
+            onQuoteReply={handleQuoteReply}
+            onJumpToQuote={handleJumpToQuote}
             onOpenProviderSettings={handleOpenProviderSettings}
           />
         )}
@@ -2346,7 +2502,13 @@ export function ConversationStage() {
         />
       )}
 
-      {!isEmpty && <ComposerIsland showScrollDown={showScrollDown} onScrollToLatest={scrollToLatest} />}
+      {!isEmpty && (
+        <ComposerIsland
+          showScrollDown={showScrollDown}
+          onScrollToLatest={scrollToLatest}
+          onJumpToQuote={handleJumpToQuote}
+        />
+      )}
 
       <AttachmentPreviewModal attachment={previewAttachment} onClose={handleClosePreview} />
     </div>
@@ -2355,25 +2517,6 @@ export function ConversationStage() {
 
 function isProviderAuthError(msg?: string): boolean {
   return Boolean(msg && /API Key|密钥|认证失败|401|未配置|Unauthorized|invalid_api_key/i.test(msg));
-}
-
-function formatTurnProseForCopy(turn: ChatTurn): string {
-  const parts: string[] = [];
-  if (turn.proseParagraphs) parts.push(...turn.proseParagraphs);
-  if (turn.proseHeading) parts.push(`## ${turn.proseHeading}`);
-  if (turn.proseBullets) {
-    parts.push(...turn.proseBullets.map((b) => `- **${b.bold}**：${b.body}`));
-  }
-  const blockProse = (turn.blocks ?? [])
-    .filter((b): b is Extract<typeof b, { kind: 'prose' }> => b.kind === 'prose')
-    .map((b) => b.text)
-    .filter((t) => t.length > 0);
-  if (blockProse.length > 0) {
-    parts.push(blockProse.join('\n\n'));
-  } else if (turn.streamChunks?.length) {
-    parts.push(turn.streamChunks.join(''));
-  }
-  return parts.join('\n\n');
 }
 
 const CompactionBannerItem = memo(function CompactionBannerItem({
@@ -2474,13 +2617,525 @@ const InteractiveSurfaceStack = memo(function InteractiveSurfaceStack({
   );
 });
 
+const EMPTY_PRIOR_TURNS: readonly ChatTurn[] = [];
+
+function getEditExtBadgeClass(ext: string): string {
+  const lower = ext.toLowerCase();
+  if (lower === 'pdf') return 'attach-badge pdf';
+  if (lower === 'pptx' || lower === 'ppt') return 'attach-badge pptx';
+  if (lower === 'docx' || lower === 'docm' || lower === 'doc') return 'attach-badge docx';
+  if (lower === 'xlsx' || lower === 'xlsm' || lower === 'xls') return 'attach-badge xlsx';
+  if (lower === 'md' || lower === 'markdown') return 'attach-badge md';
+  if (lower === 'css' || lower === 'scss') return 'attach-badge css';
+  if (lower === 'png' || lower === 'jpg' || lower === 'jpeg' || lower === 'webp' || lower === 'svg') {
+    return 'attach-badge img';
+  }
+  return 'attach-badge md';
+}
+
+interface UserMessageEditCardProps {
+  turnId: string;
+  priorTurns: readonly ChatTurn[];
+  subsequentTurnsCount: number;
+  isRunning: boolean;
+  editingInitialText: string;
+  editingHasText: boolean;
+  editTextareaRef: RefObject<HTMLTextAreaElement | null>;
+  editComposingRef: MutableRefObject<boolean>;
+  onEditHasTextChange: (hasText: boolean) => void;
+  onSyncEditTextareaHeight: (growOnly?: boolean) => void;
+  onCancelEdit: () => void;
+  onSubmitEdit: () => Promise<void>;
+  onPreviewAttachment: (att: AttachmentItem) => void;
+  onJumpToQuote: (quote: QuotedReplyRef) => void;
+}
+
+const UserMessageEditCard = memo(function UserMessageEditCard({
+  turnId,
+  priorTurns,
+  subsequentTurnsCount,
+  isRunning,
+  editingInitialText,
+  editingHasText,
+  editTextareaRef,
+  editComposingRef,
+  onEditHasTextChange,
+  onSyncEditTextareaHeight,
+  onCancelEdit,
+  onSubmitEdit,
+  onPreviewAttachment,
+  onJumpToQuote,
+}: UserMessageEditCardProps) {
+  const editingAttachments = useAppStore((s) => s.editingAttachments);
+  const editingQuotedReply = useAppStore((s) => s.editingQuotedReply);
+  const editingFocusNonce = useAppStore((s) => s.editingFocusNonce);
+  const setEditingQuotedReply = useAppStore((s) => s.setEditingQuotedReply);
+  const removeEditAttachment = useAppStore((s) => s.removeEditAttachment);
+  const ingestEditAttachmentFiles = useAppStore((s) => s.ingestEditAttachmentFiles);
+  const activeProjectId = useAppStore((s) => s.activeProjectId);
+  const projects = useAppStore((s) => s.projects);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const quotePickerRef = useRef<HTMLDivElement | null>(null);
+  const suggestItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const [quotePickerOpen, setQuotePickerOpen] = useState(false);
+  const [mentionTrigger, setMentionTrigger] = useState<{
+    query: string;
+    tokenStart: number;
+    caretPos: number;
+  } | null>(null);
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const [suggestIdx, setSuggestIdx] = useState(0);
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
+  const canMentionWorkspace = Boolean(activeProject?.rootPath && window.quietAgent?.listWorkspaceFiles);
+
+  const priorAssistantTurns = useMemo(() => {
+    const out: Array<{ turnNumber: number; turnId: string; excerpt: string }> = [];
+    for (let i = priorTurns.length - 1; i >= 0; i--) {
+      const t = priorTurns[i]!;
+      if (t.status === 'streaming') continue;
+      const prose = formatTurnProseForCopy(t);
+      const excerpt = buildQuoteExcerpt(prose, 240);
+      if (excerpt) {
+        out.push({ turnNumber: i + 1, turnId: t.id, excerpt });
+      }
+    }
+    return out;
+  }, [priorTurns]);
+
+  useEffect(() => {
+    if (editingFocusNonce === 0) return;
+    const rafId = requestAnimationFrame(() => {
+      const ta = editTextareaRef.current;
+      if (!ta || document.activeElement === ta) return;
+      ta.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [editingFocusNonce, editTextareaRef]);
+
+  useEffect(() => {
+    if (!quotePickerOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (quotePickerRef.current && !quotePickerRef.current.contains(e.target as Node)) {
+        setQuotePickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [quotePickerOpen]);
+
+  useEffect(() => {
+    if (!mentionTrigger || !canMentionWorkspace) {
+      setWorkspaceFiles([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void window.quietAgent
+        ?.listWorkspaceFiles?.(activeProjectId, mentionTrigger.query)
+        .then((files) => {
+          if (!cancelled) {
+            setWorkspaceFiles(files);
+            setSuggestIdx(0);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setWorkspaceFiles([]);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [mentionTrigger, canMentionWorkspace, activeProjectId]);
+
+  const showSuggestPopover = Boolean(mentionTrigger && workspaceFiles.length > 0);
+
+  useEffect(() => {
+    if (!showSuggestPopover) return;
+    suggestItemRefs.current[suggestIdx]?.scrollIntoView({ block: 'nearest' });
+  }, [suggestIdx, showSuggestPopover]);
+
+  const updateMentionFromTextarea = (ta: HTMLTextAreaElement) => {
+    if (!canMentionWorkspace) {
+      if (mentionTrigger) setMentionTrigger(null);
+      return;
+    }
+    const caret = ta.selectionStart ?? ta.value.length;
+    const beforeCaret = ta.value.slice(0, caret);
+    const match = /(?:^|\s)@([^\s@]*)$/.exec(beforeCaret);
+    if (!match) {
+      if (mentionTrigger) setMentionTrigger(null);
+      return;
+    }
+    const tokenStart = beforeCaret.lastIndexOf('@');
+    setMentionTrigger({
+      query: match[1]!.toLowerCase(),
+      tokenStart,
+      caretPos: caret,
+    });
+  };
+
+  const applyMention = (filePath: string) => {
+    const ta = editTextareaRef.current;
+    if (!ta || !mentionTrigger) return;
+    const before = ta.value.slice(0, mentionTrigger.tokenStart);
+    const after = ta.value.slice(mentionTrigger.caretPos);
+    const inserted = `@${filePath} `;
+    ta.value = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(nextCaret, nextCaret);
+    setMentionTrigger(null);
+    onEditHasTextChange(Boolean(ta.value.trim()));
+    onSyncEditTextareaHeight(false);
+  };
+
+  const handleInsertAtSign = () => {
+    const ta = editTextareaRef.current;
+    if (!ta) return;
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? start;
+    const prevChar = start > 0 ? ta.value[start - 1] : '';
+    const prefix = prevChar && !/\s/.test(prevChar) ? ' @' : '@';
+    const nextVal = `${ta.value.slice(0, start)}${prefix}${ta.value.slice(end)}`;
+    ta.value = nextVal;
+    const nextCaret = start + prefix.length;
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(nextCaret, nextCaret);
+    onEditHasTextChange(Boolean(nextVal.trim()));
+    onSyncEditTextareaHeight(false);
+    updateMentionFromTextarea(ta);
+  };
+
+  return (
+    <div className="user-edit-card">
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          void ingestEditAttachmentFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      {showSuggestPopover && (
+        <div
+          className="user-edit-suggest-popover elevated-popover"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="composer-suggest-head">
+            <span>引用工作区文件</span>
+            <span className="mono">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
+          </div>
+          {workspaceFiles.map((filePath, idx) => (
+            <button
+              key={filePath}
+              ref={(el) => {
+                suggestItemRefs.current[idx] = el;
+              }}
+              type="button"
+              className={`composer-suggest-item${idx === suggestIdx ? ' active' : ''}`}
+              onMouseEnter={() => setSuggestIdx(idx)}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyMention(filePath)}
+            >
+              <span className="composer-suggest-item-left">
+                <FileCode2 size={13.5} strokeWidth={1.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                <span className="mono truncate">{filePath}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {editingQuotedReply && (
+        <div className="user-edit-quote">
+          <button
+            type="button"
+            className="user-edit-quote-body"
+            title="点击定位到原消息"
+            onClick={() => onJumpToQuote(editingQuotedReply)}
+          >
+            <span className="user-edit-quote-bar" aria-hidden="true" />
+            <span className="user-edit-quote-content">
+              <span className="user-edit-quote-head">
+                <Reply size={11} strokeWidth={1.8} aria-hidden="true" />
+                <span>
+                  {editingQuotedReply.isPartialSelection ? '引用回复 · 选中片段' : '引用回复 · AI 回答'}
+                </span>
+              </span>
+              <span className="user-edit-quote-excerpt">{editingQuotedReply.excerpt}</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            className="user-edit-quote-dismiss"
+            title="取消引用"
+            aria-label="取消引用"
+            onClick={() => setEditingQuotedReply(null)}
+          >
+            <X size={12.5} strokeWidth={1.8} />
+          </button>
+        </div>
+      )}
+
+      {editingAttachments.length > 0 && (
+        <div className="user-edit-attachments">
+          {editingAttachments.map((att) => {
+            const isPreviewable = Boolean(
+              att.imageDataUrl ||
+                att.textContent !== undefined ||
+                (att.pageImages && att.pageImages.length > 0)
+            );
+            return (
+              <div
+                key={att.id}
+                className={`user-edit-att-chip${isPreviewable ? ' is-previewable' : ''}`}
+                title={isPreviewable ? `${att.name}（点击预览）` : att.name}
+              >
+                <button
+                  type="button"
+                  className="user-edit-att-main"
+                  disabled={!isPreviewable}
+                  onClick={() => {
+                    if (isPreviewable) onPreviewAttachment(att);
+                  }}
+                >
+                  {att.imageDataUrl ? (
+                    <img src={att.imageDataUrl} alt={att.name} className="user-edit-att-thumb" />
+                  ) : (
+                    <span className={getEditExtBadgeClass(att.extLabel)}>{att.extLabel}</span>
+                  )}
+                  <span className="truncate">{att.name}</span>
+                </button>
+                <button
+                  type="button"
+                  className="user-edit-att-remove"
+                  title="移除附件"
+                  aria-label={`移除附件 ${att.name}`}
+                  onClick={() => removeEditAttachment(att.id)}
+                >
+                  <X size={11.5} strokeWidth={2} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <textarea
+        key={turnId}
+        ref={editTextareaRef}
+        className="user-edit-textarea"
+        rows={2}
+        defaultValue={editingInitialText}
+        placeholder={
+          canMentionWorkspace
+            ? '修改消息内容，@ 引用工作区文件，或粘贴图片/附件…'
+            : '修改消息内容，或粘贴图片/附件…'
+        }
+        onPaste={(e) => {
+          const pastedFiles = e.clipboardData?.files;
+          if (pastedFiles && pastedFiles.length > 0) {
+            e.preventDefault();
+            void ingestEditAttachmentFiles(pastedFiles);
+          }
+        }}
+        onClick={(e) => updateMentionFromTextarea(e.currentTarget)}
+        onKeyUp={(e) => {
+          if (
+            e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight' ||
+            e.key === 'Home' ||
+            e.key === 'End'
+          ) {
+            updateMentionFromTextarea(e.currentTarget);
+          }
+        }}
+        onCompositionStart={() => {
+          editComposingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          editComposingRef.current = false;
+          onEditHasTextChange(Boolean(e.currentTarget.value.trim()));
+          onSyncEditTextareaHeight(false);
+          updateMentionFromTextarea(e.currentTarget);
+        }}
+        onBlur={() => {
+          editComposingRef.current = false;
+        }}
+        onChange={(e) => {
+          const nativeComposing = Boolean(
+            (e.nativeEvent as InputEvent | undefined)?.isComposing
+          );
+          if (editComposingRef.current || nativeComposing) {
+            onSyncEditTextareaHeight(true);
+            return;
+          }
+          onEditHasTextChange(Boolean(e.target.value.trim()));
+          onSyncEditTextareaHeight(false);
+          updateMentionFromTextarea(e.target);
+        }}
+        onKeyDown={(e) => {
+          const composing =
+            editComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
+          if (showSuggestPopover && !composing) {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              setMentionTrigger(null);
+              return;
+            }
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              setSuggestIdx((i) => (i + 1) % workspaceFiles.length);
+              return;
+            }
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              setSuggestIdx((i) => (i - 1 + workspaceFiles.length) % workspaceFiles.length);
+              return;
+            }
+            if (e.key === 'Enter' || e.key === 'Tab') {
+              e.preventDefault();
+              const picked = workspaceFiles[suggestIdx];
+              if (picked) applyMention(picked);
+              return;
+            }
+          }
+          if (e.key === 'Escape' && !composing) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (quotePickerOpen) {
+              setQuotePickerOpen(false);
+              return;
+            }
+            onCancelEdit();
+            return;
+          }
+          if (e.key === 'Enter' && !e.shiftKey && !composing) {
+            e.preventDefault();
+            void onSubmitEdit();
+          }
+        }}
+      />
+
+      {subsequentTurnsCount > 0 && (
+        <div className="user-edit-rollback-note">
+          保存后将重新生成并替换后续 {subsequentTurnsCount} 轮 · Esc 取消
+        </div>
+      )}
+
+      <div className="user-edit-footer">
+        <div className="user-edit-tools" ref={quotePickerRef}>
+          <button
+            type="button"
+            className="user-edit-tool-btn"
+            title="添加文件或图片附件"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Paperclip size={12.5} strokeWidth={1.6} />
+            <span>添加文件</span>
+          </button>
+
+          {canMentionWorkspace && (
+            <button
+              type="button"
+              className="user-edit-tool-btn"
+              title="引用工作区文件 (@)"
+              onClick={handleInsertAtSign}
+            >
+              <AtSign size={12.5} strokeWidth={1.6} />
+              <span>引用文件</span>
+            </button>
+          )}
+
+          {priorAssistantTurns.length > 0 && (
+            <div className="user-edit-quote-anchor">
+              <button
+                type="button"
+                className={`user-edit-tool-btn${quotePickerOpen ? ' active' : ''}`}
+                title="引用或更换之前的 AI 回答"
+                onClick={() => setQuotePickerOpen((v) => !v)}
+              >
+                <Reply size={12.5} strokeWidth={1.6} />
+                <span>{editingQuotedReply ? '更换引用' : '添加引用'}</span>
+              </button>
+
+              {quotePickerOpen && (
+                <div className="user-edit-quote-popover elevated-popover" role="menu">
+                  <div className="composer-suggest-head">
+                    <span>选择要引用的 AI 回答</span>
+                  </div>
+                  <div className="user-edit-quote-list">
+                    {priorAssistantTurns.map((item) => {
+                      const isSelected = editingQuotedReply?.turnId === item.turnId;
+                      return (
+                        <button
+                          key={item.turnId}
+                          type="button"
+                          className={`user-edit-quote-option${isSelected ? ' active' : ''}`}
+                          onClick={() => {
+                            setEditingQuotedReply({
+                              turnId: item.turnId,
+                              role: 'assistant',
+                              excerpt: item.excerpt,
+                              isPartialSelection: false,
+                            });
+                            setQuotePickerOpen(false);
+                          }}
+                        >
+                          <span className="user-edit-quote-opt-meta mono">#{item.turnNumber}</span>
+                          <span className="user-edit-quote-opt-text truncate">{item.excerpt}</span>
+                          {isSelected && <Check size={12.5} strokeWidth={2} style={{ color: 'var(--accent)', flexShrink: 0 }} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="user-edit-quote-tip">
+                    也可直接选中上方回答文字，右键「引用回复选中内容」
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="user-edit-actions">
+          <button
+            type="button"
+            className="btn-ghost user-edit-cancel"
+            onClick={onCancelEdit}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn-primary user-edit-submit"
+            disabled={(!editingHasText && editingAttachments.length === 0) || isRunning}
+            onClick={() => void onSubmitEdit()}
+          >
+            保存并发送
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 interface TurnRowProps {
   turn: ChatTurn;
   subsequentTurnsCount: number;
   isSupersededTodo?: boolean;
   lateHydrated?: boolean;
   isNavTarget: boolean;
+  isAssistantNavTarget: boolean;
   isEditing: boolean;
+  priorTurns: readonly ChatTurn[];
   isRunning: boolean;
   copiedCode: boolean;
   copiedTurn: boolean;
@@ -2509,6 +3164,8 @@ interface TurnRowProps {
     resolution: UserQuestionResolution
   ) => void;
   onRegenerate: (turnId: string) => void;
+  onQuoteReply: (turn: ChatTurn) => void;
+  onJumpToQuote: (quote: QuotedReplyRef) => void;
   onOpenProviderSettings: () => void;
 }
 
@@ -2518,7 +3175,9 @@ const TurnRow = memo(function TurnRow({
   isSupersededTodo = false,
   lateHydrated = false,
   isNavTarget,
+  isAssistantNavTarget,
   isEditing,
+  priorTurns,
   isRunning,
   copiedCode,
   copiedTurn,
@@ -2540,6 +3199,8 @@ const TurnRow = memo(function TurnRow({
   onResolveApproval,
   onResolveQuestion,
   onRegenerate,
+  onQuoteReply,
+  onJumpToQuote,
   onOpenProviderSettings,
 }: TurnRowProps) {
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
@@ -2663,7 +3324,7 @@ const TurnRow = memo(function TurnRow({
   );
 
   return (
-    <div className={`turn${lateHydrated ? ' is-late-hydrated' : ''}`} data-turn-id={turn.id}>
+    <div className={`turn${lateHydrated ? ' is-late-hydrated' : ''}${isAssistantNavTarget ? ' is-assistant-nav-target' : ''}`} data-turn-id={turn.id}>
       {turn.compactionsBefore?.map((banner) => (
         <CompactionBannerItem
           key={banner.id}
@@ -2684,94 +3345,22 @@ const TurnRow = memo(function TurnRow({
           }}
         >
           {isEditing ? (
-            <div className="user-edit-card">
-              {turn.attachments && turn.attachments.length > 0 && (
-                <div className="user-edit-attachments">
-                  <span className="user-edit-att-label">
-                    <Paperclip size={11.5} strokeWidth={1.7} />
-                    <span>保留原有 {turn.attachments.length} 个附件：</span>
-                  </span>
-                  <div className="user-edit-att-pills">
-                    {turn.attachments.map((att) => (
-                      <span key={att.id} className="user-edit-att-pill truncate" title={att.name}>
-                        {att.name}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-              <textarea
-                key={turn.id}
-                ref={editTextareaRef}
-                className="user-edit-textarea"
-                rows={2}
-                defaultValue={editingInitialText}
-                placeholder="修改消息内容…"
-                onCompositionStart={() => {
-                  editComposingRef.current = true;
-                }}
-                onCompositionEnd={(e) => {
-                  editComposingRef.current = false;
-                  onEditHasTextChange(Boolean(e.currentTarget.value.trim()));
-                  onSyncEditTextareaHeight(false);
-                }}
-                onBlur={() => {
-                  editComposingRef.current = false;
-                }}
-                onChange={(e) => {
-                  const nativeComposing = Boolean(
-                    (e.nativeEvent as InputEvent | undefined)?.isComposing
-                  );
-                  if (editComposingRef.current || nativeComposing) {
-                    onSyncEditTextareaHeight(true);
-                    return;
-                  }
-                  onEditHasTextChange(Boolean(e.target.value.trim()));
-                  onSyncEditTextareaHeight(false);
-                }}
-                onKeyDown={(e) => {
-                  const composing =
-                    editComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
-                  if (e.key === 'Escape' && !composing) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onCancelEdit();
-                    return;
-                  }
-                  if (e.key === 'Enter' && !e.shiftKey && !composing) {
-                    e.preventDefault();
-                    void onSubmitEdit();
-                  }
-                }}
-              />
-              <div className="user-edit-footer">
-                <span className="user-edit-hint">
-                  {subsequentTurnsCount > 0
-                    ? `保存后将重新生成并替换后续 ${subsequentTurnsCount} 轮 · Esc 取消`
-                    : 'Enter 发送 · Shift+Enter 换行 · Esc 取消'}
-                </span>
-                <div className="user-edit-actions">
-                  <button
-                    type="button"
-                    className="btn-ghost user-edit-cancel"
-                    onClick={onCancelEdit}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-primary user-edit-submit"
-                    disabled={
-                      (!editingHasText && !(turn.attachments && turn.attachments.length > 0)) ||
-                      isRunning
-                    }
-                    onClick={() => void onSubmitEdit()}
-                  >
-                    保存并发送
-                  </button>
-                </div>
-              </div>
-            </div>
+            <UserMessageEditCard
+              turnId={turn.id}
+              priorTurns={priorTurns}
+              subsequentTurnsCount={subsequentTurnsCount}
+              isRunning={isRunning}
+              editingInitialText={editingInitialText}
+              editingHasText={editingHasText}
+              editTextareaRef={editTextareaRef}
+              editComposingRef={editComposingRef}
+              onEditHasTextChange={onEditHasTextChange}
+              onSyncEditTextareaHeight={onSyncEditTextareaHeight}
+              onCancelEdit={onCancelEdit}
+              onSubmitEdit={onSubmitEdit}
+              onPreviewAttachment={onPreviewAttachment}
+              onJumpToQuote={onJumpToQuote}
+            />
           ) : (
             <>
               {turn.attachments && turn.attachments.length > 0 && (
@@ -2815,6 +3404,25 @@ const TurnRow = memo(function TurnRow({
                     )
                   )}
                 </div>
+              )}
+              {turn.quotedReply && (
+                <button
+                  type="button"
+                  className="user-quote-card"
+                  title="点击定位到原消息"
+                  onClick={() => onJumpToQuote(turn.quotedReply!)}
+                >
+                  <span className="user-quote-bar" aria-hidden="true" />
+                  <span className="user-quote-content">
+                    <span className="user-quote-head">
+                      <Reply size={11} strokeWidth={1.8} aria-hidden="true" />
+                      <span>
+                        {turn.quotedReply.isPartialSelection ? '引用片段' : '引用 AI 回答'}
+                      </span>
+                    </span>
+                    <span className="user-quote-excerpt">{turn.quotedReply.excerpt}</span>
+                  </span>
+                </button>
               )}
               {turn.userText && (
                 <div
@@ -3146,7 +3754,8 @@ const TurnRow = memo(function TurnRow({
                   <span className="mono">{turn.codeBlock.title}</span>
                   <button
                     type="button"
-                    className="btn-ghost"
+                    className={`btn-ghost${copiedCode ? ' is-copied' : ''}`}
+                    title={copiedCode ? '已复制' : '复制代码'}
                     style={{ height: 22, fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}
                     onClick={() => void onCopyText(turn.codeBlock!.code, { kind: 'code', id: turn.id })}
                   >
@@ -3217,6 +3826,15 @@ const TurnRow = memo(function TurnRow({
       {/* Subtle Message Footer Actions */}
       {turn.status !== 'streaming' && (
         <div className="msg-actions">
+          <button
+            type="button"
+            className="msg-action-btn"
+            title="引用回复"
+            aria-label="引用回复"
+            onClick={() => onQuoteReply(turn)}
+          >
+            <Reply size={15} strokeWidth={1.5} />
+          </button>
           <button
             type="button"
             className="msg-action-btn"

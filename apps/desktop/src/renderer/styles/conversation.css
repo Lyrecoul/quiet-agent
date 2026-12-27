@@ -279,35 +279,131 @@ body.sticky-prompt-mode .turn:not(:last-child):not(.turn-deferred) .agent-prose 
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 6px 10px;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
+}
+.user-edit-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 220px;
+  height: 26px;
+  padding: 0 4px 0 6px;
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
   font-size: 11.5px;
-  color: var(--text-muted);
+  transition: background var(--duration-fast), border-color var(--duration-fast);
 }
-.user-edit-att-label {
+.user-edit-att-chip.is-previewable:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-default);
+}
+.user-edit-att-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+.user-edit-att-main:disabled {
+  cursor: default;
+}
+.user-edit-att-thumb {
+  width: 16px;
+  height: 16px;
+  object-fit: cover;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.user-edit-att-remove {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.user-edit-att-remove:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+.user-edit-quote {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 6px 5px 8px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
+  border: 1px solid var(--border-subtle);
+}
+.user-edit-quote-body {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+  padding: 2px 4px 2px 0;
+  border-radius: var(--radius-xs);
+  transition: background var(--duration-fast);
+}
+.user-edit-quote-body:hover {
+  background: color-mix(in srgb, var(--bg-surface-hover) 72%, transparent);
+}
+.user-edit-quote-bar {
+  width: 2.5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.user-edit-quote-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.user-edit-quote-head {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
-}
-.user-edit-att-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  min-width: 0;
-}
-.user-edit-att-pill {
-  max-width: 180px;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
   font-size: 11px;
-  font-family: var(--font-mono);
+  font-weight: 500;
+  color: var(--accent);
+  line-height: 1.2;
+}
+.user-edit-quote-excerpt {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.user-edit-quote-dismiss {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.user-edit-quote-dismiss:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
 }
 .user-attachments {
   display: flex;
@@ -579,12 +675,32 @@ body.sticky-prompt-mode .turn:not(:last-child):not(.turn-deferred) .agent-prose 
 
 /* Inline Paper-Editorial User Prompt Editor */
 .user-edit-card {
+  position: relative;
   width: 100%;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
-  border-radius: 16px;
+  border-radius: var(--radius-lg);
   padding: 12px 14px 10px;
   box-shadow: var(--shadow-sm);
+}
+.user-edit-suggest-popover {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: calc(100% + 6px);
+  max-height: 220px;
+  overflow-y: auto;
+  border-radius: var(--radius-md);
+  padding: 6px;
+  z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.user-edit-rollback-note {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 .user-edit-textarea {
   display: block;
@@ -607,10 +723,85 @@ body.sticky-prompt-mode .turn:not(:last-child):not(.turn-deferred) .agent-prose 
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
+}
+.user-edit-tools {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.user-edit-tool-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.user-edit-tool-btn:hover,
+.user-edit-tool-btn.active {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+.user-edit-quote-anchor {
+  position: relative;
+  display: inline-flex;
+}
+.user-edit-quote-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  width: min(360px, calc(100vw - 64px));
+  border-radius: var(--radius-md);
+  padding: 6px;
+  z-index: var(--z-popover);
+}
+.user-edit-quote-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.user-edit-quote-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-primary);
+  text-align: left;
+  transition: background var(--duration-fast);
+}
+.user-edit-quote-option:hover,
+.user-edit-quote-option.active {
+  background: var(--bg-surface-hover);
+}
+.user-edit-quote-opt-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.user-edit-quote-opt-text {
+  min-width: 0;
+  flex: 1;
+}
+.user-edit-quote-tip {
+  margin-top: 4px;
+  padding: 5px 8px 2px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
 }
 .user-edit-hint {
   font-size: 11.5px;
@@ -2286,6 +2477,11 @@ button.trace-web-item-title:hover {
     opacity var(--duration-base) var(--ease-out);
 }
 .btn-ghost:hover:not(:disabled) { background: var(--bg-surface-hover); color: var(--text-primary); }
+.btn-ghost.is-copied,
+.btn-ghost.is-copied:hover:not(:disabled) {
+  color: var(--status-success);
+  background: color-mix(in srgb, var(--status-success) 10%, transparent);
+}
 .btn-subtle {
   height: 28px;
   padding: 0 11px;
@@ -2721,7 +2917,7 @@ button.trace-web-item-title:hover {
   display: inline-block;
   padding: 0 3px;
   margin: 0 1px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   user-select: all;
   -webkit-user-select: all;
   -webkit-user-drag: none;
@@ -2758,7 +2954,7 @@ button.trace-web-item-title:hover {
 .math-block-inner {
   display: inline-block;
   padding: 4px 12px;
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   user-select: all;
   -webkit-user-select: all;
   -webkit-user-drag: none;
@@ -3732,6 +3928,96 @@ button.trace-web-item-title:hover {
 }
 .user-bubble.is-nav-target {
   animation: navTargetFlash 900ms var(--ease-out);
+}
+.turn.is-assistant-nav-target .agent-prose {
+  border-radius: var(--radius-sm);
+  animation: quoteTurnPulse 1100ms var(--ease-out);
+}
+@keyframes quoteTurnPulse {
+  0% { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  100% { background: transparent; }
+}
+
+/* Precise Rounded Quote Excerpt Highlight Overlay */
+.quote-jump-highlight-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 4;
+}
+.quote-jump-highlight-pill {
+  position: absolute;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+  pointer-events: none;
+  animation: quoteExcerptFlash 1850ms var(--ease-out) forwards;
+}
+@keyframes quoteExcerptFlash {
+  0% { opacity: 0; }
+  10% { opacity: 1; }
+  62% { opacity: 0.92; }
+  100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .quote-jump-highlight-pill {
+    animation-duration: 1200ms;
+  }
+}
+
+/* Telegram-style Quoted Reply Card on User Messages */
+.user-quote-card {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  align-self: flex-end;
+  max-width: min(100%, 460px);
+  padding: 6px 11px 6px 8px;
+  margin-bottom: 5px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-surface) 76%, transparent);
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+  transition: background var(--duration-fast), border-color var(--duration-fast);
+}
+.user-quote-card:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-default);
+}
+.user-quote-bar {
+  width: 2.5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.user-quote-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.user-quote-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  line-height: 1.2;
+}
+.user-quote-excerpt {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
 }
 
 /* =========================================================================

@@ -83,9 +83,15 @@ export function buildUserMessageTextWithAttachments(
   item: UserMessageItem,
   supportsVision: boolean
 ): string {
+  const quoteExcerpt = item.quotedReply?.excerpt?.trim() ?? '';
+  const quoteBlock = quoteExcerpt
+    ? `<quoted_reply source="${item.quotedReply?.role === 'user' ? 'user_message' : 'assistant_reply'}" scope="${item.quotedReply?.isPartialSelection ? 'selection' : 'full_reply'}">\n${quoteExcerpt}\n</quoted_reply>`
+    : '';
+
   const attachments = item.attachments ?? [];
   if (attachments.length === 0) {
-    return item.text;
+    if (!quoteBlock) return item.text;
+    return item.text.trim() ? `${quoteBlock}\n\n${item.text}` : quoteBlock;
   }
 
   const blocks: string[] = [];
@@ -148,7 +154,7 @@ export function buildUserMessageTextWithAttachments(
 
   const baseText = item.text.trim();
   if (blocks.length === 0) {
-    return baseText || '请查看并分析附件中的图片内容。';
+    return [quoteBlock, baseText || '请查看并分析附件中的图片内容。'].filter(Boolean).join('\n\n');
   }
-  return baseText ? `${baseText}\n\n${blocks.join('\n\n')}` : blocks.join('\n\n');
+  return [quoteBlock, baseText, ...blocks].filter(Boolean).join('\n\n');
 }

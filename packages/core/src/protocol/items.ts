@@ -1,4 +1,4 @@
-import type { AttachmentItem } from './domain.js';
+import type { AttachmentItem, QuotedReplyRef } from './domain.js';
 import type { ProviderProtocol, SandboxBackend } from './models.js';
 import type { ToolRiskLevel } from '../tools/types.js';
 
@@ -45,6 +45,8 @@ export interface UserMessageItem extends BaseConversationItem {
   attachmentIds: string[];
   /** Full attachment payloads persisted alongside the user message. */
   attachments?: AttachmentItem[];
+  /** Optional Telegram-style quoted reply reference to a prior message/selection. */
+  quotedReply?: QuotedReplyRef;
 }
 
 export interface ReasoningItem extends BaseConversationItem {

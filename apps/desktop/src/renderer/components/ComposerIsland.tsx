@@ -12,13 +12,14 @@ import {
   Monitor,
   Pencil,
   Plus,
+  Reply,
   ShieldCheck,
   ShieldOff,
   Sparkles,
   Square,
   X,
 } from 'lucide-react';
-import { DEFAULT_SANDBOX_POLICY, formatComplexityReasons, type AttachmentItem } from '@quiet-agent/core';
+import { DEFAULT_SANDBOX_POLICY, formatComplexityReasons, type AttachmentItem, type QuotedReplyRef } from '@quiet-agent/core';
 import { useAppStore, type QueuedMessage } from '../store/useAppStore';
 import { useOfficeCaret } from '../hooks/useOfficeCaret';
 import { formatAttachmentSize } from '../utils/attachments';
@@ -34,6 +35,7 @@ interface ComposerIslandProps {
   centered?: boolean;
   showScrollDown: boolean;
   onScrollToLatest: () => void;
+  onJumpToQuote?: (quote: QuotedReplyRef) => void;
 }
 
 interface SlashCommandDef {
@@ -65,9 +67,12 @@ function getExtBadgeClass(ext: string): string {
   return 'attach-badge md';
 }
 
-export const ComposerIsland = memo(function ComposerIsland({ centered = false, showScrollDown, onScrollToLatest }: ComposerIslandProps) {
+export const ComposerIsland = memo(function ComposerIsland({ centered = false, showScrollDown, onScrollToLatest, onJumpToQuote }: ComposerIslandProps) {
   const draft = useAppStore((s) => s.draft);
   const setDraft = useAppStore((s) => s.setDraft);
+  const quotedReply = useAppStore((s) => s.quotedReply);
+  const clearQuotedReply = useAppStore((s) => s.clearQuotedReply);
+  const composerFocusNonce = useAppStore((s) => s.composerFocusNonce);
   const attachments = useAppStore((s) => s.attachments);
   const ingestAttachmentFiles = useAppStore((s) => s.ingestAttachmentFiles);
   const removeAttachment = useAppStore((s) => s.removeAttachment);
@@ -479,6 +484,13 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
     return () => cancelAnimationFrame(rafId);
   }, [centered, activeConvId, focusComposer]);
 
+  // Focus composer immediately when user triggers quote-reply (button or right-click)
+  useEffect(() => {
+    if (composerFocusNonce === 0) return;
+    const rafId = requestAnimationFrame(() => focusComposer(true));
+    return () => cancelAnimationFrame(rafId);
+  }, [composerFocusNonce, focusComposer]);
+
   // Auto-focus composer when AI finishes responding (runningId: active -> null)
   useEffect(() => {
     const wasRunning = prevRunningIdRef.current !== null;
@@ -751,7 +763,11 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
             {activeQueue.map((q) => (
               <div key={q.id} className="composer-queue-item">
                 <span className="composer-queue-lead">
-                  <Clock size={12} strokeWidth={1.6} aria-hidden="true" />
+                  {q.quotedReply ? (
+                    <Reply size={12} strokeWidth={1.6} aria-hidden="true" style={{ color: 'var(--accent)' }} />
+                  ) : (
+                    <Clock size={12} strokeWidth={1.6} aria-hidden="true" />
+                  )}
                   <span className="composer-queue-text truncate">
                     {q.text || (q.attachments.length > 0 ? `附件（${q.attachments.length} 项）` : '')}
                   </span>
@@ -794,6 +810,53 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
             ))}
           </div>
         )}
+
+        {/* Telegram-style Quoted Reply Preview Bar */}
+        <AnimatePresence initial={false}>
+          {quotedReply && (
+            <motion.div
+              key="composer-quote-bar"
+              className="composer-quote-bar"
+              initial={{ opacity: 0, height: 0, y: 4 }}
+              animate={{ opacity: 1, height: 'auto', y: 0 }}
+              exit={{ opacity: 0, height: 0, y: -2 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+            >
+              <div className="composer-quote-inner">
+                <button
+                  type="button"
+                  className="composer-quote-body"
+                  title="点击定位到原消息"
+                  onClick={() => onJumpToQuote?.(quotedReply)}
+                >
+                  <span className="composer-quote-bar-accent" aria-hidden="true" />
+                  <span className="composer-quote-content">
+                    <span className="composer-quote-head">
+                      <Reply size={11.5} strokeWidth={1.8} aria-hidden="true" />
+                      <span>
+                        {quotedReply.isPartialSelection
+                          ? '引用回复 · 选中片段'
+                          : '引用回复 · AI 回答'}
+                      </span>
+                    </span>
+                    <span className="composer-quote-excerpt">
+                      {quotedReply.excerpt}
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="composer-quote-dismiss"
+                  title="取消引用 (Esc)"
+                  aria-label="取消引用"
+                  onClick={clearQuotedReply}
+                >
+                  <X size={13} strokeWidth={1.8} />
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Attachments row (Exact Expo-Out Height Shell + Dive-In Q-Bounce & FLIP Chips) */}
         <div className="composer-attachments-shell" ref={attachShellRef}>
@@ -876,9 +939,11 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
               rows={1}
               defaultValue={draft}
               placeholder={
-                agentMode === 'chat'
-                  ? '输入任何想法，粘贴图片或附件，/ 唤起快捷指令…'
-                  : '输入任务指令，@ 引用工作区文件，/ 唤起快捷指令…'
+                quotedReply
+                  ? '针对引用内容继续追问或补充…'
+                  : agentMode === 'chat'
+                    ? '输入任何想法，粘贴图片或附件，/ 唤起快捷指令…'
+                    : '输入任务指令，@ 引用工作区文件，/ 唤起快捷指令…'
               }
               onPaste={handlePaste}
               onCompositionStart={() => {
@@ -930,6 +995,12 @@ export const ComposerIsland = memo(function ComposerIsland({ centered = false, s
                     if (picked) void applySuggestion(picked);
                     return;
                   }
+                }
+                if (e.key === 'Escape' && !composing && !showSuggestPopover && quotedReply) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  clearQuotedReply();
+                  return;
                 }
                 if (e.key === 'Enter' && !e.shiftKey && !composing) {
                   e.preventDefault();

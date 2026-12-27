@@ -1331,7 +1331,9 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       node.nodeType === Node.ELEMENT_NODE &&
       ((node as Element).classList.contains('smooth-selection-layer') ||
         (node as Element).classList.contains('smooth-selection-origin') ||
-        (node as Element).classList.contains('smooth-selection-pill'));
+        (node as Element).classList.contains('smooth-selection-pill') ||
+        (node as Element).classList.contains('quote-jump-highlight-layer') ||
+        (node as Element).classList.contains('quote-jump-highlight-pill'));
 
     const isStreamingOverlayNode = (node: Node): boolean => {
       if (node.nodeType === Node.TEXT_NODE) return true;
@@ -1341,6 +1343,8 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         el.classList.contains('smooth-selection-layer') ||
         el.classList.contains('smooth-selection-origin') ||
         el.classList.contains('smooth-selection-pill') ||
+        el.classList.contains('quote-jump-highlight-layer') ||
+        el.classList.contains('quote-jump-highlight-pill') ||
         el.classList.contains('stream-chunk')
       );
     };

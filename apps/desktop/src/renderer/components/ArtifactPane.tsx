@@ -22,6 +22,7 @@ import { useTransientFlag } from '../hooks/useTransientFlag';
 import { MarkdownProse } from './MarkdownProse';
 import { CopyIconMorph } from './CopyIconMorph';
 import { HighlightedCode } from './HighlightedCode';
+import { writeTextToClipboard } from '../utils/clipboard';
 import { InteractiveChartCard } from './InteractiveChartCard';
 import { InteractiveWidgetCard } from './InteractiveWidgetCard';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -306,7 +307,7 @@ export const ArtifactPane = memo(function ArtifactPane() {
           // fallback to raw content
         }
       }
-      await navigator.clipboard.writeText(textToCopy);
+      await writeTextToClipboard(textToCopy);
       triggerCopiedDoc();
     } catch {
       showToast('复制失败');
@@ -316,7 +317,7 @@ export const ArtifactPane = memo(function ArtifactPane() {
   const handleCopyPath = async () => {
     if (!activeDoc?.filePath) return;
     try {
-      await navigator.clipboard.writeText(activeDoc.filePath);
+      await writeTextToClipboard(activeDoc.filePath);
       triggerCopiedPath();
     } catch {
       showToast('复制路径失败');

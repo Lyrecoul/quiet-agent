@@ -4,7 +4,7 @@ import { open as openFile, realpath, stat, unlink, writeFile } from 'node:fs/pro
 import { tmpdir, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain as electronIpcMain, Menu, nativeTheme, screen, session, shell, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeTheme, screen, session, shell, type IpcMainInvokeEvent } from 'electron';
 import {
   BackgroundTaskManager,
   type BackgroundTaskOutputSnapshot,
@@ -774,27 +774,6 @@ function createWindow(): BrowserWindow {
     });
   }
 
-  win.webContents.on('context-menu', (_event, params) => {
-    const hasSelection = params.selectionText.trim().length > 0;
-    if (!params.isEditable && !hasSelection) return;
-
-    const template: Electron.MenuItemConstructorOptions[] = params.isEditable
-      ? [
-          { label: '剪切', role: 'cut', enabled: params.editFlags.canCut },
-          { label: '复制', role: 'copy', enabled: params.editFlags.canCopy },
-          { label: '粘贴', role: 'paste', enabled: params.editFlags.canPaste },
-          { type: 'separator' },
-          { label: '全选', role: 'selectAll', enabled: params.editFlags.canSelectAll },
-        ]
-      : [
-          { label: '复制', role: 'copy', enabled: params.editFlags.canCopy },
-          { label: '全选', role: 'selectAll' },
-        ];
-
-    const menu = Menu.buildFromTemplate(template);
-    menu.popup({ window: win });
-  });
-
   const pushWindowState = () => {
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
       win.webContents.send('window:stateChanged', getWindowStateSnapshot(win));
@@ -1119,14 +1098,7 @@ async function refreshModelsDevInMain(): Promise<ModelsDevRefreshResult> {
   }
 }
 
-function isTrustedIpcEvent(event: IpcMainInvokeEvent): boolean {
-  const senderFrame = event.senderFrame;
-  if (!senderFrame) return false;
-  const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win || win.isDestroyed() || senderFrame !== win.webContents.mainFrame) {
-    return false;
-  }
-  const url = senderFrame.url || '';
+function isTrustedAppUrl(url: string): boolean {
   const devUrl = process.env.ELECTRON_RENDERER_URL;
   if (devUrl) {
     try {
@@ -1150,10 +1122,32 @@ function isTrustedIpcEvent(event: IpcMainInvokeEvent): boolean {
   }
 }
 
+function isTrustedIpcEvent(event: IpcMainInvokeEvent): boolean {
+  const senderFrame = event.senderFrame;
+  if (!senderFrame) return false;
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed() || senderFrame !== win.webContents.mainFrame) {
+    return false;
+  }
+  return isTrustedAppUrl(senderFrame.url || '');
+}
+
 function configureDefaultSessionSecurity(): void {
   const ses = session.defaultSession;
-  ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
-  ses.setPermissionCheckHandler(() => false);
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const allowed =
+      permission === 'clipboard-sanitized-write' &&
+      details.isMainFrame !== false &&
+      isTrustedAppUrl(details.requestingUrl || wc.getURL());
+    callback(allowed);
+  });
+  ses.setPermissionCheckHandler(
+    (wc, permission, _requestingOrigin, details) =>
+      permission === 'clipboard-sanitized-write' &&
+      details.isMainFrame !== false &&
+      Boolean(wc) &&
+      isTrustedAppUrl(wc!.getURL())
+  );
 
   const devUrl = process.env.ELECTRON_RENDERER_URL;
   let devOrigin = '';
@@ -2302,6 +2296,37 @@ function registerIpcHandlers(): void {
       };
     }
   });
+  ipcMain.handle('clipboard:writeText', (_e, text: string) => {
+    try {
+      clipboard.writeText(typeof text === 'string' ? text : String(text ?? ''));
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '写入系统剪贴板失败',
+      };
+    }
+  });
+  ipcMain.handle('edit:action', (event, action: 'cut' | 'copy' | 'paste' | 'selectAll') => {
+    const wc = event.sender;
+    if (!wc || wc.isDestroyed()) return { ok: false };
+    switch (action) {
+      case 'cut':
+        wc.cut();
+        return { ok: true };
+      case 'copy':
+        wc.copy();
+        return { ok: true };
+      case 'paste':
+        wc.paste();
+        return { ok: true };
+      case 'selectAll':
+        wc.selectAll();
+        return { ok: true };
+      default:
+        return { ok: false };
+    }
+  });
 
   ipcMain.handle('run:start', async (event, input: StartRunInput) => {
     abortActiveRunForConversation(input.conversationId);
@@ -2363,6 +2388,7 @@ function registerIpcHandlers(): void {
       text: input.prompt,
       attachmentIds: input.attachmentIds,
       attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
+      ...(input.quotedReply ? { quotedReply: input.quotedReply } : {}),
     };
     storage.appendConversationItem(input.conversationId, userItem);
 

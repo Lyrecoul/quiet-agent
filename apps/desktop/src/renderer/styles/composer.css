@@ -203,6 +203,80 @@
   border-color: transparent;
 }
 
+/* Telegram-style Quoted Reply Preview Bar */
+.composer-quote-bar {
+  overflow: hidden;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.composer-quote-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+}
+.composer-quote-body {
+  display: flex;
+  align-items: stretch;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+  padding: 4px 8px 4px 0;
+  border-radius: var(--radius-sm);
+  transition: background var(--duration-fast);
+}
+.composer-quote-body:hover {
+  background: color-mix(in srgb, var(--bg-surface) 64%, transparent);
+}
+.composer-quote-bar-accent {
+  width: 2.5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.composer-quote-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.composer-quote-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  line-height: 1.2;
+}
+.composer-quote-excerpt {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.composer-quote-dismiss {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+.composer-quote-dismiss:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
 /* Smooth Expo-Out Height Shell for Attachments (先快后慢 + 允许上方跳水入场不裁剪) */
 .composer-attachments-shell {
   display: flex;

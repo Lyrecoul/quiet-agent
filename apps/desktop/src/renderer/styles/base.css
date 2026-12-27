@@ -108,7 +108,7 @@ html.has-smooth-selection textarea::-moz-selection {
   right: 0;
   bottom: 0;
   left: 0;
-  border-radius: 3px;
+  border-radius: var(--radius-xs);
   background-color: var(--selection-bg);
   pointer-events: none;
   opacity: 1;

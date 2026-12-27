@@ -14,6 +14,7 @@ import {
   type DecisionModelAssessment,
   type FileChangeMeta,
   type ProviderConfig,
+  type QuotedReplyRef,
   type SandboxBackend,
   type TodoListSpec,
   type ToolRiskLevel,
@@ -376,6 +377,7 @@ export interface ChatTurn {
   justSentAt?: number;
   userText: string;
   attachments?: AttachmentItem[];
+  quotedReply?: QuotedReplyRef;
   timestamp: string;
   traceSummary?: string;
   traceRunning?: boolean;
@@ -772,6 +774,37 @@ function formatTargetLabel(toolName: string, args: Record<string, unknown>): str
   return toolName;
 }
 
+/** Extracts the plain Markdown prose content from a rendered turn for copy or quote reply. */
+export function formatTurnProseForCopy(turn: ChatTurn): string {
+  const parts: string[] = [];
+  if (turn.proseParagraphs) parts.push(...turn.proseParagraphs);
+  if (turn.proseHeading) parts.push(`## ${turn.proseHeading}`);
+  if (turn.proseBullets) {
+    parts.push(...turn.proseBullets.map((b) => `- **${b.bold}**：${b.body}`));
+  }
+  const blockProse = (turn.blocks ?? [])
+    .filter((b): b is Extract<typeof b, { kind: 'prose' }> => b.kind === 'prose')
+    .map((b) => b.text)
+    .filter((t) => t.length > 0);
+  if (blockProse.length > 0) {
+    parts.push(blockProse.join('\n\n'));
+  } else if (turn.streamChunks?.length) {
+    parts.push(turn.streamChunks.join(''));
+  }
+  return parts.join('\n\n');
+}
+
+/** Normalizes excessive blank lines and clips quoted text cleanly with an ellipsis. */
+export function buildQuoteExcerpt(raw: string, maxChars: number): string {
+  const normalized = raw
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!normalized) return '';
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
 /** Converts persisted `ConversationItem[]` back into renderer `ChatTurn[]`. */
 export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] {
   const turns: ChatTurn[] = [];
@@ -827,6 +860,7 @@ export function conversationItemsToTurns(items: ConversationItem[]): ChatTurn[] 
         id: item.turnId,
         userText: item.text,
         attachments: item.attachments && item.attachments.length > 0 ? item.attachments : undefined,
+        quotedReply: item.quotedReply,
         timestamp: new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         traceSteps: [],
         blocks: [],

@@ -177,6 +177,9 @@ const bridge: QuietAgentBridge = {
   clearSessionAllowRules: (conversationId: string) =>
     ipcRenderer.invoke('approval:clearSessionRules', conversationId),
   openExternalUrl: (url: string) => ipcRenderer.invoke('shell:openExternal', url),
+  writeClipboardText: (text: string) => ipcRenderer.invoke('clipboard:writeText', text),
+  performEditAction: (action: 'cut' | 'copy' | 'paste' | 'selectAll') =>
+    ipcRenderer.invoke('edit:action', action),
 
   listBackgroundTasks: (conversationId?: string) =>
     ipcRenderer.invoke('bgTasks:list', conversationId),

@@ -181,6 +181,18 @@ export interface ArtifactDoc {
   removedLines?: number;
   diff?: string;
   updatedAt: string;
+  ephemeral?: boolean;
+}
+
+export interface QuotedReplyRef {
+  /** Turn ID being replied to (for jump-to-original navigation). */
+  turnId: string;
+  /** Author role of the quoted content. */
+  role: 'assistant' | 'user';
+  /** Quoted excerpt text (selected passage or summary excerpt of the reply). */
+  excerpt: string;
+  /** True when quoting a user-selected passage rather than the entire reply. */
+  isPartialSelection?: boolean;
 }
 
 export type AttachmentKind = 'text' | 'image' | 'document' | 'binary';

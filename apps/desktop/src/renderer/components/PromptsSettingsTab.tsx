@@ -33,6 +33,7 @@ import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
 import { useTransientFlag } from '../hooks/useTransientFlag';
 import { QuietSelect, type QuietSelectOption } from './QuietSelect';
 import { formatModShortcut } from '../utils/platform';
+import { writeTextToClipboard } from '../utils/clipboard';
 
 type PromptSelection =
   | { kind: 'slot'; slotId: SystemPromptSlotId }
@@ -485,11 +486,16 @@ export function PromptsSettingsTab({ settingsOpen }: { settingsOpen: boolean }) 
                     <span className="mono">Built-in Default · {activeSlotMeta.id}</span>
                     <button
                       type="button"
-                      className="btn-ghost"
+                      className={`btn-ghost${copiedDefault ? ' is-copied' : ''}`}
                       style={{ fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 4 }}
                       onClick={() => {
-                        void navigator.clipboard?.writeText(activeSlotMeta.defaultPrompt);
-                        triggerCopiedDefault();
+                        void writeTextToClipboard(activeSlotMeta.defaultPrompt)
+                          .then(() => {
+                            triggerCopiedDefault();
+                          })
+                          .catch(() => {
+                            useAppStore.getState().showToast('复制失败，请检查剪贴板权限');
+                          });
                       }}
                     >
                       {copiedDefault ? <Check size={12} strokeWidth={2} /> : <Copy size={12} strokeWidth={1.5} />}
