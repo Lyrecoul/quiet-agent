@@ -705,6 +705,31 @@ export function installSmoothSelectionBackdrop(): () => void {
       return;
     }
 
+    const scheduleMotionResume = () => {
+      if (scrollMotionTimer !== 0) {
+        window.clearTimeout(scrollMotionTimer);
+      }
+      scrollMotionTimer = window.setTimeout(() => {
+        scrollMotionTimer = 0;
+        if (!disposed) {
+          layer.classList.remove('no-motion');
+        }
+      }, SCROLL_MOTION_RESUME_MS);
+    };
+
+    if (e?.type === 'scroll') {
+      if (!layer.classList.contains('no-motion')) {
+        layer.classList.add('no-motion');
+      }
+      scheduleMotionResume();
+      if (selectionRafId !== 0) return;
+      selectionRafId = requestAnimationFrame(() => {
+        selectionRafId = 0;
+        reconcile(false);
+      });
+      return;
+    }
+
     if (selectionRafId !== 0) {
       cancelAnimationFrame(selectionRafId);
       selectionRafId = 0;
@@ -715,16 +740,7 @@ export function installSmoothSelectionBackdrop(): () => void {
       void layer.offsetWidth;
     }
     reconcile(false);
-
-    if (scrollMotionTimer !== 0) {
-      window.clearTimeout(scrollMotionTimer);
-    }
-    scrollMotionTimer = window.setTimeout(() => {
-      scrollMotionTimer = 0;
-      if (!disposed) {
-        layer.classList.remove('no-motion');
-      }
-    }, SCROLL_MOTION_RESUME_MS);
+    scheduleMotionResume();
   };
 
   const onWindowBlur = () => {

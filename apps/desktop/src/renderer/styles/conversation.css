@@ -11,6 +11,7 @@
      224px bottom breathing room guarantees tall approval cards always clear the composer island + env bar */
   padding: 0 14px 224px 24px;
   contain: layout style;
+  will-change: scroll-position;
 }
 @keyframes stageSlideOutLeft {
   from { opacity: 1; transform: translateX(0); }
@@ -1257,11 +1258,11 @@ button.trace-web-item-title:hover {
    ========================================================================= */
 @keyframes inkBlurReveal {
   0% { opacity: 0; filter: blur(5.5px); }
-  100% { opacity: 1; filter: blur(0); }
+  100% { opacity: 1; filter: none; }
 }
 .stream-chunk {
   display: inline;
-  animation: inkBlurReveal 320ms var(--ease-decel) both;
+  animation: inkBlurReveal 320ms var(--ease-decel) backwards;
 }
 @keyframes cursorBreathe {
   0%, 100% { opacity: 0.25; transform: scale(0.88); }
@@ -1318,7 +1319,7 @@ button.trace-web-item-title:hover {
 /* Code line smooth stream reveal */
 .code-line {
   display: block;
-  animation: inkBlurReveal 260ms var(--ease-decel) both;
+  animation: inkBlurReveal 260ms var(--ease-decel) backwards;
 }
 
 /* Mermaid Diagram Card (Drafting Placeholder -> Crisp SVG Develop) */
@@ -1381,11 +1382,11 @@ button.trace-web-item-title:hover {
 }
 @keyframes diagramDevelop {
   0% { opacity: 0; filter: blur(8px); transform: scale(0.975); }
-  100% { opacity: 1; filter: blur(0); transform: scale(1); }
+  100% { opacity: 1; filter: none; transform: none; }
 }
 .mermaid-svg-wrap {
   width: 100%;
-  animation: diagramDevelop 520ms var(--ease-decel) both;
+  animation: diagramDevelop 520ms var(--ease-decel) backwards;
 }
 .mermaid-source {
   display: none;
@@ -3602,18 +3603,25 @@ button.trace-web-item-title:hover {
   border: 1px solid var(--glass-outline);
   box-shadow: var(--shadow-popover), var(--glass-specular);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
   display: flex;
   flex-direction: column;
   gap: 4px;
   transition:
     opacity 170ms var(--ease-out),
-    transform 220ms var(--ease-decel);
+    transform 220ms var(--ease-decel),
+    visibility 0s linear 220ms;
 }
 .quick-nav-anchor.is-expanded .quick-nav-popover {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
   transform: translateY(-50%) translateX(0) scale(1);
+  transition:
+    opacity 170ms var(--ease-out),
+    transform 220ms var(--ease-decel),
+    visibility 0s linear 0s;
 }
 .quick-nav-pop-head {
   display: flex;
@@ -3667,8 +3675,10 @@ button.trace-web-item-title:hover {
   color: var(--text-secondary);
   text-align: right;
   transform-origin: right center;
-  will-change: transform, opacity;
   transition: background var(--duration-fast), color var(--duration-fast);
+}
+.quick-nav-anchor.is-expanded .quick-nav-item {
+  will-change: transform, opacity;
 }
 .quick-nav-item:hover {
   background: color-mix(in srgb, var(--bg-surface) 64%, transparent);

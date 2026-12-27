@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Check, Pin, Plus, Search, X } from 'lucide-react';
 import { THINKING_EFFORT_META, type ModelDefinition, type ProviderId } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
+import { getEstimatedFrameDt, recordObservedFrameDt } from '../hooks/useQuietScroll';
 import { ProviderBrandIcon } from './icons/BrandAndProviderIcons';
 import {
   isPointInSafeCorridor,
@@ -386,6 +387,7 @@ export function ModelSelector() {
     let current = el.scrollLeft;
     let rafId = 0;
     let lastTime = 0;
+    let nativeMomentumUntil = 0;
 
     const cancel = () => {
       if (rafId) {
@@ -398,20 +400,38 @@ export function ModelSelector() {
     };
 
     const step = (now: number) => {
-      const dt = lastTime === 0 ? 1 / 60 : Math.max(0, Math.min((now - lastTime) / 1000, 0.05));
+      const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+      target = Math.max(0, Math.min(maxScroll, target));
+      const rawDt = lastTime === 0 ? getEstimatedFrameDt() : (now - lastTime) / 1000;
+      if (lastTime !== 0) {
+        recordObservedFrameDt(rawDt);
+      }
+      const dt = Math.max(0, Math.min(rawDt, 0.05));
       lastTime = now;
-      const alpha = 1 - Math.exp(-14 * dt);
-      current += (target - current) * alpha;
-      el.scrollLeft = current;
-      updateEdges();
 
-      if (Math.abs(target - current) < 0.45) {
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const settleEps = Math.max(0.35, 0.55 / dpr);
+      const remaining = target - current;
+
+      if (Math.abs(remaining) <= settleEps) {
+        current = target;
         el.scrollLeft = target;
         updateEdges();
         lastTime = 0;
         rafId = 0;
         return;
       }
+
+      const alpha = 1 - Math.exp(-14 * dt);
+      const minStep = (55 / dpr) * dt;
+      let deltaStep = remaining * alpha;
+      if (Math.abs(deltaStep) < minStep) {
+        deltaStep = Math.sign(remaining) * Math.min(Math.abs(remaining), minStep);
+      }
+      current = Math.max(0, Math.min(maxScroll, current + deltaStep));
+      el.scrollLeft = current;
+      updateEdges();
+
       rafId = requestAnimationFrame(step);
     };
 
@@ -421,6 +441,17 @@ export function ModelSelector() {
       const rawDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
       if (rawDelta === 0) return;
 
+      // For native horizontal trackpad swipes, let OS momentum handle scroll directly
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && e.deltaMode === 0) {
+        const now = performance.now();
+        const looksLikeTrackpad = Math.abs(e.deltaX) < 48 || !Number.isInteger(e.deltaX);
+        if (looksLikeTrackpad || now < nativeMomentumUntil) {
+          nativeMomentumUntil = now + 200;
+          cancel();
+          return;
+        }
+      }
+
       e.preventDefault();
       e.stopPropagation();
 
@@ -429,9 +460,9 @@ export function ModelSelector() {
       else if (e.deltaMode === 2) delta *= el.clientWidth * 0.8;
 
       if (!rafId) {
-        current = el.scrollLeft;
-        target = current;
-        el.scrollLeft = current;
+        const startLeft = el.scrollLeft;
+        current = startLeft;
+        target = startLeft;
         lastTime = 0;
         rafId = requestAnimationFrame(step);
       }

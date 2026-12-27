@@ -62,6 +62,13 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
   const jumpLockRef = useRef<{ targetId: string; expiresAt: number } | null>(null);
   const curveRafRef = useRef(0);
   const prevExpandedRef = useRef(false);
+  const turnOffsetsRef = useRef<Array<{ id: string; top: number }>>([]);
+  const cachedScrollHeightRef = useRef(0);
+  const cachedTopbarHRef = useRef(44);
+  const activeTurnIdRef = useRef<string | null>(
+    turns.length > 0 ? turns[turns.length - 1]!.id : null
+  );
+  activeTurnIdRef.current = activeTurnId;
 
   useSmoothWheelScroll(listRef, { rebindKey: `${expanded}:${turns.length}` });
 
@@ -124,6 +131,26 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
     return ticks;
   }, [navItems, maxRailTicks]);
 
+  const rebuildTurnOffsets = useCallback(() => {
+    const sc = scrollContainerRef.current;
+    if (!sc) return;
+    const topbarH =
+      parseInt(getComputedStyle(document.documentElement).getPropertyValue('--topbar-height'), 10) || 44;
+    cachedTopbarHRef.current = topbarH;
+    const scRectTop = sc.getBoundingClientRect().top;
+    const scScrollTop = sc.scrollTop;
+    const turnEls = sc.querySelectorAll<HTMLElement>('.turn[data-turn-id]');
+    const next: Array<{ id: string; top: number }> = [];
+    for (let i = 0; i < turnEls.length; i++) {
+      const el = turnEls[i]!;
+      const id = el.dataset.turnId;
+      if (!id) continue;
+      next.push({ id, top: el.getBoundingClientRect().top - scRectTop + scScrollTop });
+    }
+    turnOffsetsRef.current = next;
+    cachedScrollHeightRef.current = sc.scrollHeight;
+  }, [scrollContainerRef]);
+
   // Monitor stage dimensions for narrow hide and collapsed rail capacity
   useEffect(() => {
     const sc = scrollContainerRef.current;
@@ -136,6 +163,7 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
     const syncSize = () => {
       if (document.body.classList.contains('is-resizing')) return;
       applySize(sc.clientWidth, sc.clientHeight);
+      rebuildTurnOffsets();
     };
     syncSize();
     window.addEventListener('qa-split-resize-end', syncSize);
@@ -150,15 +178,16 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
       if (entry) {
         applySize(entry.contentRect.width, entry.contentRect.height);
       } else {
-        syncSize();
+        applySize(sc.clientWidth, sc.clientHeight);
       }
+      rebuildTurnOffsets();
     });
     ro.observe(sc);
     return () => {
       ro.disconnect();
       window.removeEventListener('qa-split-resize-end', syncSize);
     };
-  }, [scrollContainerRef]);
+  }, [scrollContainerRef, rebuildTurnOffsets]);
 
   // Apply gentle hemispherical arc & top/bottom fade without React re-renders during scroll
   const applyHemisphereCurve = useCallback(() => {
@@ -175,10 +204,14 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
     const halfH = Math.max(1, listRect.height / 2);
 
     const buttons = list.querySelectorAll<HTMLButtonElement>('.quick-nav-item');
-    for (const btn of buttons) {
-      const rect = btn.getBoundingClientRect();
-      const itemCenterY = rect.top + rect.height / 2;
-      const d = Math.max(-1, Math.min(1, (itemCenterY - centerY) / halfH));
+    const centersY: number[] = new Array(buttons.length);
+    for (let i = 0; i < buttons.length; i++) {
+      const rect = buttons[i]!.getBoundingClientRect();
+      centersY[i] = rect.top + rect.height / 2;
+    }
+    for (let i = 0; i < buttons.length; i++) {
+      const btn = buttons[i]!;
+      const d = Math.max(-1, Math.min(1, (centersY[i]! - centerY) / halfH));
       const absD = Math.abs(d);
       // Gentle inward right-aligned curve (max ~12px) and mild depth scale — no text-blurring rotateX
       const shiftX = Math.pow(absD, 1.85) * 12;
@@ -212,30 +245,43 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
 
     const distanceFromBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
     if (distanceFromBottom <= 32) {
-      setActiveTurnId(turns[turns.length - 1]!.id);
+      const lastId = turns[turns.length - 1]!.id;
+      if (lastId !== activeTurnIdRef.current) {
+        activeTurnIdRef.current = lastId;
+        setActiveTurnId(lastId);
+      }
       return;
     }
 
-    const turnEls = sc.querySelectorAll<HTMLElement>('.turn[data-turn-id]');
-    if (turnEls.length === 0) return;
+    if (
+      turnOffsetsRef.current.length === 0 ||
+      sc.scrollHeight !== cachedScrollHeightRef.current
+    ) {
+      rebuildTurnOffsets();
+    }
 
-    const topbarH =
-      parseInt(getComputedStyle(document.documentElement).getPropertyValue('--topbar-height'), 10) || 44;
-    const anchorY = sc.getBoundingClientRect().top + topbarH + 88;
+    const offsets = turnOffsetsRef.current;
+    if (offsets.length === 0) return;
 
-    let bestId = turnEls[0]!.dataset.turnId ?? null;
-    for (const el of turnEls) {
-      const rect = el.getBoundingClientRect();
-      if (rect.top <= anchorY) {
-        bestId = el.dataset.turnId ?? bestId;
+    const anchorY = sc.scrollTop + cachedTopbarHRef.current + 88;
+    let lo = 0;
+    let hi = offsets.length - 1;
+    let bestIdx = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid]!.top <= anchorY) {
+        bestIdx = mid;
+        lo = mid + 1;
       } else {
-        break;
+        hi = mid - 1;
       }
     }
-    if (bestId) {
+    const bestId = offsets[bestIdx]!.id;
+    if (bestId && bestId !== activeTurnIdRef.current) {
+      activeTurnIdRef.current = bestId;
       setActiveTurnId(bestId);
     }
-  }, [scrollContainerRef, turns]);
+  }, [scrollContainerRef, turns, rebuildTurnOffsets]);
 
   useEffect(() => {
     const sc = scrollContainerRef.current;
@@ -256,6 +302,7 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
       jumpLockRef.current = null;
     };
 
+    rebuildTurnOffsets();
     syncActiveTurn();
     sc.addEventListener('scroll', schedule, { passive: true });
     sc.addEventListener('scrollend', onScrollEnd, { passive: true });
@@ -270,7 +317,7 @@ export const ConversationQuickNav = memo(function ConversationQuickNav({
       sc.removeEventListener('pointerdown', onUserInteract);
       sc.removeEventListener('touchstart', onUserInteract);
     };
-  }, [scrollContainerRef, syncActiveTurn, turns.length]);
+  }, [scrollContainerRef, syncActiveTurn, rebuildTurnOffsets, turns.length]);
 
   useEffect(() => {
     return () => {

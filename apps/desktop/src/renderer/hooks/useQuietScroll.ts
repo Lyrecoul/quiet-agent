@@ -1,5 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 
+let estimatedFrameDt = 1 / 60;
+
+export function getEstimatedFrameDt(): number {
+  return estimatedFrameDt;
+}
+
+export function recordObservedFrameDt(rawDt: number): void {
+  if (rawDt >= 0.003 && rawDt <= 0.04) {
+    estimatedFrameDt = estimatedFrameDt * 0.8 + rawDt * 0.2;
+  }
+}
+
 function hasScrollableDescendantForDelta(
   target: EventTarget | null,
   boundary: HTMLElement,
@@ -13,12 +25,13 @@ function hasScrollableDescendantForDelta(
         : null;
 
   while (node && node !== boundary) {
-    if (node.scrollHeight > node.clientHeight + 1) {
-      const oy = window.getComputedStyle(node).overflowY;
-      if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
-        const atTop = node.scrollTop <= 0;
-        const atBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
-        if ((deltaY < 0 && !atTop) || (deltaY > 0 && !atBottom)) {
+    if (node.clientHeight > 0 && node.scrollHeight > node.clientHeight + 1) {
+      const canScrollInDir =
+        (deltaY < 0 && node.scrollTop > 0) ||
+        (deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1);
+      if (canScrollInDir) {
+        const oy = window.getComputedStyle(node).overflowY;
+        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
           return true;
         }
       }
@@ -74,6 +87,8 @@ export function useSmoothWheelScroll(
 
     const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastScrollAt = 0;
+    let isScrollingClass = false;
 
     const updateSidebarFade = () => {
       if (!options?.isSidebarFade) return;
@@ -84,10 +99,28 @@ export function useSmoothWheelScroll(
       el.classList.toggle('fade-both', top && bottom);
     };
 
+    const scheduleHideScrollingClass = (delayMs: number) => {
+      hideTimer = setTimeout(() => {
+        hideTimer = null;
+        const elapsed = performance.now() - lastScrollAt;
+        if (elapsed < 650) {
+          scheduleHideScrollingClass(Math.max(16, 650 - elapsed));
+          return;
+        }
+        isScrollingClass = false;
+        el.classList.remove('is-scrolling');
+      }, delayMs);
+    };
+
     const onScrollClass = () => {
-      el.classList.add('is-scrolling');
-      if (hideTimer) clearTimeout(hideTimer);
-      hideTimer = setTimeout(() => el.classList.remove('is-scrolling'), 650);
+      lastScrollAt = performance.now();
+      if (!isScrollingClass) {
+        isScrollingClass = true;
+        el.classList.add('is-scrolling');
+      }
+      if (hideTimer === null) {
+        scheduleHideScrollingClass(650);
+      }
       updateSidebarFade();
     };
 
@@ -130,6 +163,7 @@ export function useSmoothWheelScroll(
     let lastApplied = el.scrollTop;
     let rafId = 0;
     let lastTime = 0;
+    let nativeMomentumUntil = 0;
 
     const cancel = () => {
       if (rafId) {
@@ -145,26 +179,42 @@ export function useSmoothWheelScroll(
 
     const step = (now: number) => {
       // Yield immediately if programmatic scroll restoration or native scrolling moved scrollTop
-      if (Math.abs(el.scrollTop - lastApplied) > 2) {
+      if (Math.abs(el.scrollTop - lastApplied) > 2.5) {
         cancel();
         return;
       }
       const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
       target = Math.max(0, Math.min(maxScroll, target));
-      const dt = lastTime === 0 ? 1 / 60 : Math.max(0, Math.min((now - lastTime) / 1000, 0.05));
+      const rawDt = lastTime === 0 ? getEstimatedFrameDt() : (now - lastTime) / 1000;
+      if (lastTime !== 0) {
+        recordObservedFrameDt(rawDt);
+      }
+      const dt = Math.max(0, Math.min(rawDt, 0.05));
       lastTime = now;
-      const alpha = 1 - Math.exp(-13 * dt);
-      current += (target - current) * alpha;
-      el.scrollTop = current;
-      lastApplied = el.scrollTop;
 
-      if (Math.abs(target - current) < 0.45) {
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const settleEps = Math.max(0.35, 0.55 / dpr);
+      const remaining = target - current;
+
+      if (Math.abs(remaining) <= settleEps) {
+        current = target;
         el.scrollTop = target;
-        lastApplied = el.scrollTop;
+        lastApplied = target;
         lastTime = 0;
         rafId = 0;
         return;
       }
+
+      const alpha = 1 - Math.exp(-13.5 * dt);
+      const minStep = (55 / dpr) * dt;
+      let deltaStep = remaining * alpha;
+      if (Math.abs(deltaStep) < minStep) {
+        deltaStep = Math.sign(remaining) * Math.min(Math.abs(remaining), minStep);
+      }
+      current = Math.max(0, Math.min(maxScroll, current + deltaStep));
+      el.scrollTop = current;
+      lastApplied = current;
+
       rafId = requestAnimationFrame(step);
     };
 
@@ -177,9 +227,18 @@ export function useSmoothWheelScroll(
       const maxScroll = el.scrollHeight - el.clientHeight;
       if (maxScroll <= 0) return;
 
-      // Let high-frequency small trackpad increments use native OS momentum
-      const isTrackpad = e.deltaMode === 0 && Math.abs(e.deltaY) < 42 && !Number.isInteger(e.deltaY);
-      if (isTrackpad) {
+      const now = performance.now();
+      const absY = Math.abs(e.deltaY);
+      // Let trackpad gestures & OS inertial momentum use native compositor scroll
+      const looksLikeTrackpad =
+        e.deltaMode === 0 && (absY < 48 || !Number.isInteger(e.deltaY) || e.deltaX !== 0);
+      if (looksLikeTrackpad) {
+        nativeMomentumUntil = now + 220;
+        cancel();
+        return;
+      }
+      if (e.deltaMode === 0 && now < nativeMomentumUntil) {
+        nativeMomentumUntil = now + 180;
         cancel();
         return;
       }
@@ -192,10 +251,9 @@ export function useSmoothWheelScroll(
 
       if (!rafId) {
         const startTop = el.scrollTop;
-        el.scrollTop = startTop;
-        current = el.scrollTop;
-        target = current;
-        lastApplied = current;
+        current = startTop;
+        target = startTop;
+        lastApplied = startTop;
         lastTime = 0;
       }
       if ((delta > 0 && target < current) || (delta < 0 && target > current)) {

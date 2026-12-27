@@ -281,12 +281,11 @@ button:focus-visible {
     opacity 200ms var(--ease-decel),
     transform 220ms var(--ease-decel),
     filter 200ms var(--ease-decel);
-  will-change: opacity, transform, filter;
 }
 .copy-morph-layer.is-shown {
   opacity: 1;
   transform: scale(1);
-  filter: blur(0px);
+  filter: none;
 }
 .copy-morph-layer.is-hidden {
   opacity: 0;

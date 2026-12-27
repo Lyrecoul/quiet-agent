@@ -47,7 +47,11 @@ import {
   type UserQuestionResolution,
 } from '@quiet-agent/core';
 import { useAppStore } from '../store/useAppStore';
-import { useSmoothWheelScroll } from '../hooks/useQuietScroll';
+import {
+  getEstimatedFrameDt,
+  recordObservedFrameDt,
+  useSmoothWheelScroll,
+} from '../hooks/useQuietScroll';
 import { GlisseSegmented } from './GlisseSegmented';
 import { ComposerIsland } from './ComposerIsland';
 import { MarkdownProse } from './MarkdownProse';
@@ -917,8 +921,9 @@ const ConversationLoadingSkeleton = memo(function ConversationLoadingSkeleton() 
 });
 
 interface ConversationTurnListProps {
+  convId: string | null;
   turns: readonly ChatTurn[];
-  savedScroll?: SavedConvScroll;
+  scrollPositionsRef: MutableRefObject<Map<string, SavedConvScroll>>;
   stageScrollRef: RefObject<HTMLDivElement | null>;
   isRestoringScrollRef: MutableRefObject<boolean>;
   turnHeightCacheRef: MutableRefObject<Map<string, number>>;
@@ -959,8 +964,9 @@ interface ConversationTurnListProps {
 }
 
 const ConversationTurnList = memo(function ConversationTurnList({
+  convId,
   turns,
-  savedScroll,
+  scrollPositionsRef,
   stageScrollRef,
   isRestoringScrollRef,
   turnHeightCacheRef,
@@ -994,6 +1000,7 @@ const ConversationTurnList = memo(function ConversationTurnList({
 }: ConversationTurnListProps) {
   const initialWindowRef = useRef<{ deferredIds: Set<string>; endIdx: number } | null>(null);
   if (initialWindowRef.current === null) {
+    const savedScroll = convId ? scrollPositionsRef.current.get(convId) : undefined;
     initialWindowRef.current = computeInitialProgressiveWindow(turns, savedScroll);
   }
 
@@ -1378,6 +1385,8 @@ export function ConversationStage() {
       lastTurn.status === 'streaming' &&
       (Boolean(lastTurn.traceRunning) || hasActiveApproval || hasActiveQuestion)
   );
+  const isWorkingPhaseRef = useRef(isWorkingPhase);
+  isWorkingPhaseRef.current = isWorkingPhase;
 
   const getViewportBounds = useCallback((el: HTMLElement) => {
     const topbarH =
@@ -1568,23 +1577,42 @@ export function ConversationStage() {
     const el = stageScrollRef.current;
     if (!el) return;
     let scrollRafId = 0;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushSettledMeasurements = () => {
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      const convId = activeConvIdRef.current;
+      if (convId && restoredConvIdRef.current === convId && !isRestoringScrollRef.current) {
+        scrollPositionsRef.current.set(convId, captureVisibleScrollAnchor(el));
+        recordMeasuredTurnHeights(el);
+      }
+    };
     const onScroll = () => {
-      if (scrollRafId) return;
-      scrollRafId = requestAnimationFrame(() => {
-        scrollRafId = 0;
-        const convId = activeConvIdRef.current;
-        if (convId && restoredConvIdRef.current === convId && !isRestoringScrollRef.current) {
-          scrollPositionsRef.current.set(convId, captureVisibleScrollAnchor(el));
-          recordMeasuredTurnHeights(el);
-        }
-        updateScrollDownCue();
-      });
+      if (!scrollRafId) {
+        scrollRafId = requestAnimationFrame(() => {
+          scrollRafId = 0;
+          const convId = activeConvIdRef.current;
+          if (convId && restoredConvIdRef.current === convId && !isRestoringScrollRef.current) {
+            scrollPositionsRef.current.set(convId, {
+              scrollTop: el.scrollTop,
+              anchorTurnId: null,
+              anchorOffset: 0,
+            });
+          }
+          updateScrollDownCue();
+        });
+      }
+      if (settleTimer) clearTimeout(settleTimer);
+      settleTimer = setTimeout(flushSettledMeasurements, 160);
     };
     const onPointerDown = () => {
       isRestoringScrollRef.current = false;
     };
     const onWheel = (e: WheelEvent) => {
       isRestoringScrollRef.current = false;
+      if (!isWorkingPhaseRef.current) return;
       if (e.deltaY < -2) {
         userPausedTraceFollowRef.current = true;
       } else if (e.deltaY > 4 && userPausedTraceFollowRef.current) {
@@ -1596,12 +1624,15 @@ export function ConversationStage() {
       }
     };
     el.addEventListener('scroll', onScroll, { passive: true });
+    el.addEventListener('scrollend', flushSettledMeasurements, { passive: true });
     el.addEventListener('wheel', onWheel, { passive: true });
     el.addEventListener('pointerdown', onPointerDown, { passive: true });
     updateScrollDownCue();
     return () => {
       if (scrollRafId) cancelAnimationFrame(scrollRafId);
+      if (settleTimer) clearTimeout(settleTimer);
       el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('scrollend', flushSettledMeasurements);
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('pointerdown', onPointerDown);
     };
@@ -1942,8 +1973,11 @@ export function ConversationStage() {
           }
         }
 
-        const dt =
-          lastTime === 0 ? 1 / 60 : Math.max(0, Math.min((now - lastTime) / 1000, 0.05));
+        const rawDt = lastTime === 0 ? getEstimatedFrameDt() : (now - lastTime) / 1000;
+        if (lastTime !== 0) {
+          recordObservedFrameDt(rawDt);
+        }
+        const dt = Math.max(0, Math.min(rawDt, 0.05));
         lastTime = now;
         const remaining = desiredTop - el.scrollTop;
 
@@ -2224,8 +2258,9 @@ export function ConversationStage() {
         ) : (
           <ConversationTurnList
             key={activeConvId ?? 'active'}
+            convId={activeConvId}
             turns={turns}
-            savedScroll={activeConvId ? scrollPositionsRef.current.get(activeConvId) : undefined}
+            scrollPositionsRef={scrollPositionsRef}
             stageScrollRef={stageScrollRef}
             isRestoringScrollRef={isRestoringScrollRef}
             turnHeightCacheRef={turnHeightCacheRef}

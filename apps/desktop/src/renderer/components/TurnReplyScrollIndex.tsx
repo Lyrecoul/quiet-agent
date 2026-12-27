@@ -374,9 +374,27 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     let rafId = 0;
     let measureRafId = 0;
     let idleTimer = 0;
+    let lastWakeAt = 0;
+    let lastDrawTime = 0;
+    let scrollDirty = false;
+    let inDrawFrame = false;
     let dpr = Math.max(1, window.devicePixelRatio || 1);
     let ro: ResizeObserver | null = null;
     let observedDockEl: HTMLElement | null = null;
+
+    const layoutCache = {
+      topbarH: readTopbarHeight(),
+      hotzoneLeft: 0,
+      scClientWidth: sc.clientWidth,
+      scClientHeight: sc.clientHeight,
+      scScrollHeight: sc.scrollHeight,
+      activeTurnEl: null as HTMLElement | null,
+      activeTurnRangeMin: -Infinity,
+      activeTurnRangeMax: Infinity,
+      isLastTurn: false,
+      turnCount: 0,
+      valid: false,
+    };
 
     paletteRef.current = readThemePalette();
 
@@ -387,21 +405,33 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       }
     };
 
+    const scheduleIdleHide = (delayMs: number) => {
+      idleTimer = window.setTimeout(() => {
+        idleTimer = 0;
+        const cur = animRef.current;
+        if (cur.pointerInHotzone || cur.dragging) return;
+        const elapsed = performance.now() - lastWakeAt;
+        if (elapsed < IDLE_HIDE_DELAY_MS) {
+          scheduleIdleHide(Math.max(16, IDLE_HIDE_DELAY_MS - elapsed));
+          return;
+        }
+        cur.targetVisibleOpacity = 0;
+        cur.targetSlideX = -3;
+        ensureLoop();
+      }, delayMs);
+    };
+
     const wakeUp = (scheduleHide = true) => {
       const a = animRef.current;
       a.targetVisibleOpacity = 1;
       a.targetSlideX = 0;
-      clearIdleTimer();
+      lastWakeAt = performance.now();
       if (scheduleHide && !a.pointerInHotzone && !a.dragging) {
-        idleTimer = window.setTimeout(() => {
-          idleTimer = 0;
-          const cur = animRef.current;
-          if (!cur.pointerInHotzone && !cur.dragging) {
-            cur.targetVisibleOpacity = 0;
-            cur.targetSlideX = -3;
-            ensureLoop();
-          }
-        }, IDLE_HIDE_DELAY_MS);
+        if (idleTimer === 0) {
+          scheduleIdleHide(IDLE_HIDE_DELAY_MS);
+        }
+      } else if (!scheduleHide) {
+        clearIdleTimer();
       }
       ensureLoop();
     };
@@ -417,25 +447,60 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       }
     };
 
-    const findActiveTurnEl = (): HTMLElement | null => {
+    const findActiveTurnWithBounds = (
+      scRect: DOMRect,
+      scContentOriginY: number
+    ): {
+      turnEl: HTMLElement | null;
+      rangeMin: number;
+      rangeMax: number;
+      isLastTurn: boolean;
+      turnCount: number;
+    } => {
       const turnEls = sc.querySelectorAll<HTMLElement>('.turn[data-turn-id]:not(.turn-deferred)');
-      if (turnEls.length === 0) return null;
+      const count = turnEls.length;
+      if (count === 0) {
+        return {
+          turnEl: null,
+          rangeMin: -Infinity,
+          rangeMax: Infinity,
+          isLastTurn: false,
+          turnCount: 0,
+        };
+      }
       const distanceFromBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
       if (distanceFromBottom <= 32) {
-        return turnEls[turnEls.length - 1]!;
+        const lastEl = turnEls[count - 1]!;
+        const lastTop = lastEl.getBoundingClientRect().top - scContentOriginY;
+        return {
+          turnEl: lastEl,
+          rangeMin: count === 1 ? -Infinity : lastTop,
+          rangeMax: Infinity,
+          isLastTurn: true,
+          turnCount: count,
+        };
       }
-      const topbarH = readTopbarHeight();
-      const anchorY = sc.getBoundingClientRect().top + topbarH + 88;
-      let best = turnEls[0]!;
-      for (const el of turnEls) {
-        const rect = el.getBoundingClientRect();
-        if (rect.top <= anchorY) {
-          best = el;
+      const anchorY = scRect.top + layoutCache.topbarH + 88;
+      let bestIdx = 0;
+      let bestTop = turnEls[0]!.getBoundingClientRect().top;
+      let nextTopInScroll = Infinity;
+      for (let i = 1; i < count; i++) {
+        const t = turnEls[i]!.getBoundingClientRect().top;
+        if (t <= anchorY) {
+          bestIdx = i;
+          bestTop = t;
         } else {
+          nextTopInScroll = t - scContentOriginY;
           break;
         }
       }
-      return best;
+      return {
+        turnEl: turnEls[bestIdx]!,
+        rangeMin: bestIdx === 0 ? -Infinity : bestTop - scContentOriginY,
+        rangeMax: bestIdx === count - 1 ? Infinity : nextTopInScroll,
+        isLastTurn: bestIdx === count - 1,
+        turnCount: count,
+      };
     };
 
     const setHoveredMarker = (next: HeadingMarker | null, pointerY: number) => {
@@ -519,12 +584,29 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         }
       }
 
+      layoutCache.topbarH = readTopbarHeight();
       const rootRect = root.getBoundingClientRect();
+      const ws = sc.parentElement;
+      layoutCache.hotzoneLeft = ws ? ws.getBoundingClientRect().left : rootRect.left - 4;
+      layoutCache.scClientWidth = sc.clientWidth;
+      layoutCache.scClientHeight = sc.clientHeight;
+      layoutCache.scScrollHeight = sc.scrollHeight;
+
       const trackH = Math.max(0, rootRect.height);
       const trackW = Math.max(CANVAS_WIDTH, rootRect.width || CANVAS_WIDTH);
       syncCanvasBackingSize(trackW, trackH);
 
-      const turnEl = findActiveTurnEl();
+      const scRect = sc.getBoundingClientRect();
+      const scContentOriginY = scRect.top - sc.scrollTop;
+      const activeInfo = findActiveTurnWithBounds(scRect, scContentOriginY);
+      const turnEl = activeInfo.turnEl;
+      layoutCache.activeTurnEl = turnEl;
+      layoutCache.activeTurnRangeMin = activeInfo.rangeMin;
+      layoutCache.activeTurnRangeMax = activeInfo.rangeMax;
+      layoutCache.isLastTurn = activeInfo.isLastTurn;
+      layoutCache.turnCount = activeInfo.turnCount;
+      layoutCache.valid = Boolean(turnEl);
+
       if (!turnEl || sc.clientWidth < 600 || trackH < 64) {
         snapRef.current = {
           ...snapRef.current,
@@ -543,8 +625,6 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         return;
       }
 
-      const scRect = sc.getBoundingClientRect();
-      const scContentOriginY = scRect.top - sc.scrollTop;
       const turnRect = turnEl.getBoundingClientRect();
 
       const contentBlocks = turnEl.querySelectorAll<HTMLElement>(CONTENT_START_SELECTOR);
@@ -832,143 +912,192 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       }
     };
 
-    const drawFrame = () => {
+    const syncThumbFromScroll = () => {
+      if (disposed) return;
+      if (
+        !layoutCache.valid ||
+        !layoutCache.activeTurnEl?.isConnected ||
+        sc.scrollHeight !== layoutCache.scScrollHeight ||
+        sc.clientHeight !== layoutCache.scClientHeight ||
+        sc.clientWidth !== layoutCache.scClientWidth
+      ) {
+        measureAndCompute(true);
+        return;
+      }
+      const scrollTop = sc.scrollTop;
+      const atBottom = layoutCache.scScrollHeight - scrollTop - layoutCache.scClientHeight <= 32;
+      const anchorYInContent = scrollTop + layoutCache.topbarH + 88;
+      const crossedTurn =
+        (atBottom && !layoutCache.isLastTurn) ||
+        (!atBottom &&
+          (anchorYInContent < layoutCache.activeTurnRangeMin ||
+            anchorYInContent >= layoutCache.activeTurnRangeMax));
+      if (crossedTurn) {
+        measureAndCompute(true);
+        return;
+      }
+      const snap = snapRef.current;
+      if (snap.visible) {
+        const progress = clamp((scrollTop - snap.minScrollTop) / snap.scrollSpan, 0, 1);
+        snap.targetThumbY = progress * Math.max(0, snap.trackH - snap.targetThumbH);
+        wakeUp(true);
+      }
+    };
+
+    const drawFrame = (now: number) => {
       rafId = 0;
       if (disposed) return;
 
-      const snap = snapRef.current;
-      const a = animRef.current;
-      const palette = paletteRef.current;
-
-      const opTarget = snap.visible ? a.targetVisibleOpacity : 0;
-      const slideTarget = snap.visible ? a.targetSlideX : -3;
-      const hoverTarget = snap.visible && (a.pointerInHotzone || a.dragging) ? 1 : 0;
-      const thumbWTarget = hoverTarget > 0.5 ? THUMB_W_HOVER : THUMB_W_REST;
-
       let needsMore = false;
-      const settle = (cur: number, target: number, alpha: number, eps = 0.004) => {
-        if (prefersReduced) return target;
-        const next = lerp(cur, target, alpha);
-        if (Math.abs(target - next) > eps) {
-          needsMore = true;
-          return next;
+      const a = animRef.current;
+      inDrawFrame = true;
+      try {
+        if (scrollDirty) {
+          scrollDirty = false;
+          syncThumbFromScroll();
         }
-        return target;
-      };
 
-      a.visibleOpacity = settle(a.visibleOpacity, opTarget, 0.2, 0.004);
-      a.slideX = settle(a.slideX, slideTarget, 0.14, 0.05);
-      a.hoverIntensity = settle(a.hoverIntensity, hoverTarget, 0.18, 0.005);
-      a.thumbW = settle(a.thumbW, thumbWTarget, 0.2, 0.04);
+        const dt = lastDrawTime === 0 ? 1 / 60 : clamp((now - lastDrawTime) / 1000, 0, 0.05);
+        lastDrawTime = now;
+        const dtScale = dt * 60;
 
-      if (a.dragging || prefersReduced) {
-        a.thumbY = snap.targetThumbY;
-        a.thumbH = snap.targetThumbH;
-      } else {
-        a.thumbY = settle(a.thumbY, snap.targetThumbY, 0.16, 0.25);
-        a.thumbH = settle(a.thumbH, snap.targetThumbH, 0.16, 0.25);
-      }
+        const snap = snapRef.current;
+        const palette = paletteRef.current;
 
-      // Lerp persistent markers (smooth cross-dissolve across turn switches)
-      for (const [id, rm] of a.renderedMarkers) {
-        rm.y = settle(rm.y, rm.targetY, 0.18, 0.2);
-        rm.alpha = settle(rm.alpha, rm.targetAlpha, 0.22, 0.008);
-        const hoverGoal = a.hoveredMarkerId === id && rm.targetAlpha > 0 ? 1 : 0;
-        rm.hover = settle(rm.hover, hoverGoal, 0.2, 0.006);
-        if (rm.targetAlpha === 0 && rm.alpha <= 0.01) {
-          a.renderedMarkers.delete(id);
-        }
-      }
+        const opTarget = snap.visible ? a.targetVisibleOpacity : 0;
+        const slideTarget = snap.visible ? a.targetSlideX : -3;
+        const hoverTarget = snap.visible && (a.pointerInHotzone || a.dragging) ? 1 : 0;
+        const thumbWTarget = hoverTarget > 0.5 ? THUMB_W_HOVER : THUMB_W_REST;
 
-      ctx.save();
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, snap.trackW, snap.trackH);
-
-      if (a.visibleOpacity > 0.004 && snap.trackH > 0) {
-        ctx.translate(a.slideX, 0);
-
-        const thumbX = CENTER_X - a.thumbW * 0.5;
-        const thumbColor = mixRgb(palette.muted, palette.accent, a.hoverIntensity * 0.42);
-        const thumbAlpha = a.visibleOpacity * (0.28 + 0.54 * a.hoverIntensity);
-
-        // 1. Draw vertical rounded-pill thumb
-        drawRoundedRectPath(ctx, thumbX, a.thumbY, a.thumbW, a.thumbH, a.thumbW * 0.5);
-        ctx.fillStyle = rgba(thumbColor, thumbAlpha);
-        ctx.fill();
-
-        // 2. Signature roriri.one `destination-out` circular halo cutouts (tiered by hierarchy)
-        if (a.renderedMarkers.size > 0) {
-          ctx.globalCompositeOperation = 'destination-out';
-          for (const rm of a.renderedMarkers.values()) {
-            if (rm.alpha <= 0.02) continue;
-            const isPrimary = rm.tier === 0;
-            const baseR = isPrimary ? 3.5 : 1.9;
-            const hoverR = isPrimary ? 4.6 : 3.2;
-            const dotR = lerp(baseR, hoverR, rm.hover);
-            const gap = isPrimary
-              ? lerp(2.4, 3.8, a.hoverIntensity) + rm.hover * 0.5
-              : lerp(1.6, 2.6, a.hoverIntensity) + rm.hover * 0.4;
-            const cutoutR = (dotR + gap) * rm.alpha;
-            if (rm.y + cutoutR < a.thumbY || rm.y - cutoutR > a.thumbY + a.thumbH) {
-              continue;
-            }
-            ctx.beginPath();
-            ctx.arc(CENTER_X, rm.y, cutoutR, 0, Math.PI * 2);
-            ctx.fillStyle = 'rgba(0, 0, 0, 1)';
-            ctx.fill();
+        const settle = (cur: number, target: number, alpha60: number, eps = 0.004) => {
+          if (prefersReduced) return target;
+          const alpha = 1 - Math.pow(1 - alpha60, dtScale);
+          const next = lerp(cur, target, alpha);
+          if (Math.abs(target - next) > eps) {
+            needsMore = true;
+            return next;
           }
+          return target;
+        };
 
-          // 3. Draw circular section marker dots with 4x area hierarchy contrast & sequential reading-order color
-          ctx.globalCompositeOperation = 'source-over';
-          for (const rm of a.renderedMarkers.values()) {
-            if (rm.alpha <= 0.02) continue;
-            const isPrimary = rm.tier === 0;
-            const tierAlphaScale = isPrimary ? 1 : 0.72;
-            const onThumb = rm.y >= a.thumbY - 2 && rm.y <= a.thumbY + a.thumbH + 2;
-            const isPassed = rm.y < a.thumbY - 2;
+        a.visibleOpacity = settle(a.visibleOpacity, opTarget, 0.2, 0.004);
+        a.slideX = settle(a.slideX, slideTarget, 0.14, 0.05);
+        a.hoverIntensity = settle(a.hoverIntensity, hoverTarget, 0.18, 0.005);
+        a.thumbW = settle(a.thumbW, thumbWTarget, 0.2, 0.04);
 
-            if (onThumb || rm.hover > 0.05) {
-              const dotR = lerp(isPrimary ? 3.5 : 1.9, isPrimary ? 4.6 : 3.2, rm.hover);
-              const emphasis = Math.max(a.hoverIntensity, rm.hover);
-              ctx.beginPath();
-              ctx.arc(CENTER_X, rm.y, dotR, 0, Math.PI * 2);
-              ctx.fillStyle = rgba(
-                palette.accent,
-                a.visibleOpacity * rm.alpha * (0.84 + 0.16 * emphasis)
-              );
-              ctx.fill();
-            } else if (isPassed) {
-              const dotR = lerp(isPrimary ? 3.2 : 1.6, isPrimary ? 3.5 : 1.9, a.hoverIntensity);
-              ctx.beginPath();
-              ctx.arc(CENTER_X, rm.y, dotR, 0, Math.PI * 2);
-              ctx.fillStyle = rgba(
-                palette.accent,
-                a.visibleOpacity * rm.alpha * tierAlphaScale * (0.42 + 0.36 * a.hoverIntensity)
-              );
-              ctx.fill();
-            } else {
-              const dotR = lerp(isPrimary ? 3.2 : 1.6, isPrimary ? 3.5 : 1.9, a.hoverIntensity);
-              ctx.beginPath();
-              ctx.arc(CENTER_X, rm.y, dotR, 0, Math.PI * 2);
-              ctx.fillStyle = rgba(
-                palette.muted,
-                a.visibleOpacity * rm.alpha * tierAlphaScale * (0.26 + 0.42 * a.hoverIntensity)
-              );
-              ctx.fill();
-            }
+        if (a.dragging || prefersReduced) {
+          a.thumbY = snap.targetThumbY;
+          a.thumbH = snap.targetThumbH;
+        } else {
+          a.thumbY = settle(a.thumbY, snap.targetThumbY, 0.16, 0.25);
+          a.thumbH = settle(a.thumbH, snap.targetThumbH, 0.16, 0.25);
+        }
+
+        // Lerp persistent markers (smooth cross-dissolve across turn switches)
+        for (const [id, rm] of a.renderedMarkers) {
+          rm.y = settle(rm.y, rm.targetY, 0.18, 0.2);
+          rm.alpha = settle(rm.alpha, rm.targetAlpha, 0.22, 0.008);
+          const hoverGoal = a.hoveredMarkerId === id && rm.targetAlpha > 0 ? 1 : 0;
+          rm.hover = settle(rm.hover, hoverGoal, 0.2, 0.006);
+          if (rm.targetAlpha === 0 && rm.alpha <= 0.01) {
+            a.renderedMarkers.delete(id);
           }
         }
+
+        ctx.save();
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, snap.trackW, snap.trackH);
+
+        if (a.visibleOpacity > 0.004 && snap.trackH > 0) {
+          ctx.translate(a.slideX, 0);
+
+          const thumbX = CENTER_X - a.thumbW * 0.5;
+          const thumbColor = mixRgb(palette.muted, palette.accent, a.hoverIntensity * 0.42);
+          const thumbAlpha = a.visibleOpacity * (0.28 + 0.54 * a.hoverIntensity);
+
+          // 1. Draw vertical rounded-pill thumb
+          drawRoundedRectPath(ctx, thumbX, a.thumbY, a.thumbW, a.thumbH, a.thumbW * 0.5);
+          ctx.fillStyle = rgba(thumbColor, thumbAlpha);
+          ctx.fill();
+
+          // 2. Signature roriri.one `destination-out` circular halo cutouts (tiered by hierarchy)
+          if (a.renderedMarkers.size > 0) {
+            ctx.globalCompositeOperation = 'destination-out';
+            for (const rm of a.renderedMarkers.values()) {
+              if (rm.alpha <= 0.02) continue;
+              const isPrimary = rm.tier === 0;
+              const baseR = isPrimary ? 3.5 : 1.9;
+              const hoverR = isPrimary ? 4.6 : 3.2;
+              const dotR = lerp(baseR, hoverR, rm.hover);
+              const gap = isPrimary
+                ? lerp(2.4, 3.8, a.hoverIntensity) + rm.hover * 0.5
+                : lerp(1.6, 2.6, a.hoverIntensity) + rm.hover * 0.4;
+              const cutoutR = (dotR + gap) * rm.alpha;
+              if (rm.y + cutoutR < a.thumbY || rm.y - cutoutR > a.thumbY + a.thumbH) {
+                continue;
+              }
+              ctx.beginPath();
+              ctx.arc(CENTER_X, rm.y, cutoutR, 0, Math.PI * 2);
+              ctx.fillStyle = 'rgba(0, 0, 0, 1)';
+              ctx.fill();
+            }
+
+            // 3. Draw circular section marker dots with 4x area hierarchy contrast & sequential reading-order color
+            ctx.globalCompositeOperation = 'source-over';
+            for (const rm of a.renderedMarkers.values()) {
+              if (rm.alpha <= 0.02) continue;
+              const isPrimary = rm.tier === 0;
+              const tierAlphaScale = isPrimary ? 1 : 0.72;
+              const onThumb = rm.y >= a.thumbY - 2 && rm.y <= a.thumbY + a.thumbH + 2;
+              const isPassed = rm.y < a.thumbY - 2;
+
+              if (onThumb || rm.hover > 0.05) {
+                const dotR = lerp(isPrimary ? 3.5 : 1.9, isPrimary ? 4.6 : 3.2, rm.hover);
+                const emphasis = Math.max(a.hoverIntensity, rm.hover);
+                ctx.beginPath();
+                ctx.arc(CENTER_X, rm.y, dotR, 0, Math.PI * 2);
+                ctx.fillStyle = rgba(
+                  palette.accent,
+                  a.visibleOpacity * rm.alpha * (0.84 + 0.16 * emphasis)
+                );
+                ctx.fill();
+              } else if (isPassed) {
+                const dotR = lerp(isPrimary ? 3.2 : 1.6, isPrimary ? 3.5 : 1.9, a.hoverIntensity);
+                ctx.beginPath();
+                ctx.arc(CENTER_X, rm.y, dotR, 0, Math.PI * 2);
+                ctx.fillStyle = rgba(
+                  palette.accent,
+                  a.visibleOpacity * rm.alpha * tierAlphaScale * (0.42 + 0.36 * a.hoverIntensity)
+                );
+                ctx.fill();
+              } else {
+                const dotR = lerp(isPrimary ? 3.2 : 1.6, isPrimary ? 3.5 : 1.9, a.hoverIntensity);
+                ctx.beginPath();
+                ctx.arc(CENTER_X, rm.y, dotR, 0, Math.PI * 2);
+                ctx.fillStyle = rgba(
+                  palette.muted,
+                  a.visibleOpacity * rm.alpha * tierAlphaScale * (0.26 + 0.42 * a.hoverIntensity)
+                );
+                ctx.fill();
+              }
+            }
+          }
+        }
+
+        ctx.restore();
+      } finally {
+        inDrawFrame = false;
       }
 
-      ctx.restore();
-
-      if (needsMore || a.dragging) {
+      if (needsMore || a.dragging || scrollDirty) {
         rafId = requestAnimationFrame(drawFrame);
+      } else {
+        lastDrawTime = 0;
       }
     };
 
     const ensureLoop = () => {
-      if (disposed || rafId !== 0) return;
+      if (disposed || rafId !== 0 || inDrawFrame) return;
       rafId = requestAnimationFrame(drawFrame);
     };
 
@@ -982,6 +1111,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     };
 
     triggerMeasureRef.current = () => {
+      layoutCache.valid = false;
       scheduleMeasure(false);
     };
 
@@ -1003,8 +1133,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     const isInHotzone = (clientX: number, clientY: number): boolean => {
       const snap = snapRef.current;
       if (!snap.visible) return false;
-      const ws = sc.parentElement;
-      const leftEdge = ws ? ws.getBoundingClientRect().left : snap.rootLeft - 4;
+      const leftEdge = layoutCache.valid ? layoutCache.hotzoneLeft : snap.rootLeft - 4;
       return (
         clientX >= leftEdge &&
         clientX <= leftEdge + HOTZONE_WIDTH &&
@@ -1062,7 +1191,9 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     };
 
     const onScroll = () => {
-      scheduleMeasure(true);
+      if (document.body.classList.contains('is-resizing')) return;
+      scrollDirty = true;
+      ensureLoop();
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -1176,6 +1307,8 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     };
 
     const onResize = () => {
+      layoutCache.valid = false;
+      layoutCache.topbarH = readTopbarHeight();
       scheduleMeasure(false);
     };
 
@@ -1186,18 +1319,59 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     window.addEventListener('pointercancel', onPointerUp);
     window.addEventListener('resize', onResize, { passive: true });
 
-    ro = new ResizeObserver(() => scheduleMeasure(false));
+    ro = new ResizeObserver(() => {
+      layoutCache.valid = false;
+      scheduleMeasure(false);
+    });
     ro.observe(sc);
     ro.observe(root);
 
+    const isSelectionOverlayNode = (node: Node): boolean =>
+      node.nodeType === Node.ELEMENT_NODE &&
+      ((node as Element).classList.contains('smooth-selection-layer') ||
+        (node as Element).classList.contains('smooth-selection-pill'));
+
     // Observe `sc` directly so remounting `.reading-container` on conversation switch is always caught
-    const mo = new MutationObserver(() => {
+    const mo = new MutationObserver((records) => {
+      let relevant = false;
+      for (let i = 0; i < records.length; i++) {
+        const rec = records[i]!;
+        if (rec.type !== 'childList') {
+          relevant = true;
+          break;
+        }
+        const added = rec.addedNodes;
+        const removed = rec.removedNodes;
+        if (added.length === 0 && removed.length === 0) continue;
+        let onlySelection = true;
+        for (let j = 0; j < added.length; j++) {
+          if (!isSelectionOverlayNode(added[j]!)) {
+            onlySelection = false;
+            break;
+          }
+        }
+        if (onlySelection) {
+          for (let j = 0; j < removed.length; j++) {
+            if (!isSelectionOverlayNode(removed[j]!)) {
+              onlySelection = false;
+              break;
+            }
+          }
+        }
+        if (!onlySelection) {
+          relevant = true;
+          break;
+        }
+      }
+      if (!relevant) return;
+      layoutCache.valid = false;
       scheduleMeasure(false);
     });
     mo.observe(sc, { childList: true, subtree: true });
 
     const themeMo = new MutationObserver(() => {
       paletteRef.current = readThemePalette();
+      layoutCache.topbarH = readTopbarHeight();
       ensureLoop();
     });
     themeMo.observe(document.documentElement, {
@@ -1206,6 +1380,8 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     });
 
     const bodyClassMo = new MutationObserver(() => {
+      layoutCache.valid = false;
+      layoutCache.topbarH = readTopbarHeight();
       scheduleMeasure(false);
     });
     bodyClassMo.observe(document.body, {

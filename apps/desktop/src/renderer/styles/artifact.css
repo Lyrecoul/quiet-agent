@@ -229,6 +229,7 @@ body.is-resizing iframe {
   overflow-y: auto;
   padding: calc(var(--topbar-height) + 18px) 24px 40px;
   contain: layout style;
+  will-change: scroll-position;
 }
 .artifact-tag {
   display: inline-flex;

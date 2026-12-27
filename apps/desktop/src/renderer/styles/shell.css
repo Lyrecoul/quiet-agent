@@ -962,6 +962,7 @@
   overflow: hidden;
   border-radius: inherit;
   contain: strict;
+  transform: translateZ(0);
 }
 .paper-bg-stage {
   position: absolute;
