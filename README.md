@@ -15,7 +15,8 @@ Quiet Agent 是一个纯本地运行的桌面端 Agent Harness（Electron + Reac
 ## 目录结构
 
 ```text
-quiet-agent/
+.
+├── .github/           # GitHub Actions 多平台打包与发布工作流
 ├── docs/design/       # 设计规范 (DESIGN_SPEC.md) 与设计变量 (tokens.css)
 ├── packages/core/     # 平台无关的 Harness 核心引擎（协议、适配器、权限策略、工具定义）
 └── apps/desktop/      # Electron + Vite + React 19 桌面客户端

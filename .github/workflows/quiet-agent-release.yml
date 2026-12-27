@@ -13,9 +13,6 @@ jobs:
   verify:
     name: Typecheck, Test & Build
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: quiet-agent
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,7 +25,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: quiet-agent/pnpm-lock.yaml
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -59,9 +56,6 @@ jobs:
             os-label: Linux (x64 + arm64)
             platform-script: dist:linux
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: quiet-agent
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -74,7 +68,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: quiet-agent/pnpm-lock.yaml
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -98,13 +92,13 @@ jobs:
         with:
           name: quiet-agent-${{ matrix.os }}
           path: |
-            quiet-agent/apps/desktop/release/*/*.dmg
-            quiet-agent/apps/desktop/release/*/*.zip
-            quiet-agent/apps/desktop/release/*/*.exe
-            quiet-agent/apps/desktop/release/*/*.AppImage
-            quiet-agent/apps/desktop/release/*/*.deb
-            quiet-agent/apps/desktop/release/*/*.tar.gz
-            quiet-agent/apps/desktop/release/*/*.blockmap
+            apps/desktop/release/*/*.dmg
+            apps/desktop/release/*/*.zip
+            apps/desktop/release/*/*.exe
+            apps/desktop/release/*/*.AppImage
+            apps/desktop/release/*/*.deb
+            apps/desktop/release/*/*.tar.gz
+            apps/desktop/release/*/*.blockmap
           if-no-files-found: error
 
   release:

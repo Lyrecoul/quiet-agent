@@ -8,7 +8,7 @@
 ## 1. 项目定位与当前完成状态
 
 - **产品定位**：Quiet Agent（「一本会自己干活的静谧笔记本」）—— 纯本地优先（Local-first）、零账号登录的桌面端 **Agent Harness**（Electron + Vite + React 19 + TypeScript + pnpm monorepo）。
-- **核心目录**：项目位于 `/home/lyrecoul/下载/用户界面调研/quiet-agent/`（父目录中的 `design-showcase.html`、`DESIGN_SPEC.md`、`tokens.css` 与 `图标包/` 为原始设计资产，切勿随意破坏）。
+- **核心目录**：当前仓库根目录即 Quiet Agent monorepo 根目录（设计规范与变量位于 `docs/design/DESIGN_SPEC.md`、`docs/design/tokens.css`）。
 
 ### 已落地并验证通过的功能（MVP 核心已闭环）
 1. **Core 协议与 Agent 运行时（`packages/core`）**
@@ -83,15 +83,15 @@
 
 ## 5. 常用开发与验证命令
 
-在仓库父目录（`/home/lyrecoul/下载/用户界面调研`）执行：
+在仓库根目录执行：
 
 ```bash
-pnpm --dir quiet-agent dev        # 启动 Electron 桌面端开发模式
-pnpm --dir quiet-agent typecheck  # 全量 TypeScript 类型检查（core + main + preload + renderer）
-pnpm --dir quiet-agent test       # 运行 packages/core 单元测试（Vitest）
-pnpm --dir quiet-agent build      # 全量生产构建（Main + Preload + Renderer）
-pnpm --dir quiet-agent dist:dir   # 本地快速打包解包验证（不生成安装包）
-pnpm --dir quiet-agent dist       # 打包当前宿主机平台安装包（输出至 apps/desktop/release/<version>/）
+pnpm dev        # 启动 Electron 桌面端开发模式
+pnpm typecheck  # 全量 TypeScript 类型检查（core + main + preload + renderer）
+pnpm test       # 运行 packages/core 单元测试（Vitest）
+pnpm build      # 全量生产构建（Main + Preload + Renderer）
+pnpm dist:dir   # 本地快速打包解包验证（不生成安装包）
+pnpm dist       # 打包当前宿主机平台安装包（输出至 apps/desktop/release/<version>/）
 ```
 
 每次代码改动后，至少应运行 `typecheck`（涉及 `core` 或状态逻辑时同时运行 `test`；涉及 `main`/`preload`/静态资源时额外运行 `build`）。
