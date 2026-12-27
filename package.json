@@ -1,7 +1,7 @@
 {
   "name": "quiet-agent-monorepo",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Quiet Agent — Local-first Paper-Editorial Desktop Agent Harness",
   "packageManager": "pnpm@12.24.0",
   "engines": {
