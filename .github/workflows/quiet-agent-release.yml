@@ -95,11 +95,9 @@ jobs:
           name: quiet-agent-${{ matrix.os }}
           path: |
             apps/desktop/release/*/*.dmg
-            apps/desktop/release/*/*.zip
             apps/desktop/release/*/*.exe
             apps/desktop/release/*/*.AppImage
             apps/desktop/release/*/*.deb
-            apps/desktop/release/*/*.tar.gz
             apps/desktop/release/*/*.blockmap
           if-no-files-found: error
 
