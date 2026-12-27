@@ -1,9 +1,9 @@
 /**
  * Smooth animated text-selection backdrop engine.
  *
- * Replaces Chromium's rigid native `::selection` background snapping with a GPU-composited,
- * host-layered highlight backdrop whose line pills smoothly glide as selections grow or shrink,
- * softly fade on select/deselect, and cross-fade cleanly across theme switches.
+ * Replaces Chromium's rigid native `::selection` background snapping with an edge-anchored,
+ * host-layered highlight backdrop whose line pills smoothly glide via symmetric inset edges as
+ * selections grow or shrink, softly fade on select/deselect, and cross-fade across theme switches.
  *
  * Guarantees:
  * - Native `<input>` / `<textarea>` selection stays untouched (CSS restores `--selection-bg`).
@@ -284,13 +284,14 @@ function shouldCullElement(
 }
 
 function applyPillGeometry(el: HTMLDivElement, rect: SelectionRect): void {
-  const x = Math.round(rect.left * 100) / 100;
-  const y = Math.round(rect.top * 100) / 100;
-  const w = Math.round(rect.width * 100) / 100;
-  const h = Math.round(rect.height * 100) / 100;
-  el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
-  el.style.width = `${w}px`;
-  el.style.height = `${h}px`;
+  const left = Math.round(rect.left * 100) / 100;
+  const top = Math.round(rect.top * 100) / 100;
+  const right = Math.round(rect.right * 100) / 100;
+  const bottom = Math.round(rect.bottom * 100) / 100;
+  el.style.left = `${left}px`;
+  el.style.right = `${-right}px`;
+  el.style.top = `${top}px`;
+  el.style.bottom = `${-bottom}px`;
 }
 
 export function installSmoothSelectionBackdrop(): () => void {
@@ -301,6 +302,10 @@ export function installSmoothSelectionBackdrop(): () => void {
   layer.className = 'smooth-selection-layer';
   layer.setAttribute('aria-hidden', 'true');
   layer.setAttribute('data-pangu-ignore', '');
+
+  const origin = document.createElement('div');
+  origin.className = 'smooth-selection-origin';
+  layer.appendChild(origin);
 
   let currentHost: HTMLElement | null = null;
   let currentIsScrollAnchored = false;
@@ -631,11 +636,11 @@ export function installSmoothSelectionBackdrop(): () => void {
             el,
             makeRect(startLeft, target.top, startLeft + startW, target.bottom)
           );
-          layer.appendChild(el);
+          origin.appendChild(el);
           newEntriesToBloom.push({ entry, target });
         } else {
           applyPillGeometry(el, target);
-          layer.appendChild(el);
+          origin.appendChild(el);
         }
 
         nextLiveEntries.push(entry);

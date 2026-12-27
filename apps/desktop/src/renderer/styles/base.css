@@ -90,6 +90,14 @@ html.has-smooth-selection textarea::-moz-selection {
   height: 0;
   overflow: visible;
 }
+.smooth-selection-origin {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
 .smooth-selection-layer.is-window-blurred .smooth-selection-pill:not(.is-entering):not(.is-exiting) {
   opacity: 0.56;
 }
@@ -97,16 +105,18 @@ html.has-smooth-selection textarea::-moz-selection {
 .smooth-selection-pill {
   position: absolute;
   top: 0;
+  right: 0;
+  bottom: 0;
   left: 0;
   border-radius: 3px;
   background-color: var(--selection-bg);
   pointer-events: none;
-  will-change: transform, width, height, opacity;
   opacity: 1;
   transition:
-    transform 105ms cubic-bezier(0.22, 1, 0.36, 1),
-    width 105ms cubic-bezier(0.22, 1, 0.36, 1),
-    height 105ms cubic-bezier(0.22, 1, 0.36, 1),
+    left 105ms cubic-bezier(0.22, 1, 0.36, 1),
+    right 105ms cubic-bezier(0.22, 1, 0.36, 1),
+    top 105ms cubic-bezier(0.22, 1, 0.36, 1),
+    bottom 105ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 135ms var(--ease-out),
     background-color var(--duration-base) var(--ease-out);
 }

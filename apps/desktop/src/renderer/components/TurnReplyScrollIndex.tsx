@@ -1330,6 +1330,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     const isSelectionOverlayNode = (node: Node): boolean =>
       node.nodeType === Node.ELEMENT_NODE &&
       ((node as Element).classList.contains('smooth-selection-layer') ||
+        (node as Element).classList.contains('smooth-selection-origin') ||
         (node as Element).classList.contains('smooth-selection-pill'));
 
     const isStreamingOverlayNode = (node: Node): boolean => {
@@ -1338,6 +1339,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       const el = node as Element;
       return (
         el.classList.contains('smooth-selection-layer') ||
+        el.classList.contains('smooth-selection-origin') ||
         el.classList.contains('smooth-selection-pill') ||
         el.classList.contains('stream-chunk')
       );
