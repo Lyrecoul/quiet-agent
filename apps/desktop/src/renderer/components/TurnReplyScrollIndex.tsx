@@ -8,6 +8,18 @@ import {
   type RefObject,
 } from 'react';
 import type { ChatTurn } from '../data/seedData';
+import {
+  THUMB_MIN_H,
+  TRACK_PAD,
+  clamp,
+  computeDragScrollTop,
+  computeVisibleThumbGeometry,
+  layoutOutlineMarkers,
+  selectActiveTurnId,
+  shouldShowReplyIndex,
+  type MarkerKind,
+  type TurnVerticalBounds,
+} from '../utils/replyScrollIndexMath';
 
 interface TurnReplyScrollIndexProps {
   turns: readonly ChatTurn[];
@@ -25,8 +37,6 @@ interface ThemePalette {
   muted: RgbColor;
   secondary: RgbColor;
 }
-
-type MarkerKind = 'heading' | 'subheading' | 'point' | 'footnote';
 
 interface HeadingMarker {
   id: string;
@@ -64,6 +74,13 @@ interface TrackSnapshot {
   minScrollTop: number;
   maxScrollTop: number;
   scrollSpan: number;
+  replyTop: number;
+  replyBottom: number;
+  replyHeight: number;
+  visibleTopOffset: number;
+  visibleBottomOffset: number;
+  visibleH: number;
+  jumpTopOffset: number;
   targetThumbY: number;
   targetThumbH: number;
   markers: HeadingMarker[];
@@ -84,10 +101,7 @@ const CANVAS_WIDTH = 24;
 const CENTER_X = 9.5;
 const THUMB_W_REST = 4;
 const THUMB_W_HOVER = 7.5;
-const THUMB_MIN_H = 36;
 const MARKER_HIT_RADIUS = 13;
-const PRIMARY_MIN_GAP_PX = 18;
-const SECONDARY_MIN_GAP_PX = 22;
 const IDLE_HIDE_DELAY_MS = 2600;
 const CLICK_MAX_MS = 300;
 const CLICK_MAX_MOVE_PX = 5;
@@ -97,10 +111,6 @@ const CONTENT_START_SELECTOR =
 
 const LEADING_NUMBER_RE =
   /^(?:[一二三四五六七八九十]+、|（[一二三四五六七八九十]+）|\([一二三四五六七八九十]+\)|\d+[.、）)]|第[一二三四五六七八九十\d]+[章节部分步点])/;
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
 
 function lerp(cur: number, target: number, alpha: number): number {
   return cur + (target - cur) * alpha;
@@ -165,29 +175,55 @@ function readTopbarHeight(): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 44;
 }
 
-function computeReadableTopOffset(turnEl: HTMLElement): number {
-  const topbarH = readTopbarHeight();
-  const isStickyMode = document.body.classList.contains('sticky-prompt-mode');
-  if (!isStickyMode) {
-    // No sticky-bubble compensation when sticky-prompt mode is off
-    return topbarH + 28;
+function measureStickyHeaderBottom(turnEl: HTMLElement | null): number | null {
+  if (!turnEl || !document.body.classList.contains('sticky-prompt-mode')) {
+    return null;
   }
   const stickyUserRow = turnEl.querySelector<HTMLElement>('.user-row');
   if (!stickyUserRow) {
-    return topbarH + 28;
+    return null;
   }
+  const topbarH = readTopbarHeight();
   const stickyTopCss = parseFloat(window.getComputedStyle(stickyUserRow).top);
   const stickyTop = Number.isFinite(stickyTopCss) ? stickyTopCss : topbarH + 4;
   const stickyHeight = stickyUserRow.getBoundingClientRect().height;
-  // Clear sticky prompt top + full rendered height + 16px breathing margin
-  return Math.ceil(stickyTop + stickyHeight + 16);
+  return stickyTop + stickyHeight;
+}
+
+function computeVisibleTopOffset(turnEl: HTMLElement | null): number {
+  const stickyBottom = measureStickyHeaderBottom(turnEl);
+  if (stickyBottom !== null) {
+    return Math.ceil(stickyBottom + 4);
+  }
+  return readTopbarHeight() + 14;
+}
+
+function computeJumpTopOffset(turnEl: HTMLElement): number {
+  const stickyBottom = measureStickyHeaderBottom(turnEl);
+  if (stickyBottom !== null) {
+    // Clear sticky prompt top + full rendered height + 16px breathing margin
+    return Math.ceil(stickyBottom + 16);
+  }
+  // No sticky-bubble compensation when sticky-prompt mode is off
+  return readTopbarHeight() + 28;
 }
 
 function getComposerDockEl(): HTMLElement | null {
   return document.getElementById('composerIsland') ?? document.getElementById('composerDock');
 }
 
-function computeReadableBottomOffset(scRect: DOMRect): number {
+function computeVisibleBottomOffset(scRect: DOMRect): number {
+  const dockEl = getComposerDockEl();
+  if (dockEl && !dockEl.closest('.centered-empty')) {
+    const dockRect = dockEl.getBoundingClientRect();
+    if (dockRect.height > 0 && dockRect.top < scRect.bottom) {
+      return Math.ceil(Math.max(88, scRect.bottom - dockRect.top + 16));
+    }
+  }
+  return 120;
+}
+
+function computeScrollBottomOffset(scRect: DOMRect): number {
   const dockEl = getComposerDockEl();
   if (dockEl && !dockEl.closest('.centered-empty')) {
     const dockRect = dockEl.getBoundingClientRect();
@@ -198,6 +234,48 @@ function computeReadableBottomOffset(scRect: DOMRect): number {
     }
   }
   return 184;
+}
+
+function measureTurnReplySpan(
+  turnEl: HTMLElement,
+  scContentOriginY: number
+): { turnTop: number; turnBottom: number; replyTop: number; replyBottom: number } {
+  const turnRect = turnEl.getBoundingClientRect();
+  const turnTop = turnRect.top - scContentOriginY;
+  const turnBottom = turnRect.bottom - scContentOriginY;
+
+  const contentBlocks = turnEl.querySelectorAll<HTMLElement>(CONTENT_START_SELECTOR);
+  let replyTop = turnTop;
+  if (contentBlocks.length > 0) {
+    replyTop = contentBlocks[0]!.getBoundingClientRect().top - scContentOriginY;
+  } else {
+    const userRow = turnEl.querySelector<HTMLElement>('.user-row');
+    if (userRow) {
+      replyTop = userRow.getBoundingClientRect().bottom - scContentOriginY + 10;
+    }
+  }
+
+  const msgActions = turnEl.querySelector<HTMLElement>('.msg-actions');
+  let replyBottom = replyTop;
+  if (msgActions) {
+    replyBottom = msgActions.getBoundingClientRect().top - scContentOriginY - 4;
+  } else if (contentBlocks.length > 0) {
+    let maxB = replyTop;
+    for (const blk of contentBlocks) {
+      const b = blk.getBoundingClientRect().bottom - scContentOriginY;
+      if (b > maxB) maxB = b;
+    }
+    replyBottom = maxB;
+  } else {
+    replyBottom = turnBottom;
+  }
+
+  return {
+    turnTop,
+    turnBottom,
+    replyTop,
+    replyBottom: Math.max(replyTop, replyBottom),
+  };
 }
 
 // Recreated on every Vite HMR module evaluation so the imperative scroll-index
@@ -327,7 +405,14 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     minScrollTop: 0,
     maxScrollTop: 0,
     scrollSpan: 1,
-    targetThumbY: 0,
+    replyTop: 0,
+    replyBottom: 0,
+    replyHeight: 1,
+    visibleTopOffset: 58,
+    visibleBottomOffset: 120,
+    visibleH: 120,
+    jumpTopOffset: 72,
+    targetThumbY: TRACK_PAD,
     targetThumbH: THUMB_MIN_H,
     markers: [],
     activeTurnId: null,
@@ -340,16 +425,18 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
     targetSlideX: -3,
     hoverIntensity: 0,
     targetHoverIntensity: 0,
-    thumbY: 0,
+    thumbY: TRACK_PAD,
     thumbH: THUMB_MIN_H,
     thumbW: THUMB_W_REST,
     initializedThumb: false,
     renderedMarkers: new Map<string, RenderedMarker>(),
     hoveredMarkerId: null as string | null,
     dragging: false,
+    dragTurnId: null as string | null,
+    dragMode: 'thumb' as 'thumb' | 'track',
     pointerInHotzone: false,
     prevPointerY: 0,
-    dragStartY: 0,
+    dragStartPointerY: 0,
     dragStartScrollTop: 0,
     pointerDownAt: 0,
     pointerDownY: 0,
@@ -390,10 +477,10 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       scClientHeight: sc.clientHeight,
       scScrollHeight: sc.scrollHeight,
       activeTurnEl: null as HTMLElement | null,
-      activeTurnRangeMin: -Infinity,
-      activeTurnRangeMax: Infinity,
-      isLastTurn: false,
-      turnCount: 0,
+      activeTurnId: null as string | null,
+      turnBounds: [] as TurnVerticalBounds[],
+      visibleTopOffset: readTopbarHeight() + 14,
+      visibleBottomOffset: 120,
       valid: false,
     };
 
@@ -446,62 +533,6 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         canvas.width = pw;
         canvas.height = ph;
       }
-    };
-
-    const findActiveTurnWithBounds = (
-      scRect: DOMRect,
-      scContentOriginY: number
-    ): {
-      turnEl: HTMLElement | null;
-      rangeMin: number;
-      rangeMax: number;
-      isLastTurn: boolean;
-      turnCount: number;
-    } => {
-      const turnEls = sc.querySelectorAll<HTMLElement>('.turn[data-turn-id]:not(.turn-deferred)');
-      const count = turnEls.length;
-      if (count === 0) {
-        return {
-          turnEl: null,
-          rangeMin: -Infinity,
-          rangeMax: Infinity,
-          isLastTurn: false,
-          turnCount: 0,
-        };
-      }
-      const distanceFromBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-      if (distanceFromBottom <= 32) {
-        const lastEl = turnEls[count - 1]!;
-        const lastTop = lastEl.getBoundingClientRect().top - scContentOriginY;
-        return {
-          turnEl: lastEl,
-          rangeMin: count === 1 ? -Infinity : lastTop,
-          rangeMax: Infinity,
-          isLastTurn: true,
-          turnCount: count,
-        };
-      }
-      const anchorY = scRect.top + layoutCache.topbarH + 88;
-      let bestIdx = 0;
-      let bestTop = turnEls[0]!.getBoundingClientRect().top;
-      let nextTopInScroll = Infinity;
-      for (let i = 1; i < count; i++) {
-        const t = turnEls[i]!.getBoundingClientRect().top;
-        if (t <= anchorY) {
-          bestIdx = i;
-          bestTop = t;
-        } else {
-          nextTopInScroll = t - scContentOriginY;
-          break;
-        }
-      }
-      return {
-        turnEl: turnEls[bestIdx]!,
-        rangeMin: bestIdx === 0 ? -Infinity : bestTop - scContentOriginY,
-        rangeMax: bestIdx === count - 1 ? Infinity : nextTopInScroll,
-        isLastTurn: bestIdx === count - 1,
-        turnCount: count,
-      };
     };
 
     const setHoveredMarker = (next: HeadingMarker | null, pointerY: number) => {
@@ -599,16 +630,68 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
 
       const scRect = sc.getBoundingClientRect();
       const scContentOriginY = scRect.top - sc.scrollTop;
-      const activeInfo = findActiveTurnWithBounds(scRect, scContentOriginY);
-      const turnEl = activeInfo.turnEl;
+      const visibleBottomOffset = computeVisibleBottomOffset(scRect);
+      const scrollBottomOffset = computeScrollBottomOffset(scRect);
+
+      const turnEls = sc.querySelectorAll<HTMLElement>('.turn[data-turn-id]:not(.turn-deferred)');
+      const turnBounds: TurnVerticalBounds[] = [];
+      const turnElById = new Map<string, HTMLElement>();
+      const spanById = new Map<
+        string,
+        { turnTop: number; turnBottom: number; replyTop: number; replyBottom: number }
+      >();
+
+      for (let i = 0; i < turnEls.length; i++) {
+        const el = turnEls[i]!;
+        const id = el.dataset.turnId ?? `turn_${i}`;
+        const span = measureTurnReplySpan(el, scContentOriginY);
+        turnBounds.push({
+          id,
+          turnTop: span.turnTop,
+          turnBottom: span.turnBottom,
+          replyTop: span.replyTop,
+          replyBottom: span.replyBottom,
+        });
+        turnElById.set(id, el);
+        spanById.set(id, span);
+      }
+
+      const prevActiveTurnId = snapRef.current.activeTurnId;
+      const prevTurnEl = prevActiveTurnId ? turnElById.get(prevActiveTurnId) ?? null : null;
+      const selectionTopOffset = computeVisibleTopOffset(prevTurnEl);
+      const selectionViewTop = sc.scrollTop + selectionTopOffset;
+      const selectionViewBottom = Math.max(
+        selectionViewTop + 1,
+        sc.scrollTop + sc.clientHeight - visibleBottomOffset
+      );
+
+      let activeTurnId: string | null = null;
+      if (animRef.current.dragging && animRef.current.dragTurnId) {
+        activeTurnId = turnElById.has(animRef.current.dragTurnId)
+          ? animRef.current.dragTurnId
+          : null;
+      }
+      if (activeTurnId === null) {
+        activeTurnId = selectActiveTurnId(
+          turnBounds,
+          selectionViewTop,
+          selectionViewBottom,
+          prevActiveTurnId
+        );
+      }
+
+      const turnEl = activeTurnId ? turnElById.get(activeTurnId) ?? null : null;
+      const activeSpan = activeTurnId ? spanById.get(activeTurnId) ?? null : null;
+      const visibleTopOffset = computeVisibleTopOffset(turnEl);
+
+      layoutCache.turnBounds = turnBounds;
       layoutCache.activeTurnEl = turnEl;
-      layoutCache.activeTurnRangeMin = activeInfo.rangeMin;
-      layoutCache.activeTurnRangeMax = activeInfo.rangeMax;
-      layoutCache.isLastTurn = activeInfo.isLastTurn;
-      layoutCache.turnCount = activeInfo.turnCount;
+      layoutCache.activeTurnId = activeTurnId;
+      layoutCache.visibleTopOffset = visibleTopOffset;
+      layoutCache.visibleBottomOffset = visibleBottomOffset;
       layoutCache.valid = Boolean(turnEl);
 
-      if (!turnEl || sc.clientWidth < 600 || trackH < 64) {
+      if (!turnEl || !activeSpan || !activeTurnId || sc.clientWidth < 600 || trackH < 64) {
         snapRef.current = {
           ...snapRef.current,
           visible: false,
@@ -626,39 +709,11 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         return;
       }
 
-      const turnRect = turnEl.getBoundingClientRect();
-
-      const contentBlocks = turnEl.querySelectorAll<HTMLElement>(CONTENT_START_SELECTOR);
-      let replyTop = turnRect.top - scContentOriginY;
-      if (contentBlocks.length > 0) {
-        replyTop = contentBlocks[0]!.getBoundingClientRect().top - scContentOriginY;
-      } else {
-        const userRow = turnEl.querySelector<HTMLElement>('.user-row');
-        if (userRow) {
-          replyTop = userRow.getBoundingClientRect().bottom - scContentOriginY + 10;
-        }
-      }
-
-      const msgActions = turnEl.querySelector<HTMLElement>('.msg-actions');
-      let replyBottom = replyTop;
-      if (msgActions) {
-        replyBottom = msgActions.getBoundingClientRect().top - scContentOriginY - 4;
-      } else if (contentBlocks.length > 0) {
-        let maxB = replyTop;
-        for (const blk of contentBlocks) {
-          const b = blk.getBoundingClientRect().bottom - scContentOriginY;
-          if (b > maxB) maxB = b;
-        }
-        replyBottom = maxB;
-      } else {
-        replyBottom = turnRect.bottom - scContentOriginY;
-      }
-
+      const { replyTop, replyBottom } = activeSpan;
       const replyHeight = Math.max(0, replyBottom - replyTop);
-      const readableTopOffset = computeReadableTopOffset(turnEl);
-      const readableBottomOffset = computeReadableBottomOffset(scRect);
-      const readableH = Math.max(120, sc.clientHeight - readableTopOffset - readableBottomOffset);
-      const turnId = turnEl.dataset.turnId ?? 'turn';
+      const jumpTopOffset = computeJumpTopOffset(turnEl);
+      const visibleH = Math.max(120, sc.clientHeight - visibleTopOffset - visibleBottomOffset);
+      const turnId = activeTurnId;
 
       type RawMarker = {
         id: string;
@@ -671,12 +726,14 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       const rawMarkers: RawMarker[] = [];
       const usedElements = new Set<HTMLElement>();
 
-      // 1. All Markdown headings H1–H6
+      // 1. All visible Markdown headings H1–H6 (skip footnote headings & hidden nodes)
       const headingEls = turnEl.querySelectorAll<HTMLElement>(
         '.agent-prose h1, .agent-prose h2, .agent-prose h3, .agent-prose h4, .agent-prose h5, .agent-prose h6'
       );
       for (let i = 0; i < headingEls.length; i++) {
         const el = headingEls[i]!;
+        if (el.closest('.md-footnotes')) continue;
+        if (el.getClientRects().length === 0) continue;
         const label = cleanHeadingLabel(el);
         if (!label) continue;
         const level = clamp(Number(el.tagName.slice(1)) || 3, 1, 6);
@@ -688,7 +745,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
           level,
           kind: 'heading',
           el,
-          offsetInReply: Math.max(0, topInScroll - replyTop),
+          offsetInReply: clamp(topInScroll - replyTop, 0, replyHeight),
         });
       }
 
@@ -697,6 +754,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         const proseParagraphs = turnEl.querySelectorAll<HTMLElement>('.agent-prose p');
         for (let i = 0; i < proseParagraphs.length; i++) {
           const p = proseParagraphs[i]!;
+          if (p.getClientRects().length === 0) continue;
           const subLabel = detectStandaloneBoldSubheading(p);
           if (!subLabel) continue;
           const topInScroll = p.getBoundingClientRect().top - scContentOriginY;
@@ -707,19 +765,19 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
             level: 4,
             kind: 'subheading',
             el: p,
-            offsetInReply: Math.max(0, topInScroll - replyTop),
+            offsetInReply: clamp(topInScroll - replyTop, 0, replyHeight),
           });
         }
       }
 
       // 3. Fallback bold lead-ins when headings + standalone subheadings are sparse (< 2)
-      if (rawMarkers.length < 2 && replyHeight >= readableH * 0.65) {
+      if (rawMarkers.length < 2 && replyHeight >= visibleH * 0.65) {
         const candidates = turnEl.querySelectorAll<HTMLElement>(
           '.agent-prose > ol > li, .agent-prose > ul > li, .agent-prose > p'
         );
         for (let i = 0; i < candidates.length; i++) {
           const el = candidates[i]!;
-          if (usedElements.has(el)) continue;
+          if (usedElements.has(el) || el.getClientRects().length === 0) continue;
           const ptLabel = detectLeadingBoldPoint(el);
           if (!ptLabel) continue;
           const topInScroll = el.getBoundingClientRect().top - scContentOriginY;
@@ -730,14 +788,14 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
             level: 5,
             kind: 'point',
             el,
-            offsetInReply: Math.max(0, topInScroll - replyTop),
+            offsetInReply: clamp(topInScroll - replyTop, 0, replyHeight),
           });
         }
       }
 
       // 4. Footnotes section marker
       const footnotesEl = turnEl.querySelector<HTMLElement>('.md-footnotes');
-      if (footnotesEl) {
+      if (footnotesEl && footnotesEl.getClientRects().length > 0) {
         const topInScroll = footnotesEl.getBoundingClientRect().top - scContentOriginY;
         rawMarkers.push({
           id: `${turnId}_fn`,
@@ -745,15 +803,13 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
           level: 6,
           kind: 'footnote',
           el: footnotesEl,
-          offsetInReply: Math.max(0, topInScroll - replyTop),
+          offsetInReply: clamp(topInScroll - replyTop, 0, replyHeight),
         });
       }
 
       rawMarkers.sort((a, b) => a.offsetInReply - b.offsetInReply);
 
-      const shouldShow =
-        replyHeight >= readableH * 0.85 ||
-        (rawMarkers.length >= 2 && replyHeight >= readableH * 0.55);
+      const shouldShow = shouldShowReplyIndex(replyHeight, visibleH, rawMarkers.length);
 
       if (!shouldShow) {
         snapRef.current = {
@@ -774,97 +830,29 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       }
 
       const maxContainerScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
-      const minScrollTop = clamp(replyTop - readableTopOffset, 0, maxContainerScroll);
+      const minScrollTop = clamp(replyTop - visibleTopOffset, 0, maxContainerScroll);
       const maxScrollTop = clamp(
-        Math.max(minScrollTop, replyBottom - sc.clientHeight + readableBottomOffset),
+        Math.max(minScrollTop, replyBottom - sc.clientHeight + scrollBottomOffset),
         minScrollTop,
         maxContainerScroll
       );
       const scrollSpan = Math.max(1, maxScrollTop - minScrollTop);
-      const progress = clamp((sc.scrollTop - minScrollTop) / scrollSpan, 0, 1);
 
-      const thumbH = clamp(
-        (readableH / Math.max(readableH, replyHeight)) * trackH,
-        THUMB_MIN_H,
-        Math.max(THUMB_MIN_H, trackH * 0.62)
-      );
-      const thumbY = progress * Math.max(0, trackH - thumbH);
-
-      // Determine relative two-tier hierarchy (drop overly deep headings >= topLevel + 2)
-      let topLevel = Infinity;
-      for (let i = 0; i < rawMarkers.length; i++) {
-        const m = rawMarkers[i]!;
-        if (m.kind !== 'footnote' && m.level < topLevel) {
-          topLevel = m.level;
-        }
-      }
-
-      const tieredMarkers: Array<RawMarker & { tier: 0 | 1 }> = [];
-      for (let i = 0; i < rawMarkers.length; i++) {
-        const m = rawMarkers[i]!;
-        if (m.kind === 'footnote') {
-          tieredMarkers.push({ ...m, tier: 1 });
-        } else if (m.level === topLevel) {
-          tieredMarkers.push({ ...m, tier: 0 });
-        } else if (m.level === topLevel + 1) {
-          tieredMarkers.push({ ...m, tier: 1 });
-        }
-      }
-
-      // Compute track Y for every marker so thumb centers over the marker when scrolled to it
-      const mapped: HeadingMarker[] = tieredMarkers.map((m) => {
-        const scrollTarget = clamp(replyTop + m.offsetInReply - readableTopOffset, minScrollTop, maxScrollTop);
-        const norm = (scrollTarget - minScrollTop) / scrollSpan;
-        const y = clamp(norm * Math.max(0, trackH - thumbH) + thumbH * 0.5, 6, Math.max(6, trackH - 6));
-        return {
-          ...m,
-          orderLabel: '',
-          scrollTarget,
-          y,
-        };
+      const { thumbY, thumbH } = computeVisibleThumbGeometry({
+        scrollTop: sc.scrollTop,
+        clientHeight: sc.clientHeight,
+        replyTop,
+        replyBottom,
+        visibleTopOffset,
+        visibleBottomOffset,
+        trackH,
       });
 
-      // Two-pass priority-aware breathable spacing (eliminates dot clumping)
-      const placed: HeadingMarker[] = [];
-      // Pass 1: primary (tier 0) markers
-      for (let i = 0; i < mapped.length; i++) {
-        const cand = mapped[i]!;
-        if (cand.tier !== 0) continue;
-        const tooClose = placed.some((p) => Math.abs(cand.y - p.y) < PRIMARY_MIN_GAP_PX);
-        if (!tooClose) {
-          placed.push(cand);
-        }
-      }
-      // Pass 2: secondary & footnote (tier 1) markers only where generous room exists
-      for (let i = 0; i < mapped.length; i++) {
-        const cand = mapped[i]!;
-        if (cand.tier !== 1) continue;
-        const tooClose = placed.some((p) => Math.abs(cand.y - p.y) < SECONDARY_MIN_GAP_PX);
-        if (!tooClose) {
-          placed.push(cand);
-        }
-      }
-
-      placed.sort((a, b) => a.offsetInReply - b.offsetInReply);
-
-      // Assign sequential outline numbers (1, 2, 2.1, 注)
-      let majorCount = 0;
-      let minorCount = 0;
-      const thinned: HeadingMarker[] = placed.map((m) => {
-        if (m.kind === 'footnote') {
-          return { ...m, orderLabel: '注' };
-        }
-        if (m.tier === 0) {
-          majorCount += 1;
-          minorCount = 0;
-          return { ...m, orderLabel: String(majorCount) };
-        }
-        minorCount += 1;
-        return {
-          ...m,
-          orderLabel: majorCount > 0 ? `${majorCount}.${minorCount}` : String(minorCount),
-        };
-      });
+      const laidOut = layoutOutlineMarkers(rawMarkers, replyHeight, trackH);
+      const thinned: HeadingMarker[] = laidOut.map((m) => ({
+        ...m,
+        scrollTarget: clamp(replyTop + m.offsetInReply - jumpTopOffset, 0, maxContainerScroll),
+      }));
 
       const prevTurnId = snapRef.current.activeTurnId;
       snapRef.current = {
@@ -877,6 +865,13 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         minScrollTop,
         maxScrollTop,
         scrollSpan,
+        replyTop,
+        replyBottom,
+        replyHeight,
+        visibleTopOffset,
+        visibleBottomOffset,
+        visibleH,
+        jumpTopOffset,
         targetThumbY: thumbY,
         targetThumbH: thumbH,
         markers: thinned,
@@ -926,21 +921,38 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         return;
       }
       const scrollTop = sc.scrollTop;
-      const atBottom = layoutCache.scScrollHeight - scrollTop - layoutCache.scClientHeight <= 32;
-      const anchorYInContent = scrollTop + layoutCache.topbarH + 88;
-      const crossedTurn =
-        (atBottom && !layoutCache.isLastTurn) ||
-        (!atBottom &&
-          (anchorYInContent < layoutCache.activeTurnRangeMin ||
-            anchorYInContent >= layoutCache.activeTurnRangeMax));
-      if (crossedTurn) {
-        measureAndCompute(true);
-        return;
+      const viewTop = scrollTop + layoutCache.visibleTopOffset;
+      const viewBottom = Math.max(
+        viewTop + 1,
+        scrollTop + layoutCache.scClientHeight - layoutCache.visibleBottomOffset
+      );
+
+      if (!animRef.current.dragging) {
+        const nextActiveId = selectActiveTurnId(
+          layoutCache.turnBounds,
+          viewTop,
+          viewBottom,
+          layoutCache.activeTurnId
+        );
+        if (nextActiveId !== layoutCache.activeTurnId) {
+          measureAndCompute(true);
+          return;
+        }
       }
+
       const snap = snapRef.current;
       if (snap.visible) {
-        const progress = clamp((scrollTop - snap.minScrollTop) / snap.scrollSpan, 0, 1);
-        snap.targetThumbY = progress * Math.max(0, snap.trackH - snap.targetThumbH);
+        const { thumbY, thumbH } = computeVisibleThumbGeometry({
+          scrollTop,
+          clientHeight: layoutCache.scClientHeight,
+          replyTop: snap.replyTop,
+          replyBottom: snap.replyBottom,
+          visibleTopOffset: snap.visibleTopOffset,
+          visibleBottomOffset: snap.visibleBottomOffset,
+          trackH: snap.trackH,
+        });
+        snap.targetThumbY = thumbY;
+        snap.targetThumbH = thumbH;
         wakeUp(true);
       }
     };
@@ -1143,19 +1155,43 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       );
     };
 
-    const scrubToLocalY = (localY: number, grabOffsetY: number) => {
+    const scrubToLocalY = (localY: number) => {
+      const a = animRef.current;
       const snap = snapRef.current;
-      const usable = Math.max(1, snap.trackH - snap.targetThumbH);
-      const ratio = clamp((localY - grabOffsetY) / usable, 0, 1);
-      const nextScrollTop = snap.minScrollTop + ratio * snap.scrollSpan;
+      if (!snap.visible) return;
+      const nextScrollTop = computeDragScrollTop({
+        mode: a.dragMode,
+        localY,
+        dragStartPointerY: a.dragStartPointerY,
+        dragStartScrollTop: a.dragStartScrollTop,
+        replyTop: snap.replyTop,
+        replyHeight: snap.replyHeight,
+        visibleTopOffset: snap.visibleTopOffset,
+        visibleH: snap.visibleH,
+        minScrollTop: snap.minScrollTop,
+        maxScrollTop: snap.maxScrollTop,
+        trackH: snap.trackH,
+      });
       sc.scrollTop = nextScrollTop;
-      measureAndCompute(false);
+      const { thumbY, thumbH } = computeVisibleThumbGeometry({
+        scrollTop: nextScrollTop,
+        clientHeight: layoutCache.scClientHeight,
+        replyTop: snap.replyTop,
+        replyBottom: snap.replyBottom,
+        visibleTopOffset: snap.visibleTopOffset,
+        visibleBottomOffset: snap.visibleBottomOffset,
+        trackH: snap.trackH,
+      });
+      snap.targetThumbY = thumbY;
+      snap.targetThumbH = thumbH;
+      ensureLoop();
     };
 
     const beginDrag = (pointerId: number, clientY: number) => {
       const a = animRef.current;
       const snap = snapRef.current;
       a.dragging = true;
+      a.dragTurnId = snap.activeTurnId;
       a.activePointerId = pointerId;
       a.targetHoverIntensity = 1;
       hitzone.classList.add('is-dragging');
@@ -1166,8 +1202,10 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
         // Ignore if pointer already released
       }
       const localY = clientY - snap.rootTop;
-      const onThumb = localY >= a.thumbY - 4 && localY <= a.thumbY + a.thumbH + 4;
-      a.dragStartY = onThumb ? localY - a.thumbY : snap.targetThumbH * 0.5;
+      const onThumb = localY >= a.thumbY - 6 && localY <= a.thumbY + a.thumbH + 6;
+      a.dragMode = onThumb ? 'thumb' : 'track';
+      a.dragStartPointerY = localY;
+      a.dragStartScrollTop = sc.scrollTop;
       wakeUp(false);
     };
 
@@ -1176,6 +1214,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       if (!a.dragging) return;
       const pid = a.activePointerId;
       a.dragging = false;
+      a.dragTurnId = null;
       a.activePointerId = null;
       hitzone.classList.remove('is-dragging');
       hitzone.style.pointerEvents = 'none';
@@ -1188,6 +1227,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
           // Ignore
         }
       }
+      scheduleMeasure(false);
       wakeUp(true);
     };
 
@@ -1203,7 +1243,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
       const snap = snapRef.current;
       if (a.dragging) {
         const localY = e.clientY - snap.rootTop;
-        scrubToLocalY(localY, a.dragStartY);
+        scrubToLocalY(localY);
         const marker = findMarkerAtLocalY(localY);
         setHoveredMarker(marker, e.clientY);
         return;
@@ -1214,7 +1254,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
           a.didDragMove = true;
           beginDrag(e.pointerId, e.clientY);
           const localY = e.clientY - snap.rootTop;
-          scrubToLocalY(localY, a.dragStartY);
+          scrubToLocalY(localY);
           return;
         }
       }
@@ -1255,7 +1295,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
 
       e.preventDefault();
 
-      const onThumb = localY >= a.thumbY - 4 && localY <= a.thumbY + a.thumbH + 4;
+      const onThumb = localY >= a.thumbY - 6 && localY <= a.thumbY + a.thumbH + 6;
       if (onThumb) {
         beginDrag(e.pointerId, e.clientY);
       }
@@ -1285,7 +1325,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
           let targetTop = marker.scrollTarget;
           if (marker.el.isConnected) {
             const turnEl = marker.el.closest<HTMLElement>('.turn');
-            const topOffset = turnEl ? computeReadableTopOffset(turnEl) : readTopbarHeight() + 28;
+            const topOffset = turnEl ? computeJumpTopOffset(turnEl) : readTopbarHeight() + 28;
             const liveHeadingTop =
               marker.el.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop;
             targetTop = clamp(
@@ -1296,10 +1336,21 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
           }
           sc.scrollTo({ top: targetTop, behavior: 'smooth' });
         } else {
-          const usable = Math.max(1, snap.trackH - snap.targetThumbH);
-          const ratio = clamp((localY - snap.targetThumbH * 0.5) / usable, 0, 1);
+          const targetTop = computeDragScrollTop({
+            mode: 'track',
+            localY,
+            dragStartPointerY: localY,
+            dragStartScrollTop: sc.scrollTop,
+            replyTop: snap.replyTop,
+            replyHeight: snap.replyHeight,
+            visibleTopOffset: snap.visibleTopOffset,
+            visibleH: snap.visibleH,
+            minScrollTop: snap.minScrollTop,
+            maxScrollTop: snap.maxScrollTop,
+            trackH: snap.trackH,
+          });
           sc.scrollTo({
-            top: snap.minScrollTop + ratio * snap.scrollSpan,
+            top: targetTop,
             behavior: 'smooth',
           });
         }
@@ -1475,7 +1526,7 @@ export const TurnReplyScrollIndex = memo(function TurnReplyScrollIndex({
           className="reply-index-card-wrap"
           style={
             {
-              top: `${hoveredCard.y}px`,
+              top: `${clamp(hoveredCard.y, 18, Math.max(18, snapRef.current.trackH - 18))}px`,
               '--card-enter-y': `${hoveredCard.enterDir * 10}px`,
             } as CSSProperties
           }
